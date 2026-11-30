@@ -686,6 +686,8 @@ try {
   if (typeof registryModule?.createCodexNativeRegistry === 'function') {
     codexNativeRegistry = registryModule.createCodexNativeRegistry({
       crypto,
+      fs,
+      execFile,
       codexError,
       codexRecord,
       codexNativeString,
@@ -10963,6 +10965,18 @@ function codexNativeStatePaths() {
 
 function readCodexNativeRegistry(options = { includeThreadPins: false }) {
   const { primary } = codexNativeStatePaths()
+  const includeThreadPins = options.includeThreadPins === true
+  if (options.refresh && codexNativeRegistry?.refreshSqliteProjectState) {
+    return codexNativeRegistry.refreshSqliteProjectState(primary).then(text => {
+      if (primary !== codexNativeStatePaths().primary) {
+        throw codexError('inventory-superseded', 'Codex native project state changed during the read')
+      }
+      return text ? parseCodexNativeRegistryText(text, { includeThreadPins })
+        : readCodexNativeRegistry({ includeThreadPins })
+    })
+  }
+  const sqliteProjectState = codexNativeRegistry?.cachedSqliteProjectState?.(primary)
+  if (sqliteProjectState) return parseCodexNativeRegistryText(sqliteProjectState, { includeThreadPins })
   const candidates = [primary, `${primary}.bak`]
   let lastError = null
   for (const candidate of candidates) {
@@ -12500,13 +12514,14 @@ async function readCodexThreadMembershipRow(threadId, isCurrent) {
 async function recoverCodexTargetedInventory(targets, scope) {
   const startedAt = Date.now()
   const directory = codexStateSqliteDirectory()
-  const registry = readCodexNativeRegistry()
+  const current = () => codexSnapshotScopeCurrent(scope) && directory === codexStateSqliteDirectory()
+    && codexInventoryMembershipEnabled()
+  const registry = await readCodexNativeRegistry({ refresh: true })
+  if (!current()) return
   if (codexActivitySourceFingerprint && codexActivitySourceFingerprint !== registry.fingerprint) {
     scheduleCodexNativeInventoryCoverage()
     return
   }
-  const current = () => codexSnapshotScopeCurrent(scope) && directory === codexStateSqliteDirectory()
-    && codexInventoryMembershipEnabled()
   const attachmentRead = readCodexAttachedSides(scope, directory)
   let attached
   const attachmentCurrent = () => ((codexSubagentDiscovery?.codexCurrentAttachedSides?.(directory) || attached)?.topologyRevision
@@ -12629,7 +12644,9 @@ async function recoverCodexTargetedInventory(targets, scope) {
     codexProbeColdRolloutActivity(eligibleRows.filter(row => !codexRolloutDecisionTrackers.has(row.id)), turns),
     attached?.verified ? readCodexAttachedSides(scope, directory) : null
   ])
-  if (!current() || registry.fingerprint !== readCodexNativeRegistry().fingerprint) return
+  if (!current()) return
+  const currentRegistry = await readCodexNativeRegistry({ refresh: true })
+  if (!current() || registry.fingerprint !== currentRegistry.fingerprint) return
   if (!attachmentCurrent() || attached?.verified && !attachmentCheck?.verified
     && (attachmentCheck?.readSequence || 0) <= attached.readSequence) {
     scheduleCodexNativeInventoryCoverage()
@@ -13337,7 +13354,8 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
       scheduleCodexNativeInventoryCoverage()
       throw codexError('protocol-error', 'Codex archive membership changed during the inventory read')
     }
-    const registry = readCodexNativeRegistry()
+    const registry = await readCodexNativeRegistry({ refresh: true })
+    checkScope()
     const attachedDirectory = codexStateSqliteDirectory()
     if (typeof readCodexNativeInventoryIndex === 'function' && codexNativeInventoryPrimed !== scope.session) {
       const nativeScope = { ...scope, listVersion: null }
@@ -13547,7 +13565,8 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
     const unreadState = await unreadRead
     checkScope()
     const evidenceAt = Date.now()
-    const endingRegistry = readCodexNativeRegistry()
+    const endingRegistry = await readCodexNativeRegistry({ refresh: true })
+    checkScope()
     const latestAttached = codexSubagentDiscovery?.codexCurrentAttachedSides?.(attachedDirectory) || attached
     const sourceChanged = attachedDirectory !== codexStateSqliteDirectory() || endingRegistry.fingerprint !== registry.fingerprint
     if (archiveChanged()) continue
@@ -14101,13 +14120,15 @@ async function readCodexSnapshot(options) {
   try {
     if (includeThreads) ensureCodexInventoryMembershipWatchers({ reconcile: false })
     if (includeThreads && !includeQuota && !includeConfig && input.inventoryPolicy === 'reuse-verified') {
-      const cached = reuseCodexInventoryMetadata()
+      const registry = await readCodexNativeRegistry({ refresh: true })
+      const candidate = reuseCodexInventoryMetadata()
+      const cached = candidate?.value.sourceFingerprint === registry.fingerprint ? candidate : null
       noteCodexInventorySample('reuse-verified', cached ? 'hit' : 'miss')
       if (cached) return cached
       if (!codexSnapshotScopeCurrent(codexVerifiedInventoryInFlight?.scope)) {
         await queueCompanionHostReconciliation('codex', false)
         const recovered = reuseCodexInventoryMetadata()
-        if (recovered) return recovered
+        if (recovered?.value.sourceFingerprint === readCodexNativeRegistry().fingerprint) return recovered
         throw codexError('unavailable', 'Codex verified inventory metadata is not ready')
       }
     }
@@ -14192,6 +14213,9 @@ async function removeCodexProject(actionAlias, request) {
 
   let primaryState
   try {
+    if (await codexNativeRegistry?.refreshSqliteProjectState?.(codexNativeStatePaths().primary)) {
+      return failed('unsupported-schema', '项目登记由 Codex 数据库管理，请在 Codex 中移除')
+    }
     primaryState = readCodexNativePrimaryState()
   } catch {
     return failed('unsupported-schema', 'Codex 主项目状态缺失、无效或结构不受支持，未执行移除')
@@ -14416,7 +14440,7 @@ async function freshCodexNewThreadContext() {
   if (codexRecord(accountResult).requiresOpenaiAuth === true && !codexRecord(accountResult).account) throw codexError('not-authenticated', 'Codex authentication required')
   const quota = sanitizeCodexQuota(rateResult, accountResult)
   const catalog = sanitizeCodexModelList(modelResult)
-  const registry = readCodexNativeRegistry()
+  const registry = await readCodexNativeRegistry({ refresh: true })
   const receivedAt = Date.now()
   return {
     quota: { version: 2, status: 'ok', ...quota, updatedAt: receivedAt },
@@ -14616,9 +14640,10 @@ function publishCompanionCodexAlias(key, actionAlias, fallbackTarget = null, met
 async function readCompanionCodexOpenTarget(key) {
   if (typeof key !== 'string' || !/^[a-f0-9]{32}$/.test(key)) return null
   const scope = currentCodexInventoryScope()
-  const registry = readCodexNativeRegistry()
+  const registry = await readCodexNativeRegistry({ refresh: true })
   const rows = await listAllCodexThreads(false, { fresh: true, scope })
-  if (!codexSnapshotScopeCurrent(scope) || readCodexNativeRegistry().fingerprint !== registry.fingerprint) return null
+  const currentRegistry = await readCodexNativeRegistry({ refresh: true })
+  if (!codexSnapshotScopeCurrent(scope) || currentRegistry.fingerprint !== registry.fingerprint) return null
   const matches = rows.filter((value) => {
     const thread = codexRecord(value)
     return validCodexThreadId(thread.id) && !codexRetiredThreadIds.has(thread.id)

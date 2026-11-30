@@ -800,6 +800,7 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
     if (codexDesktopIsPlanImplementationRequest(request)
       || codexDesktopIsPlanChoiceRequest(request)
       || method === 'item/tool/requestuserinput'
+      || method === 'item/tool/requestoptionpicker'
       || method === 'requestuserinput'
       || type === 'userinput'
       || type === 'optionpicker'

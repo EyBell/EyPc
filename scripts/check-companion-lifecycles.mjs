@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { createRequire } from 'node:module'
-import { basename, dirname, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Script } from 'node:vm'
 import * as zlib from 'node:zlib'
@@ -2126,6 +2127,7 @@ async function checkHotTargetedInventory(require, source) {
   held = true
   attach = true
   const stale = recover(new Map([['nested', { queuedAt: 1 }]]), {})
+  await Promise.resolve()
   assert.deepEqual(sentTurns, [['thread/turns/list', 'nested']], 'the targeted Turn RPC starts while attachment evidence is still pending')
   const attached = attach
   attach = null
@@ -2854,7 +2856,7 @@ function checkRolloutTailSampleReuse(source) {
   return 1
 }
 
-function checkInventoryProjectAssignments(source) {
+async function checkInventoryProjectAssignments(require, source) {
   const start = source.indexOf('function codexThreadNativeProject(')
   const end = source.indexOf('\nfunction sanitizeCodexTurnStatus(', start)
   assert(start >= 0 && end > start)
@@ -2881,7 +2883,56 @@ function checkInventoryProjectAssignments(source) {
   assert.equal(fallback.assignments.get(other.id).project, secondary)
   assert.equal(fallback.sideRelations.size, 0)
   assert.throws(() => assign([child], registry, new Map()), /native project roots are ambiguous/)
-  return 3
+  const fs = require('node:fs')
+  const { DatabaseSync } = require('node:sqlite')
+  const { createCodexNativeRegistry } = require('./codex/native-registry.cjs')
+  const directory = mkdtempSync(join(tmpdir(), 'eypc-codex-project-registry-'))
+  try {
+    const primaryFile = join(directory, 'global.json')
+    const oldProjects = {
+      primary: { id: 'primary', name: 'Primary', rootPaths: ['/work/primary'] },
+      secondary: { id: 'secondary', name: 'Secondary', rootPaths: ['/work/secondary'] }
+    }
+    const oldSettings = { 'local-projects': oldProjects, 'thread-project-assignments': {},
+      'project-order': ['primary', 'secondary'], 'projectless-thread-ids': [] }
+    fs.writeFileSync(primaryFile, JSON.stringify(oldSettings))
+    const codexError = (code, message) => Object.assign(new Error(message), { code })
+    const nativeRegistry = createCodexNativeRegistry({
+      fs, execFile: require('node:child_process').execFile, codexError,
+      codexRecord: value => value && typeof value === 'object' && !Array.isArray(value) ? value : {},
+      codexNativeString: value => typeof value === 'string' ? value : '',
+      codexNormalizeNativeRoot: value => value, validCodexThreadId: Boolean
+    })
+    const readStart = source.indexOf('function readCodexNativeRegistry(')
+    const readEnd = source.indexOf('\n/** The desktop unread set', readStart)
+    assert(readStart >= 0 && readEnd > readStart)
+    const read = new Script(`${source.slice(readStart, readEnd)}\nreadCodexNativeRegistry`).runInNewContext({
+      fs, codexError, codexNativeRegistry: nativeRegistry, codexNativeStatePaths: () => ({ primary: primaryFile }),
+      parseCodexNativeRegistryText: nativeRegistry.parseCodexNativeRegistryText,
+      CODEX_NATIVE_STATE_MAX_BYTES: 4 * 1024 * 1024, codexRuntimeDiagnostics: null, codexRecord: value => value || {}
+    })
+    const radarRoot = { id: 'radar-root', cwd: '/work/radar' }
+    const threeRoots = [{ id: 'first', cwd: '/work/primary' }, other, radarRoot]
+    const legacy = await read({ refresh: true })
+    assert.equal(assign(threeRoots, legacy, new Map()).assignments.size, 2)
+    const database = new DatabaseSync(join(directory, 'global.sqlite'))
+    try {
+      database.exec('CREATE TABLE settings (scope TEXT, key TEXT, value TEXT, PRIMARY KEY (scope, key))')
+      const insert = database.prepare('INSERT INTO settings (scope, key, value) VALUES (?, ?, ?)')
+      const projects = { ...oldProjects, radar: { id: 'radar', name: 'Radar', rootPaths: ['/work/radar'] } }
+      for (const [key, value] of Object.entries({ ...oldSettings, 'local-projects': projects })) {
+        insert.run('global', key, JSON.stringify(value))
+      }
+      insert.run('unrelated', 'local-projects', '{}')
+    } finally { database.close() }
+    const current = await read({ refresh: true })
+    const assigned = assign(threeRoots, current, new Map()).assignments
+    assert.equal(assigned.size, 3, 'a valid legacy mirror cannot mask a registered native root')
+    assert.equal(assigned.get(radarRoot.id).project.name, 'Radar')
+    assert.equal(read().fingerprint, current.fingerprint, 'hot projection reuses the verified project source')
+    assert.deepEqual(JSON.parse(fs.readFileSync(primaryFile, 'utf8')), oldSettings)
+  } finally { rmSync(directory, { recursive: true, force: true }) }
+  return 8
 }
 
 function checkMemberRequestWatermarks(source, fixture) {
@@ -4385,7 +4436,7 @@ export async function checkCompanionLifecycles(assetRoot) {
   checked += await checkTurnReadScope(require, source)
   checked += await checkTargetedTurnReadScope(require, source)
   checked += checkRolloutTailSampleReuse(source)
-  checked += checkInventoryProjectAssignments(source)
+  checked += await checkInventoryProjectAssignments(require, source)
   checked += checkMemberRequestWatermarks(source, fixture)
   checkRolloutInputResume(require, source, fixture, codexBranchObservationV7)
   checked += checkRolloutSideCompletion(require, source, fixture)

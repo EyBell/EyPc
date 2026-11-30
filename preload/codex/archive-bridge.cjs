@@ -300,7 +300,7 @@ function createCodexArchiveBridge(dependencies = {}) {
     context.threadId = entry.threadId
     context.lastStage = 'archive-preflight'
     try {
-      const registry = readCodexNativeRegistry()
+      const registry = await readCodexNativeRegistry({ refresh: true })
       if (registry.fingerprint !== expectedSourceFingerprint || entry.sourceFingerprint !== expectedSourceFingerprint) {
         return retainCodexArchiveTask(context, 'failed', 'source-changed', 'Codex 项目状态已更新，未执行归档')
       }
@@ -640,7 +640,7 @@ function createCodexArchiveBridge(dependencies = {}) {
       return emptyResult('expired-alias', '项目动作已过期，请刷新后重试')
     }
     try {
-      const registry = readCodexNativeRegistry()
+      const registry = await readCodexNativeRegistry({ refresh: true })
       if (registry.fingerprint !== expectedSourceFingerprint || action.sourceFingerprint !== expectedSourceFingerprint) {
         return emptyResult('source-changed', 'Codex 项目状态已更新，未执行批量归档')
       }
@@ -656,7 +656,7 @@ function createCodexArchiveBridge(dependencies = {}) {
       const desktopSyncedKeys = []
       const desktopSyncFailedKeys = []
       for (let batchStart = 0; batchStart < candidates.length; batchStart += 20) {
-        if (readCodexNativeRegistry().fingerprint !== expectedSourceFingerprint) {
+        if ((await readCodexNativeRegistry({ refresh: true })).fingerprint !== expectedSourceFingerprint) {
           for (const thread of candidates.slice(batchStart)) failed.push({ key: threadKey(thread.id), errorCode: 'source-changed' })
           break
         }

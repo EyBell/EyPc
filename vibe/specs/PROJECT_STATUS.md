@@ -1,5 +1,14 @@
 # EyPc Project Status Hub
 
+<a id="codex-native-project-registry-build-261130"></a>
+
+- 2026-11-30，EyPc 优先读取 Codex SQLite 项目登记，补齐 18:32 实样中遗漏的进行中任务。18:38:09.712 主检出整包为 `host-466015c89166113adaa4` / `renderer-007c7b14b36ac643242c`。18:41:27.494 重载握手 match 该四元组。18:43:46 新宿主 #27 active=2，与 Codex 近期两条 active 一致；双域融合当时 idle，Main 隐藏，完整首包待证。该整包不是本提交树。本提交隔离 closeout 为 V7 / `host-60457523d106249d294e` / `renderer-3f204345d4482d2c3b77`，builtAt `2026-11-30T10:58:42.205Z`。[漏计修复与回放](261114/codex-state-sync/delivery.md#codex-native-project-registry-261130)
+
+<a id="native-option-picker-build-261130"></a>
+
+- 2026-11-30 17:49:45.243，北京时间。EyPc 接收 Codex 原生选项请求并识别为待输入。当时候选为 `host-b59364fedaea4d4d167d` / `renderer-1ba7fd796a958f0fb698`。18:03:16.854 重启后实载与该候选匹配。进行中、完成未读以及部分子轮状态已与原生对上。完整首包、两窗可见和原生待输入转换待核。本提交只纳入选项请求映射和 54 个检查点的门禁。[状态修复与回放](261114/codex-state-sync/delivery.md#native-option-picker-261130)
+
+
 <a id="v7-hot-sync-architecture-build-261126"></a>
 
 - 2026-11-26 20:12:37.439，北京时间。Codex 定向补证、V7 按根增量归约和配套验收脚本通过 `closeout`。产物为 `V7` / `host-bad0020f30bd39d9900f` / `renderer-e3ce089d0e5d04078982`，builtAt `2026-11-26T12:12:37.439Z`。107 组预加载资源与当前输入一致。统一脚本仍确认实载 15:18 版。新版状态、两窗同包可见和两组 P95 待重载复验。[实施与验收](261114/codex-state-sync/delivery.md#v7-hot-sync-architecture-261126)

@@ -112,7 +112,7 @@ export function checkCompanionNativeUnread(assetRoot) {
     && event.outcome === 'superseded'))
   clock += 4_000
   assert.equal(observation.nativeRead(main, binding), 'reread', 'a timed-out dispatch cannot clear the next completion')
-  const { codexDesktopIpcVersionAccepted } = require('./codex/desktop-protocol.cjs')
+  const { codexDesktopIpcVersionAccepted, codexDesktopStreamMessageDecision } = require('./codex/desktop-protocol.cjs')
   const file = resolve(assetRoot, assetRoot.endsWith('preload') ? 'index.js' : 'preload.js')
   const source = readFileSync(file, 'utf8')
   for (const version of [1, 2, 3]) assert(codexDesktopIpcVersionAccepted('thread-read-state-changed', version), `native unread protocol v${version}`)
@@ -123,6 +123,30 @@ export function checkCompanionNativeUnread(assetRoot) {
     timestampMs: value => Number(value) || 0, nextLiveEvidenceSequence: () => 30 })
   const project = (bridge) => projector.codexDesktopCompanionInteractionsForParent(
     bridge, 'parent', { key: 'root-key', lastTurnStartedAt: 1000 }, () => 'synthetic-side-ref', () => true)
+  const optionPicker = { id: 42, method: 'item/tool/requestOptionPicker',
+    params: { threadId: 'parent', turnId: 'synthetic-turn' } }
+  const runtime = { type: 'active', activeFlags: [] }
+  const decide = (change, previousShadow) => codexDesktopStreamMessageDecision({
+    type: 'broadcast', method: 'thread-stream-state-changed', version: 11, sourceClientId: 'desktop',
+    params: { hostId: 'local', conversationId: 'parent', change }
+  }, {
+    clientId: 'eypc', validThreadId: id => id === 'parent', previousShadow,
+    requestSupported: request => Boolean(projector.codexDesktopRequestFlag(request))
+  })
+  const optionPickerSnapshot = { type: 'snapshot', revision: 2,
+    conversationState: { threadRuntimeStatus: runtime, requests: [optionPicker] } }
+  assert.equal(decide(optionPickerSnapshot).kind, 'snapshot', 'native option picker is accepted in a snapshot')
+  assert.equal(decide({ type: 'patches', revision: 2, baseRevision: 1,
+    patches: [{ op: 'add', path: ['requests', 0], value: optionPicker }]
+  }, { ownerClientId: 'desktop', revision: 1 }).kind, 'patches', 'native option picker is accepted in a live patch')
+  const pickerShadow = { requestSetComplete: true, requestSetRevision: 30,
+    requests: [projector.codexDesktopProjectedRequest(optionPicker)] }
+  const picker = project({ shadows: new Map([['parent', pickerShadow]]), sideShadows: new Map() }).interactions
+  assert.deepEqual(picker.map(value => [value.taskKey, value.kind, value.state, value.exact]),
+    [['root-key', 'user-input', 'opened', true]], 'native option picker emits exact pending input without a runtime flag')
+  assert.equal(decide({ ...optionPickerSnapshot, conversationState: { threadRuntimeStatus: runtime,
+    requests: [{ ...optionPicker, method: 'synthetic/unsupported' }]
+  } }).reason, 'request-unsupported', 'unknown requests still require protocol recovery')
   const own = { requestSetComplete: true, requestSetRevision: 20, requests: [] }
   const child = { parentThreadId: 'parent', requestSetComplete: true, requestSetRevision: 21,
     currentCanonicalTurn: { startedAt: 2000 }, requests: [{ type: 'userInput', method: 'requestUserInput', interactionRef: 'a'.repeat(32), observedSequence: 21, identityExact: true }] }
@@ -334,7 +358,7 @@ export function checkCompanionNativeUnread(assetRoot) {
   assert.equal(queries[0].options.settleSnapshotTerminal, true)
   assert.equal(resolution.codexSnapshotTerminalReady({ startedAt: 100 }, 0, '', false, true), true, 'exact inactive member terminal can settle at first successful read')
   assert.equal(resolution.codexSnapshotTerminalReady({ startedAt: 100 }, 200, 'inProgress', true, true), false, 'idle cannot authorize an older member epoch')
-  return 50
+  return 54
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

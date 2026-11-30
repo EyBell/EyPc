@@ -1,5 +1,7 @@
 'use strict'
 
+const { resolveSqliteBin, querySqliteCli } = require('../sqlite-readonly.cjs')
+
 /**
  * Validates the Codex desktop app's global-state registry and projects it into
  * the shape EyPc reads.
@@ -18,9 +20,8 @@
  * exercised with a hostile document directly, which under the entry required
  * the whole preload sandbox.
  *
- * Pure: text in, structure out. The filesystem reads and the size cap stay with
- * the caller, so this module never decides *whether* to read — only whether
- * what was read is admissible.
+ * The JSON parser also validates the read-only projection of current Desktop
+ * settings. The legacy file transaction uses the parser directly.
  */
 
 const CODEX_NATIVE_REGISTRY_REVISION = 'codex-native-registry-v1'
@@ -38,6 +39,10 @@ const CODEX_NATIVE_DIAGNOSTIC_FIELDS = new Set([
   'pinned-thread-ids',
   'projectless-thread-ids'
 ])
+const PROJECT_SETTINGS_MAX_BYTES = 4 * 1024 * 1024
+const PROJECT_SETTINGS_SQL = `SELECT key,
+  CASE WHEN SUM(length(CAST(value AS BLOB))) OVER () <= ${PROJECT_SETTINGS_MAX_BYTES} THEN value END AS value
+  FROM settings WHERE scope = 'global' AND key IN (${[...CODEX_NATIVE_DIAGNOSTIC_FIELDS].map(key => `'${key}'`).join(',')})`
 
 function createCodexNativeRegistry(dependencies = {}) {
   const crypto = dependencies.crypto || require('node:crypto')
@@ -46,6 +51,9 @@ function createCodexNativeRegistry(dependencies = {}) {
   const codexNativeString = dependencies.codexNativeString
   const validCodexThreadId = dependencies.validCodexThreadId
   const codexNormalizeNativeRoot = dependencies.codexNormalizeNativeRoot
+  const fs = dependencies.fs
+  let projectState
+  let projectRead
   for (const [name, value] of Object.entries({ codexError, codexRecord, codexNativeString, validCodexThreadId, codexNormalizeNativeRoot })) {
     if (typeof value !== 'function') throw new TypeError(`codex native registry requires ${name}`)
   }
@@ -172,12 +180,89 @@ function createCodexNativeRegistry(dependencies = {}) {
     }
   }
 
+  function projectDatabase(primary) {
+    if (!fs || typeof primary !== 'string' || !primary.endsWith('.json')) return null
+    const file = `${primary.slice(0, -5)}.sqlite`
+    const stat = (name) => {
+      try { return fs.statSync(name) } catch (error) {
+        if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null
+        throw invalid('', 'Codex native project database is unavailable')
+      }
+    }
+    const main = stat(file)
+    if (!main?.isFile?.()) return null
+    const wal = stat(`${file}-wal`)
+    const identity = `${file}:${main.dev}:${main.ino}:${main.birthtimeMs}`
+    const signature = `${identity}:${main.size}:${main.mtimeMs}:${wal?.ino}:${wal?.size}:${wal?.mtimeMs}`
+    return { file, identity, signature }
+  }
+
+  async function readSqliteProjectState(database) {
+    let rows
+    try {
+      const bin = resolveSqliteBin(fs, dependencies.sqliteBin)
+      if (bin && typeof dependencies.execFile === 'function') {
+        rows = await querySqliteCli(dependencies, bin, database.file, PROJECT_SETTINGS_SQL, {
+          timeout: 1500, maxBuffer: PROJECT_SETTINGS_MAX_BYTES * 2
+        })
+      } else {
+        const Database = dependencies.DatabaseSync || require('node:sqlite').DatabaseSync
+        const connection = new Database(database.file, { readOnly: true })
+        try { rows = connection.prepare(PROJECT_SETTINGS_SQL).all() } finally { connection.close() }
+      }
+    } catch (error) {
+      if (/no such table: settings\b/i.test(String(error.message))) return null
+      throw invalid('', 'Codex native project database is unavailable')
+    }
+    if (!rows.some(row => row.key === 'local-projects')) return null
+    const value = Object.create(null)
+    for (const row of rows) {
+      if (!CODEX_NATIVE_DIAGNOSTIC_FIELDS.has(row.key) || typeof row.value !== 'string' || Object.hasOwn(value, row.key)) {
+        throw invalid()
+      }
+      try { value[row.key] = JSON.parse(row.value) } catch { throw invalid(row.key) }
+    }
+    const text = JSON.stringify(value)
+    parseCodexNativeRegistryText(text, { includeThreadPins: false })
+    return text
+  }
+
+  async function refreshSqliteProjectState(primary) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const database = projectDatabase(primary)
+      if (!database) {
+        projectState = undefined
+        return null
+      }
+      if (projectState?.signature === database.signature) return projectState.text
+      if (projectRead?.signature !== database.signature) {
+        const operation = readSqliteProjectState(database)
+        projectRead = { signature: database.signature, operation }
+      }
+      const request = projectRead
+      let text
+      try { text = await request.operation } finally {
+        if (projectRead === request) projectRead = undefined
+      }
+      if (projectDatabase(primary)?.signature !== database.signature) continue
+      projectState = { ...database, text }
+      return text
+    }
+    throw invalid('', 'Codex native project database changed during the read')
+  }
+
+  function cachedSqliteProjectState(primary) {
+    return projectState && projectDatabase(primary)?.identity === projectState.identity ? projectState.text : null
+  }
+
   return {
     revision: CODEX_NATIVE_REGISTRY_REVISION,
     codexNativeStringList,
     codexProjectKey,
     codexStableNativeProjection,
-    parseCodexNativeRegistryText
+    parseCodexNativeRegistryText,
+    refreshSqliteProjectState,
+    cachedSqliteProjectState
   }
 }
 
