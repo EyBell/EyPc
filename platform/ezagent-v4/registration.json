@@ -1,0 +1,78 @@
+{
+  "schema": "ez.plugin-registration.v4",
+  "pluginId": "ez.eypc",
+  "actions": [
+    {
+      "schema": "ez.action.v4",
+      "id": "eypc.companion.snapshot",
+      "title": "EyPc Companion snapshot",
+      "description": "Read the bounded anonymous Codex task projection for the current EyPc Worker generation.",
+      "inputSchemaId": "ez.eypc.snapshot-input.v4",
+      "outputSchemaId": "ez.eypc.snapshot-output.v4",
+      "capabilityId": "eypc.companion",
+      "risk": "low",
+      "exposure": { "ui": true, "cli": false, "mcp": false, "workflow": false, "plugin": false },
+      "requiresApproval": false,
+      "requiresUserGesture": false,
+      "dataScopes": [],
+      "timeoutMs": 5000
+    }
+  ],
+  "capabilities": [
+    {
+      "schema": "ez.capability.v4",
+      "id": "eypc.companion",
+      "title": "EyPc Companion",
+      "risk": "low",
+      "operations": ["read"],
+      "permissions": [],
+      "platforms": ["macos"],
+      "unavailableBehavior": "fail_closed"
+    }
+  ],
+  "schemas": [
+    {
+      "id": "ez.eypc.snapshot-input.v4",
+      "definition": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "urn:ezagent:contract:ez.eypc.snapshot-input.v4",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      }
+    },
+    {
+      "id": "ez.eypc.snapshot-output.v4",
+      "definition": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "urn:ezagent:contract:ez.eypc.snapshot-output.v4",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["workerGeneration", "packageRevision", "topologyRevision", "sourceStatus", "complete", "tasks"],
+        "properties": {
+          "workerGeneration": { "type": "string", "format": "uuid" },
+          "packageRevision": { "type": "integer", "minimum": 0 },
+          "topologyRevision": { "type": "integer", "minimum": 0 },
+          "sourceStatus": { "enum": ["ready", "degraded", "unavailable"] },
+          "complete": { "type": "boolean" },
+          "tasks": {
+            "type": "array",
+            "maxItems": 256,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["taskRef", "phase", "unread", "semanticRevision", "canOpen"],
+              "properties": {
+                "taskRef": { "type": "string", "pattern": "^h:[0-9a-f]{32}$" },
+                "phase": { "enum": ["running", "waiting-input", "waiting-approval", "completed", "stopped", "unknown"] },
+                "unread": { "type": ["boolean", "null"] },
+                "semanticRevision": { "type": "integer", "minimum": 0 },
+                "canOpen": { "const": false }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}
