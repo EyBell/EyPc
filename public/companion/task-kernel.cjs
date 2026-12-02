@@ -607,6 +607,11 @@ function normalizeEvidenceNode(value, provider, enabledProviders, observationGen
     }
   }, enabledProviders)
   if (node) assignTimestampPrecision(node, activityCandidate)
+  if (node && hostEvidence && provider === 'codex' && typeof metadata.requestCoverageIncomplete === 'boolean'
+    && finiteInteger(metadata.requestCoverageRevision) > 0) {
+    node.requestCoverageIncomplete = metadata.requestCoverageIncomplete
+    node.requestCoverageRevision = finiteInteger(metadata.requestCoverageRevision)
+  }
   if (node && hostEvidence && provider === 'codex' && node.role === 'root') {
     const complete = metadata.relationCoverageComplete
     const generation = finiteInteger(metadata.relationCoverageGeneration)
@@ -716,6 +721,8 @@ function publicRootTask(task) {
     standaloneEligible: _standaloneEligible,
     error: _error,
     metadataPartial: _metadataPartial,
+    requestCoverageIncomplete: _requestCoverageIncomplete,
+    requestCoverageRevision: _requestCoverageRevision,
     activityObserved: _activityObserved,
     codexLaneGenerations: _codexLaneGenerations,
     codexNativePin: _codexNativePin,
@@ -904,18 +911,13 @@ function derivedDynamicGroup(task) {
 }
 
 /** 公开相位、分组、快捷键环都从这里算出；先拍 canonicalPhase，再决定显示组。 */
-function finalizeTask(task, pauseStorageReady = true) {
+function finalizeTask(task, pauseStorageReady = true, applyManualPhase = true) {
   const revisionAt = finiteInteger(task.revisionAt)
   const next = { ...task, revisionAt }
   // The hand-set phase stands in only while the canonical phase is `unknown`,
   // and it is applied here — the one point every task passes through — so
   // groups, cycle tier, counts and capabilities all read a single phase rather
   // than an icon that disagrees with the group it sits in.
-  //
-  // Retirement is the episode test rather than a comparison against `phase`.
-  // This function re-runs on every local commit, and by then `phase` already
-  // carries the applied override; reading that back as genuine evidence would
-  // drop the entry on the next pin toggle.
   //
   // `statusEnteredAt <= manualPhaseSetAt` instead asks whether this is still the
   // one `unknown` stretch that was already running when the user chose. Leaving
@@ -929,7 +931,7 @@ function finalizeTask(task, pauseStorageReady = true) {
   // the task "was previously unknown" would put evidence reasoning in the hands
   // of the UI.
   next.canonicalPhase = next.phase
-  if (next.manualPhase && next.phase === 'unknown' && finiteInteger(next.statusEnteredAt) <= next.manualPhaseSetAt) {
+  if (applyManualPhase && next.manualPhase && next.phase === 'unknown' && finiteInteger(next.statusEnteredAt) <= next.manualPhaseSetAt) {
     next.phase = next.manualPhase
   }
   if (next.planReady && !next.planLifecycleRevision) {
@@ -1025,6 +1027,11 @@ function assignSemanticRevision(previous, next) {
   return { task: next, changed }
 }
 
+function activeBadgeKeys(tasks) {
+  return tasks.filter(task => !task.hidden && !task.paused && task.capabilities.open
+    && task.phase === 'running' && (task.dynamicEligible || taskPinned(task))).map(task => task.key)
+}
+
 function buildViews(tasks) {
   const views = emptyViews()
   const visible = tasks.filter((task) => !task.hidden && !task.paused)
@@ -1039,9 +1046,7 @@ function buildViews(tasks) {
   // suppressed by the generic cycle. Dedicated entries remain available.
   const countable = visible.filter((task) => task.capabilities.open)
   views.counts.input = countable.filter((task) => derivedAttentionState(task) === 'input').length
-  views.counts.active = countable.filter((task) => (
-    task.phase === 'running' && (task.dynamicEligible || taskPinned(task))
-  )).length
+  views.counts.active = activeBadgeKeys(tasks).length
   views.counts.unread = countable.filter(hasCompletedUnread).length
 
   const cycleCandidates = [...visible]
@@ -1106,6 +1111,9 @@ function createCompanionTaskKernel(dependencies = {}) {
   const diagnosticMemberSignatures = new Map()
   const diagnosticStateSignatures = new Map()
   const diagnosticActivitySignatures = new Map()
+  const diagnosticByPackage = new WeakMap()
+  let lastDiagnostic = null
+  let lastOpenIdentity = '[]'
   const preflight = typeof dependencies.preflight === 'function' ? dependencies.preflight : null
   const refreshProviders = typeof dependencies.refreshProviders === 'function' ? dependencies.refreshProviders : null
   const persistPlanPause = typeof dependencies.persistPlanPause === 'function' ? dependencies.persistPlanPause : () => true
@@ -1295,6 +1303,7 @@ function createCompanionTaskKernel(dependencies = {}) {
     currentPackage.packageRevision = ++packageSequence
     currentPackage.publishedAt = now()
     lastSemantic = semantic
+    sealDiagnosticRevision()
     retainVisiblePackage(currentPackage)
     emitPackage(currentPackage)
   })
@@ -1797,7 +1806,7 @@ function createCompanionTaskKernel(dependencies = {}) {
     commitLocalTaskState(task, { unread: false, unreadKnown: true }, 'provider-open-read-hint')
   }
 
-  function finalizeCanonicalTask(task) {
+  function finalizeCanonicalTask(task, applyManualPhase = false) {
     const anchor = visibilityAnchor(task)
     const next = { ...task }
     if (providerTraits(next.provider).readAcknowledgements && next.unread === true) {
@@ -1809,7 +1818,7 @@ function createCompanionTaskKernel(dependencies = {}) {
     return finalizeTask({
       ...next,
       dynamicEligible: anchor > 0 && anchor + dynamicWindowMs > now()
-    })
+    }, true, applyManualPhase)
   }
 
   function scheduleVisibilityTransition() {
@@ -2018,6 +2027,7 @@ function createCompanionTaskKernel(dependencies = {}) {
     topologyMemberIndex = null
     currentPackage = next
     lastSemantic = semanticPackage(next)
+    sealDiagnosticRevision()
     retainVisiblePackage(currentPackage)
     actions.sync({ enabled, ready: false, providers, targets: [], authoritative: true })
     navigation.sync({ lease: navigationLease, enabled, providers, ready: false, targets: [], cycleKeys: [] })
@@ -2508,7 +2518,7 @@ function createCompanionTaskKernel(dependencies = {}) {
         }
       }
       const aggregate = inputsSame ? previousInputs.aggregate : aggregateKernelRoot(root, members, admittedRelationsByChild)
-      const canonical = finalizeCanonicalTask(aggregate)
+      const canonical = finalizeCanonicalTask(aggregate, true)
       const relationByChild = inputsSame ? previousInputs.relationByChild : new Map()
       const requestSetByChild = inputsSame ? previousInputs.requestSetByChild : new Map()
       const openByChild = inputsSame ? previousInputs.openByChild : new Map()
@@ -2524,7 +2534,9 @@ function createCompanionTaskKernel(dependencies = {}) {
         continueReady: packageContinueReady === true,
         relationByChild, requestSetByChild, openByChild
       })
-      const finalized = publicRootTask(finalizeTask(shortcutReads.project(canonical, members), !pauseRecoveryPending))
+      const projected = shortcutReads.project(canonical, members)
+      const finalized = publicRootTask(projected === canonical && !pauseRecoveryPending ? canonical
+        : finalizeTask({ ...projected, phase: canonical.canonicalPhase }, !pauseRecoveryPending))
       const previous = previousPublicByKey.get(finalized.key)
       if (!inputsSame) {
       // Diagnose the actual admitted topology, not discovery candidates. Never
@@ -2660,14 +2672,18 @@ function createCompanionTaskKernel(dependencies = {}) {
 
   function publishTaskPackage(next, { evidenceDraft, reusedProjection = false, rescheduleNoop = false, reorder = false, onChanged } = {}) {
     const previous = currentPackage
-    const unchanged = reusedProjection && next.complete === previous.complete && next.focusedKey === previous.focusedKey
+    const diagnosis = collectCodexDiagnostics()
+    const openIdentity = diagnosis.identity
+    const unchanged = reusedProjection && openIdentity === lastOpenIdentity
+      && next.complete === previous.complete && next.focusedKey === previous.focusedKey
       && PROVIDERS.every(provider => next.providerHealth[provider].status === previous.providerHealth[provider].status
         && next.providerHealth[provider].errorCode === previous.providerHealth[provider].errorCode)
     const semantic = unchanged ? lastSemantic : semanticPackage(next)
-    if (semantic === lastSemantic) {
+    if (semantic === lastSemantic && openIdentity === lastOpenIdentity) {
       // Evidence watermarks advance even when there is no visible change.
       if (evidenceDraft) {
         currentPackage = { ...next, packageRevision: previous.packageRevision, publishedAt: previous.publishedAt }
+        if (lastDiagnostic) diagnosticByPackage.set(currentPackage, lastDiagnostic)
         record({
           level: 'debug', scope: 'task-kernel', event: 'same-state-no-op', outcome: 'ignored',
           ...(reusedProjection ? { cache: 'projection-reused' } : {}),
@@ -2682,6 +2698,8 @@ function createCompanionTaskKernel(dependencies = {}) {
     next.publishedAt = now()
     currentPackage = next
     lastSemantic = semantic
+    lastOpenIdentity = openIdentity
+    rememberDiagnosticPackage(next, diagnosis.byRoot)
     retainVisiblePackage(currentPackage)
     if (evidenceDraft) {
       recordPhaseTransitionsOnChange(previous.tasks, next.tasks, evidenceDraft)
@@ -2695,7 +2713,8 @@ function createCompanionTaskKernel(dependencies = {}) {
   }
 
   function refreshCanonicalTasks(reason) {
-    if (!nodeStore.size) return publishLocalTasks(currentPackage.tasks.map(finalizeCanonicalTask), reason)
+    if (!nodeStore.size) return publishLocalTasks(currentPackage.tasks.map((task) =>
+      finalizeCanonicalTask({ ...task, phase: task.canonicalPhase || task.phase }, true)), reason)
     for (const [key, task] of nodeStore) nodeStore.set(key, finalizeCanonicalTask(task))
     return publishPrivateTopology(reason)
   }
@@ -3170,6 +3189,13 @@ function createCompanionTaskKernel(dependencies = {}) {
         activityRebases.get(incoming.key)
       )
       if (hostEvidence && incoming.provider === 'codex') {
+        const coverageRevision = finiteInteger(incoming.requestCoverageRevision)
+        const currentTurn = !incoming.causalKey || incoming.causalKey === reconciled.task.causalKey
+          && incoming.causalDomain === reconciled.task.causalDomain
+        if (coverageRevision > finiteInteger(previous?.requestCoverageRevision) && currentTurn) {
+          reconciled.task.requestCoverageIncomplete = incoming.requestCoverageIncomplete
+          reconciled.task.requestCoverageRevision = coverageRevision
+        }
         const seen = previous?.codexLaneGenerations
         const lanes = incomingLaneGenerations.codex
         reconciled.task.codexLaneGenerations = {
@@ -3433,7 +3459,12 @@ function createCompanionTaskKernel(dependencies = {}) {
       if (!admittedProviders.length) return null
     }
     const admitted = new Set(admittedProviders)
-    const batches = Object.fromEntries(admittedProviders.map(provider => [provider, normalizedBatches[provider]]))
+    // A failed snapshot supplies health, while its last verified evidence
+    // remains current. Independently witnessed live deltas have their own lane.
+    const unavailableSnapshots = new Set(admittedProviders.filter(provider => producer !== 'host-evidence'
+      && draft.providerHealth?.[provider]?.status === 'unavailable'))
+    const batches = Object.fromEntries(admittedProviders.filter(provider => !unavailableSnapshots.has(provider))
+      .map(provider => [provider, normalizedBatches[provider]]))
     const normalizePending = batch => normalizeEvidenceBatch(batch, 'codex', draft, 'host-evidence')
     const before = (pending?.before || []).map(normalizePending)
     const after = (pending?.after || []).map(normalizePending)
@@ -3447,7 +3478,7 @@ function createCompanionTaskKernel(dependencies = {}) {
 
     const lanes = normalizeSourceLaneGenerations(currentPackage.sourceLaneGenerations)
     const incomingLanes = normalizeSourceLaneGenerations(draft.sourceLaneGenerations)
-    for (const provider of PROVIDERS) if (!admitted.has(provider)) incomingLanes[provider] = { ...lanes[provider] }
+    for (const provider of PROVIDERS) if (!batches[provider]) incomingLanes[provider] = { ...lanes[provider] }
     const replayKey = `${producer}:${cacheProvider}`
     const equivalentEvidence = hostEvidence && !refreshPauses && !before.length && !after.length
       && lastReducedEvidence?.key === replayKey && lastReducedEvidence.package === currentPackage
@@ -3457,11 +3488,11 @@ function createCompanionTaskKernel(dependencies = {}) {
     const cacheAdmitted = Boolean(cacheProvider && providerCoverageAdmitted(batches[cacheProvider], cacheHealth))
     const cacheWasVerified = Boolean(cacheProvider && providerCacheStates.get(cacheProvider) === 'cached')
     if (cacheProvider && !cacheAdmitted) disarmUnverifiedProviderBatch(batches[cacheProvider])
-    const replayPending = !cacheProvider || cacheAdmitted
-      || cacheProvider === 'codex' && (cacheHealth === 'ready' || cacheHealth === 'degraded')
+    const replayPending = !unavailableSnapshots.has('codex') && (!cacheProvider || cacheAdmitted
+      || cacheProvider === 'codex' && (cacheHealth === 'ready' || cacheHealth === 'degraded'))
     const observedKeys = new Set()
     const previousPauseKeys = new Set([...pauseReceipts.keys()].filter(key => nodeStore.has(key)))
-    const admission = before.length ? new Map(batches.codex.nodes.map(node => [node.key, node])) : null
+    const admission = replayPending && before.length ? new Map(batches.codex.nodes.map(node => [node.key, node])) : null
     const reducePending = (batch, seed) => {
       const generations = Object.fromEntries(SOURCE_LANES.map(lane => [lane, batch.channels[lane].generation]))
       return reduceEvidenceBatches({ producer: 'host-evidence' }, { codex: batch }, { codex: generations }, lanes,
@@ -3516,7 +3547,7 @@ function createCompanionTaskKernel(dependencies = {}) {
     const nextComplete = cacheProvider
       ? cacheWasVerified && !cacheAdmitted ? currentPackage.complete : cacheComplete()
       : draft.complete === true
-      && (currentPackage.complete || pending !== false && observedProviders.length === enabledProviders.size)
+      && (currentPackage.complete || pending !== false && !unavailableSnapshots.size && observedProviders.length === enabledProviders.size)
     const continueReadinessChanged = packageContinueReady !== nextComplete
     packageContinueReady = nextComplete
     const reusedProjection = hostEvidence && Boolean(topologyFingerprint) && !refreshPauses && !graphChanged
@@ -3552,7 +3583,7 @@ function createCompanionTaskKernel(dependencies = {}) {
       sourceGenerations: Object.fromEntries(PROVIDERS.map((provider) => [
         provider,
         Math.max(finiteInteger(currentPackage.sourceGenerations?.[provider]),
-          admitted.has(provider) ? finiteInteger(draft.sourceGenerations?.[provider]) : 0)
+          batches[provider] ? finiteInteger(draft.sourceGenerations?.[provider]) : 0)
       ])),
       sourceLaneGenerations: lanes,
       providerHealth: Object.fromEntries(PROVIDERS.map((provider) => {
@@ -3752,7 +3783,7 @@ function createCompanionTaskKernel(dependencies = {}) {
       return publishPrivateTopology(reason)
     }
     return publishLocalTasks(currentPackage.tasks.map((candidate) => candidate.key === task.key
-      ? finalizeCanonicalTask({ ...candidate, ...patch })
+      ? finalizeCanonicalTask({ ...candidate, phase: candidate.canonicalPhase || candidate.phase, ...patch }, true)
       : candidate), reason)
   }
 
@@ -3919,28 +3950,64 @@ function createCompanionTaskKernel(dependencies = {}) {
     return timestampPrecisionMs(value) || null
   }
 
-  function getCodexDiagnosticMembers(packageValue) {
-    if (packageValue !== currentPackage) return null
+  function collectCodexDiagnostics() {
     const byRoot = new Map()
+    const identity = []
     for (const [key, { task, members }] of shortcutReadInputs) {
       if (task.provider !== 'codex') continue
-      const rows = members.slice(0, 32).map(member => ({
-        memberRef: diagnosticTaskRef('codex', member.key),
-        turnRef: member.causalKey ? diagnosticTaskRef('codex', `turn:${member.causalKey}`) : '',
-        root: member.key === key,
-        phase: member.phase,
-        turn: member.memberStatus?.turn,
-        turnStartedAt: diagnosticTimestamp(member.turnStartedAt),
-        turnStartedAtPrecisionMs: diagnosticPrecision(member.turnStartedAtPrecisionMs),
-        terminalAt: diagnosticTimestamp(member.terminalAt),
-        terminalAtPrecisionMs: diagnosticPrecision(member.terminalAtPrecisionMs),
-        unread: member.unreadKnown ? member.unread === true : null
-      }))
+      const described = []
+      const identityMembers = []
+      for (const member of members) {
+        const refs = [...new Set(taskOpenInteractions(member).map((request) => request.interactionRef))].sort()
+        const coverageIncomplete = member.requestCoverageIncomplete === true || refs.length > 32
+        described.push({ member, refs, coverageIncomplete })
+        identityMembers.push([member.key, member.causalKey || '', coverageIncomplete ? 1 : 0, refs])
+      }
+      identityMembers.sort((left, right) => left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0)
+      identity.push([key, identityMembers])
+      const rows = []
+      const visibleCount = Math.min(described.length, 32)
+      for (let index = 0; index < visibleCount; index += 1) {
+        const { member, refs, coverageIncomplete } = described[index]
+        rows.push({
+          memberRef: diagnosticTaskRef('codex', member.key),
+          turnRef: member.causalKey ? diagnosticTaskRef('codex', `turn:${member.causalKey}`) : '',
+          root: member.key === key,
+          phase: member.phase,
+          turn: member.memberStatus?.turn,
+          turnStartedAt: diagnosticTimestamp(member.turnStartedAt),
+          turnStartedAtPrecisionMs: diagnosticPrecision(member.turnStartedAtPrecisionMs),
+          terminalAt: diagnosticTimestamp(member.terminalAt),
+          terminalAtPrecisionMs: diagnosticPrecision(member.terminalAtPrecisionMs),
+          unread: member.unreadKnown ? member.unread === true : null,
+          ...(coverageIncomplete ? {} : { openRequestRefs: refs })
+        })
+      }
       rows.totalCount = members.length
       rows.continueDispatchAllowed = continueDispatchAllowed(key)
       byRoot.set(key, rows)
     }
-    return byRoot
+    identity.sort((left, right) => left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0)
+    return { byRoot, identity: JSON.stringify(identity) }
+  }
+
+  function rememberDiagnosticPackage(packageValue, byRoot) {
+    lastDiagnostic = byRoot
+    if (packageValue && typeof packageValue === 'object') diagnosticByPackage.set(packageValue, byRoot)
+  }
+
+  function sealDiagnosticRevision() {
+    const diagnosis = collectCodexDiagnostics()
+    lastOpenIdentity = diagnosis.identity
+    rememberDiagnosticPackage(currentPackage, diagnosis.byRoot)
+  }
+
+  function getCodexDiagnosticMembers(packageValue) {
+    if (!packageValue || typeof packageValue !== 'object') return null
+    const frozen = diagnosticByPackage.get(packageValue)
+    if (frozen) return frozen
+    if (packageValue !== currentPackage) return null
+    return collectCodexDiagnostics().byRoot
   }
 
   function commitArchived(input = {}) {
@@ -4867,6 +4934,7 @@ function createCompanionTaskKernel(dependencies = {}) {
     isProviderCached,
     getActivityCheckpoint,
     getCodexDiagnosticMembers,
+    getActiveBadgeKeys: packageValue => activeBadgeKeys(packageValue.tasks),
     continueDispatchAllowed,
     /** Only a verified Provider archive transaction may call this commit gate. */
     commitArchived,

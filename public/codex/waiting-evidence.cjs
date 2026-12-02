@@ -35,7 +35,7 @@ function createCodexWaitingEvidence(dependencies = {}) {
   function codexWaitingEvidenceVisible(waitingState, flag, observedSequence) {
     const clearSequence = codexWaitingFlagClearSequence(waitingState, flag)
     if (!Number.isInteger(observedSequence)) return clearSequence === 0
-    if (observedSequence <= clearSequence) return false
+    if (observedSequence <= clearSequence || waitingState?.unconfirmedRequestSequences?.has(observedSequence)) return false
     return waitingState?.resolvedRequestSequences instanceof MapCtor
       ? !waitingState.resolvedRequestSequences.has(observedSequence)
       : true

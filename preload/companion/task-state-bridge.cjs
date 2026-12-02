@@ -35,6 +35,8 @@ const MEMBER_REASONS = new Set(['child-missing', 'child-archived', 'source-chang
   'parent-excluded', 'parent-changed', 'conflicting-parents', 'edge-missing', 'unverified', 'missing-index-row',
   'unverified-membership', 'unverified-turn'])
 const ANONYMOUS_REF = /^h:[a-f0-9]{16}$/
+const REQUEST_REF = /^[a-f0-9]{32}$/
+const REQUEST_EDGES = new Set(['opened', 'resolved', 'cancelled', 'execution-started'])
 const INVENTORY_OUTCOMES = new Set(['sampled', 'partial', 'complete', 'invalidated', 'first'])
 const INVENTORY_SEGMENTS = new Set(['full', 'page', 'tail', 'targeted'])
 const INVENTORY_COVERAGE = new Set(['complete', 'partial', 'unknown'])
@@ -112,7 +114,7 @@ function readTaskStateEndpoint(directory = taskStateDirectory()) {
   }
 }
 
-function projectPackage(value, taskRef, membersByRoot) {
+function projectPackage(value, taskRef, membersByRoot, activeBadgeKeys) {
   const refs = new Map()
   const tasks = value.tasks.map((task) => {
     const ref = taskRef(task.provider, task.key)
@@ -152,6 +154,8 @@ function projectPackage(value, taskRef, membersByRoot) {
         phase: phase(member.phase),
         turn: MEMBER_TURNS.has(member.turn) ? member.turn : 'unknown',
         ...memberClocks(member),
+        ...(Array.isArray(member.openRequestRefs) && member.openRequestRefs.length <= MAX_SAMPLE_MEMBERS
+          && member.openRequestRefs.every(ref => REQUEST_REF.test(ref)) ? { openRequestRefs: member.openRequestRefs } : {}),
         unread: typeof member.unread === 'boolean' ? member.unread : null
       })), ...(memberTotal !== null ? { codexMemberTotal: memberTotal } : {}),
         ...(typeof members.continueDispatchAllowed === 'boolean'
@@ -173,6 +177,7 @@ function projectPackage(value, taskRef, membersByRoot) {
     tasks,
     views: {
       counts: { ...value.views.counts, ...pinTotals(value.tasks, value.views?.groups?.pinned) },
+      ...(Array.isArray(activeBadgeKeys) ? { badgeMembers: { active: references(activeBadgeKeys) } } : {}),
       groups: Object.fromEntries(Object.entries(value.views.groups).map(([group, keys]) => [group, references(keys)])),
       cycleKeys: references(value.views.cycleKeys),
       attentionKeys: {
@@ -278,6 +283,8 @@ function acceptSampleMember(value) {
     ...(memberRef ? { memberRef } : {}),
     ...(taskRef ? { taskRef } : {}),
     ...(ANONYMOUS_REF.test(value.turnRef) ? { turnRef: value.turnRef } : {}),
+    ...(REQUEST_REF.test(value.requestRef) && REQUEST_EDGES.has(value.requestEdge)
+      ? { requestRef: value.requestRef, requestEdge: value.requestEdge } : {}),
     ...(MEMBER_TURNS.has(value.turn) ? { turn: value.turn } : {}),
     ...(typeof value.root === 'boolean' ? { root: value.root } : {}),
     ...(statusRequestedAt > 0 && statusReceivedAt >= statusRequestedAt ? { statusRequestedAt, statusReceivedAt } : {}),
@@ -360,7 +367,7 @@ function startCompanionTaskStateBridge({
   const inventorySegments = []
   let sequence = 0
   let firstComplete = null
-  let projection = null
+  const projectionByPackage = new WeakMap()
   let latestInventory = null
   let firstReadbackAt = 0
   let captureArmed = false
@@ -401,9 +408,12 @@ function startCompanionTaskStateBridge({
   }
 
   function snapshot(packageValue, runtime, first, includeReceipts = false, members, generations = { ...windowGenerations }) {
-    const projected = projection?.packageRevision === packageValue.packageRevision
-      ? projection : projectPackage(packageValue, taskRef, members ?? kernel.getCodexDiagnosticMembers?.(packageValue))
-    if (!projection || packageValue.packageRevision > projection.packageRevision) projection = projected
+    let projected = packageValue && typeof packageValue === 'object' ? projectionByPackage.get(packageValue) : null
+    if (!projected) {
+      projected = projectPackage(packageValue, taskRef, members ?? kernel.getCodexDiagnosticMembers?.(packageValue),
+        kernel.getActiveBadgeKeys?.(packageValue))
+      if (packageValue && typeof packageValue === 'object') projectionByPackage.set(packageValue, projected)
+    }
     const capturedAt = capturedByRevision.get(projected.packageRevision)
     const packaged = Number.isSafeInteger(capturedAt) && capturedAt > 0 ? { ...projected, capturedAt } : projected
     const inventory = inventoryView()
@@ -445,7 +455,7 @@ function startCompanionTaskStateBridge({
   function publish(packageValue) {
     const runtime = host
     const first = firstComplete
-    const members = watchers.size && projection?.packageRevision !== packageValue.packageRevision
+    const members = watchers.size && !(packageValue && projectionByPackage.has(packageValue))
       ? kernel.getCodexDiagnosticMembers?.(packageValue) : null
     const generations = { ...windowGenerations }
     enqueue(() => snapshot(packageValue, runtime, first, false, members, generations))
@@ -456,7 +466,7 @@ function startCompanionTaskStateBridge({
     if (event.event === 'codex-inventory-sample') {
       const sample = acceptInventory(event, Date.now())
       if (!sample) return
-      if (sample.reason === 'stream-evidence' || sample.reason === 'rollout-evidence') {
+      if (['stream-evidence', 'rollout-evidence'].includes(sample.reason)) {
         if (!watchers.size) return
         const inventory = { ...inventoryView(), hotUpdateEvidence: publicInventorySample(sample) }
         enqueue(() => ({ type: 'inventory', inventory }))

@@ -1,14 +1,53 @@
 # EyPc Project Status Hub
+<a id="async-question-continuity-status-261202"></a>
+
+- 2026-12-02 18:01:57.940，北京时间。待输入连续性续修候选 `V7` / `host-4e36750ecd7b4116e4e9` / `renderer-fd2ce275bb4420b25ea8` 通过共享 `closeout`。制品与最近成功构建一致，108 组镜像核对通过，构建真值已同步。[L-续修交付](261114/codex-state-sync/delivery.md#async-question-continuity-261202)
+- 含并行改动的工作区候选曾记核心选测 36/36。该结果不属于本提交树。[L-核验记录](261114/codex-state-sync/delivery.md#async-question-continuity-261202)
+- uTools 于 20:18:31.012 实载的是上一候选 `host-4e36750ecd7b4116e4e9`。第 50 包与独立原生名单逐根配对 **9/9**。同包 Main 隐藏、Float 折叠。包仍部分覆盖，`firstComplete` 为空。真实待输入开闭、两窗可见、首个完整包、两组 P95 待核。后续只读仍见两条关系、三条轮次证据不足，不记通过。[L-重载核对](261114/codex-state-sync/delivery.md#async-question-continuity-live-261202)
+- 本提交树排除完成通知接收和完成已读回执，包含已核的轨道原生读回锚点。生命周期守卫 829，原生未读守卫 54。2026-12-02 21:08:32 的 `closeout` 为 `V7` / `host-8d5bd1bb60dc2c1707cf` / `renderer-95f7cc63ad234deacc4a`。20:18 实载身份不写入本提交。
+
+<a id="codex-async-question-recheck-build-261202"></a>
+
+- 2026-12-02 15:17:04.557，北京时间。V7 优化版 `host-089e417a007c3432f3b1` / `renderer-bcf2d667bed143f73587` 通过 `closeout`。回归核对异步 Question 的长日志取消、冷态读取和预读后发布。构建输入及 108 组镜像一致。15:17:23 复查仍实载 12:03 版，优化版现场待验。[本轮复核](261114/codex-state-sync/delivery.md#codex-async-question-recheck-261202)
+- 同日 15:31:24.746，uTools 握手确认实载 15:17 版。第 38 包的 8 条进行中逐根对账一致。真实异步 Question 的打开和解除分别在 139、178 毫秒入包，用户确认插件展示正常。双窗同包可见回执、完整首包和两组 P95 仍待验。[重载复验](261114/codex-state-sync/delivery.md#codex-async-question-recheck-live-261202)
+
+<a id="codex-async-question-rollout-build-261202"></a>
+
+- 2026-12-02 14:58:50.765，北京时间。异步 Question 落盘补证的 V7 候选为 `host-06c79040a0b55cc6e713` / `renderer-bdf77cc14d6403667e25`。`closeout` 已通过，构建输入、成功回执与源码镜像一致。本次原生样本的打开和答复均通过回放。uTools 实载仍为 12:03 版，新候选的现场开闭、双窗可见和时延待复验。[修复与回放](261114/codex-state-sync/delivery.md#codex-async-question-rollout-261202)
+
+<a id="v7-evidence-admission-build-261202"></a>
+
+- 2026-12-02 12:03:23.728，北京时间。统一 V7 证据准入和对账的本地候选为 `host-232dc3775c4ec3bc8365` / `renderer-63ea98b9f7668fb4aa01`。`closeout` 已通过，构建回执与 108 组源码及制品镜像一致。[实现与回放](261114/codex-state-sync/delivery.md#v7-evidence-admission-261202)
+- 同日 14:35:34.894，uTools 握手确认实载 12:03 版。第 61 包的 9 条进行中与原生逐根一致。Main 隐藏，Float 应用且折叠。现场另复现同一异步问题在原生打开后漏入包，窗口可见、完整首包和待输入时延仍待验。[现场核验](261114/codex-state-sync/delivery.md#v7-evidence-admission-live-261202)
+
+<a id="native-registry-entry-diagnostics-build-261201"></a>
+
+- 2026-12-01 15:31:03.606，北京时间。项目登记、任务状态和浮窗续修的 V7 候选为 `host-607d04d1eec7b2dc484a` / `renderer-263c6d8ff9e42040df3d`。`closeout` 已通过，当前输入、成功回执及 108 组源码和打包镜像一致。uTools 仍实载 11 月 30 日 18:38 版，候选握手和 Main、Float 可见回执待核。[修复、回归与现场](261114/codex-state-sync/delivery.md#native-registry-entry-diagnostics-261201)
 
 <a id="codex-native-project-registry-build-261130"></a>
 
-- 2026-11-30，EyPc 优先读取 Codex SQLite 项目登记，补齐 18:32 实样中遗漏的进行中任务。18:38:09.712 主检出整包为 `host-466015c89166113adaa4` / `renderer-007c7b14b36ac643242c`。18:41:27.494 重载握手 match 该四元组。18:43:46 新宿主 #27 active=2，与 Codex 近期两条 active 一致；双域融合当时 idle，Main 隐藏，完整首包待证。该整包不是本提交树。本提交隔离 closeout 为 V7 / `host-60457523d106249d294e` / `renderer-3f204345d4482d2c3b77`，builtAt `2026-11-30T10:58:42.205Z`。[漏计修复与回放](261114/codex-state-sync/delivery.md#codex-native-project-registry-261130)
+- 2026-11-30 18:38:09.712，北京时间。EyPc 优先读取 Codex SQLite 项目登记，补齐 18:32 实样中遗漏的进行中任务。V7 为 `host-466015c89166113adaa4` / `renderer-007c7b14b36ac643242c`，`closeout`、当前输入和 108 组镜像已核。18:39 仍实载 17:49 版，新包握手和任务展示待复核。[漏计修复与回放](261114/codex-state-sync/delivery.md#codex-native-project-registry-261130)
 
 <a id="native-option-picker-build-261130"></a>
 
-- 2026-11-30 17:49:45.243，北京时间。EyPc 接收 Codex 原生选项请求并识别为待输入。当时候选为 `host-b59364fedaea4d4d167d` / `renderer-1ba7fd796a958f0fb698`。18:03:16.854 重启后实载与该候选匹配。进行中、完成未读以及部分子轮状态已与原生对上。完整首包、两窗可见和原生待输入转换待核。本提交只纳入选项请求映射和 54 个检查点的门禁。[状态修复与回放](261114/codex-state-sync/delivery.md#native-option-picker-261130)
+- 2026-11-30 17:49:45.243，北京时间。EyPc 接收 Codex 原生选项请求并识别为待输入。V7 候选为 `host-b59364fedaea4d4d167d` / `renderer-1ba7fd796a958f0fb698`，完整 `closeout` 和源码、随包回归已核。[状态修复与回放](261114/codex-state-sync/delivery.md#native-option-picker-261130)
+- 2026-11-30 18:03:16.854，北京时间。重启后实载与上条构建完全匹配。进行中、完成未读以及部分子轮状态已与原生对上。完整首包、两窗可见和原生待输入转换待核。[重启后核验](261114/codex-state-sync/delivery.md#native-option-picker-live-261130)
+<a id="disconnected-machine-turn-rollover-build-261127"></a>
 
+- 2026-11-27 22:08:10.430，北京时间。修复断线后机器子轮在定向回读确认后继 Turn 时漏用同轮活动的问题。V7 候选为 `host-40f043b019a14e09f6a6` / `renderer-16b67839957404f43272`。`closeout` 通过，107 组预加载镜像一致。统一脚本仍确认实载 19:21:56.621 版，候选实载、热更新 P95 与两窗同包可见待验。[修复、回放与现场](261114/codex-state-sync/delivery.md#disconnected-machine-turn-rollover-261127)
+- 2026-11-28 10:32:27.847，北京时间。uTools 握手确认实载 22:08:10.430 版。受控中断后继轮在 636 毫秒入包，两条历史机器子轮中断与原生一致。断线组取得 5/20，正常组 0/20。同包送达已核，两窗可见待验。[重载复验](261114/codex-state-sync/delivery.md#disconnected-machine-turn-rollover-live-261128)
 
+<a id="desktop-read-parity-build-261127"></a>
+
+- 2026-11-27 19:21:56.621，北京时间。统一 Codex 定向入组和完整库存的读态优先级，断线回退保留原生轮次失败。V7 候选为 `host-f7ccd7cd84aa4ae0ec8c` / `renderer-78e674236010bdc54c29`。前置 `closeout`、输入摘要和 107 组预加载镜像已核。新版实载、稳定运行时延及两窗可见待验。[现场和回放](261114/codex-state-sync/delivery.md#desktop-read-parity-and-warm-latency-261127)
+
+<a id="worktree-reload-parity-build-261127"></a>
+
+- 2026-11-27 19:02:23.930，北京时间。补齐重载后的 Codex 工作树归属，修正后台补查间隔和热态索引唤醒。V7 候选为 `host-4d3e0b0c9ac01e5c1b7f` / `renderer-5e62e60df878bed38caf`。前置 `closeout`、输入摘要和 107 组预加载镜像已核。旧版完成重载现场的名单与定向耗时取证，新版待实载。[现场和回放](261114/codex-state-sync/delivery.md#worktree-reload-parity-261127)
+
+<a id="worktree-side-admission-build-261127"></a>
+
+- 2026-11-27 18:39:32.286，北京时间。待输入按当前轮核对，切换工作目录后的新子轮复用已核实的根项目。V7 候选为 `host-9ad8ff0ee390398d918b` / `renderer-178a41eca7aba2d951c5`。`closeout` 通过，当前输入摘要和产物身份已核。统一脚本仍确认 uTools 实载 15:39:07.159 版。[现场与回放](261114/codex-state-sync/delivery.md#worktree-side-admission-261127)
 <a id="v7-hot-sync-architecture-build-261126"></a>
 
 - 2026-11-26 20:12:37.439，北京时间。Codex 定向补证、V7 按根增量归约和配套验收脚本通过 `closeout`。产物为 `V7` / `host-bad0020f30bd39d9900f` / `renderer-e3ce089d0e5d04078982`，builtAt `2026-11-26T12:12:37.439Z`。107 组预加载资源与当前输入一致。统一脚本仍确认实载 15:18 版。新版状态、两窗同包可见和两组 P95 待重载复验。[实施与验收](261114/codex-state-sync/delivery.md#v7-hot-sync-architecture-261126)

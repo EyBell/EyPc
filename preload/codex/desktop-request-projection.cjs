@@ -61,6 +61,8 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
   const ownerRefreshes = new WeakMap()
   const streamObservations = new WeakMap()
   const planItemMembers = new WeakMap()
+  const pendingResolutions = new WeakMap()
+  const sampledRequestEdges = new WeakMap()
   const fallbackMembers = new Map()
   const now = typeof dependencies.now === 'function' ? dependencies.now : () => Date.now()
   const startTimer = dependencies.setTimeout || setTimeout
@@ -532,6 +534,143 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
     }
   }
 
+  function asyncQuestionInstanceRef(threadId, turnRef, correlation) {
+    return anonymousInteractionRef('codex-async-question', threadId, turnRef, correlation)
+  }
+
+  function codexDesktopRolloutQuestionEvidence(threadId, edges, currentTurnRef, previous = []) {
+    if (!threadId || !Array.isArray(edges)) return []
+    const edgeKey = edge => JSON.stringify([edge.turnId, edge.callId, edge.slot, edge.state])
+    const prior = new Set(previous.map(edgeKey))
+    const evidence = []
+    for (const edge of edges) {
+      if (prior.has(edgeKey(edge))) continue
+      const { turnId, callId, slot, state } = edge
+      if (!Number.isSafeInteger(slot) || slot < 0 || !['opened', 'resolved', 'cancelled'].includes(state)) continue
+      const turnRef = codexDesktopRequestCorrelation({ id: turnId })
+      const itemRef = codexDesktopRequestCorrelation({ id: callId })
+      if (!turnRef || !itemRef || currentTurnRef && currentTurnRef !== turnRef) continue
+      const correlation = codexDesktopRequestCorrelation({ id: `async:${itemRef}:${slot}` })
+      evidence.push({ turnRef, requestRef: asyncQuestionInstanceRef(threadId, turnRef, correlation), requestEdge: state })
+    }
+    return evidence
+  }
+
+  function codexDesktopAsyncQuestionAnswers(threadId, shadow) {
+    if (!threadId || !Array.isArray(shadow?.asyncQuestionAnswers)) return []
+    const evidence = []
+    const seen = new Set()
+    for (const answer of shadow.asyncQuestionAnswers) {
+      if (typeof answer?.turnRef !== 'string' || !answer.turnRef || typeof answer.correlation !== 'string' || !answer.correlation) continue
+      const requestRef = asyncQuestionInstanceRef(threadId, answer.turnRef, answer.correlation)
+      const key = `${answer.turnRef}\0${requestRef}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      evidence.push({ turnRef: answer.turnRef, requestRef })
+    }
+    return evidence
+  }
+
+  function codexDesktopQuestionEvidence(threadId, shadow, input, turnRef) {
+    const desktopScoped = shadow?.requestScope?.turnRef === turnRef && !shadow.ownerDisconnectedAt
+    const rolloutScoped = codexDesktopRequestCorrelation({ id: input?.turnId }) === turnRef
+    const desktopCoverage = desktopScoped ? shadow.asyncQuestionCoverage : undefined
+    const rolloutCovered = rolloutScoped ? input?.asyncQuestionCovered : undefined
+    const revision = Math.max(desktopScoped ? Number(shadow.asyncQuestionCoverageRevision) || 0 : 0,
+      rolloutScoped ? Number(input?.requestCoverageRevision) || 0 : 0)
+    const incomplete = desktopCoverage === 'partial' || desktopCoverage !== 'complete' && (
+      rolloutCovered === false || desktopCoverage === 'unverified' && rolloutCovered !== true)
+    const rolloutQuestionEdges = rolloutScoped ? codexDesktopRolloutQuestionEvidence(threadId, input?.asyncQuestionEdges, turnRef) : []
+    const desktopQuestionAnswers = desktopScoped ? codexDesktopAsyncQuestionAnswers(threadId, shadow) : []
+    return {
+      ...(revision ? { requestCoverageIncomplete: incomplete, requestCoverageRevision: revision } : {}),
+      ...(rolloutQuestionEdges.length ? { rolloutQuestionEdges } : {}),
+      ...(desktopQuestionAnswers.length ? { desktopQuestionAnswers } : {})
+    }
+  }
+
+  function rememberDesktopAnswer(member, answer) {
+    const requestRef = typeof answer?.requestRef === 'string' && answer.requestRef.length > 0 && answer.requestRef.length <= 128
+      ? answer.requestRef : ''
+    const turnRef = typeof answer?.turnRef === 'string' && answer.turnRef.length > 0 && answer.turnRef.length <= 128
+      ? answer.turnRef : ''
+    if (!requestRef || !turnRef) return
+    const answers = member.desktopAnswers ||= new Map()
+    const previous = answers.get(requestRef)
+    if (previous && previous.turnRef !== turnRef) answers.set(requestRef, { turnRef: previous.turnRef, conflict: true })
+    else if (!previous) answers.set(requestRef, { turnRef, conflict: false })
+  }
+
+  function projectRolloutQuestions(member, value, requestSet, interactions) {
+    const edges = Array.isArray(value.rolloutQuestionEdges) ? value.rolloutQuestionEdges : []
+    const desktopAnswers = Array.isArray(value.desktopQuestionAnswers) ? value.desktopQuestionAnswers : []
+    if (!member.rolloutQuestions && !edges.length && !desktopAnswers.length) return
+    const entries = member.rolloutQuestions ||= new Map()
+    const rolloutTurns = member.rolloutQuestionTurns ||= new Map()
+    const answers = member.desktopAnswers ||= new Map()
+    for (const answer of desktopAnswers) rememberDesktopAnswer(member, answer)
+    const turn = { causalDomain: 'codex-member-question', causalKey: value.turnRef,
+      turnPredecessorKey: value.turnPredecessorRef, turnStartedAt: value.turnEpoch,
+      turnStartedAtPrecisionMs: value.turnStartedAtPrecisionMs }
+    const order = value.turnRef
+      ? member.rolloutQuestionTurn ? compareCodexTurnOrder(member.rolloutQuestionTurn, turn) : 'newer'
+      : 'unknown'
+    if (order === 'newer') {
+      for (const [key, entry] of entries) {
+        if (entry.state === 'opened') entries.set(key, { ...entry, state: 'resolved', sequence: nextLiveEvidenceSequence() })
+      }
+      member.rolloutQuestionTurn = turn
+    }
+    if (order === 'newer' || order === 'same') {
+      for (const edge of edges) {
+        const previous = entries.get(edge.requestRef)
+        if (edge.turnRef !== value.turnRef || previous && (previous.state !== 'opened' || edge.requestEdge === 'opened')) continue
+        const knownTurn = rolloutTurns.get(edge.requestRef)
+        if (knownTurn && knownTurn !== edge.turnRef) {
+          answers.set(edge.requestRef, { turnRef: knownTurn, conflict: true })
+          continue
+        }
+        if (edge.turnRef) rolloutTurns.set(edge.requestRef, edge.turnRef)
+        entries.set(edge.requestRef, {
+          revision: COMPANION_V7_REVISIONS.interaction, provider: 'codex',
+          taskKey: value.taskKey, branchRef: value.branchRef, interactionRef: edge.requestRef,
+          kind: 'user-input', state: edge.requestEdge, sequence: nextLiveEvidenceSequence(), turnEpoch: value.turnEpoch,
+          authority: 'provider-snapshot', exact: true
+        })
+      }
+      for (const [key, entry] of entries) {
+        const answer = answers.get(key)
+        const rolloutTurn = rolloutTurns.get(key)
+        if (!answer || answer.conflict || entry.state !== 'opened' || !rolloutTurn) continue
+        if (answer.turnRef !== rolloutTurn || answer.turnRef !== value.turnRef) {
+          if (answer.turnRef !== rolloutTurn) answers.set(key, { turnRef: rolloutTurn, conflict: true })
+          continue
+        }
+        entries.set(key, {
+          ...entry, state: 'resolved', sequence: nextLiveEvidenceSequence(),
+          authority: 'provider-live', exact: true
+        })
+      }
+    }
+    for (const [key, entry] of entries) {
+      const index = interactions.findIndex((item) => item.taskKey === value.taskKey
+        && item.branchRef === value.branchRef && item.interactionRef === key)
+      const native = interactions[index]
+      if (native && native.state !== 'opened') {
+        entries.set(key, native)
+        continue
+      }
+      const revision = requestSet?.requestSetRevision || Math.max(member.nativeRevision, entry.sequence)
+      if (!native) interactions.push({ ...entry, requestSetRevision: revision })
+      else if (entry.state !== 'opened') interactions[index] = { ...entry,
+        sequence: Math.max(entry.sequence, native.sequence), requestSetRevision: revision }
+    }
+    for (const [key, entry] of entries) {
+      if (entries.size <= 256) break
+      if (entry.state !== 'opened') entries.delete(key)
+    }
+  }
+
   function codexDesktopProjectFallbackInteractions(input = {}) {
     const source = record(input)
     const parentTaskKey = typeof source.parentTaskKey === 'string' ? source.parentTaskKey : ''
@@ -548,25 +687,30 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
       else invalidMembers.add(typeof value?.taskKey === 'string' ? value.taskKey : '')
     }
     const completeSets = new Map()
+    const nativeSets = new Map()
     if (nativeRequestsKnown && (native.health === undefined || native.health === 'ready')
       && !invalidMembers.has('')) {
-      for (const value of Array.isArray(native.interactionSets) ? native.interactionSets : []) {
-        const requestSet = normalizeCompanionInteractionSetEvidenceV1(value, 'codex')
-        if (!requestSet || invalidMembers.has(requestSet.taskKey)) continue
-        const member = fallbackMember(requestSet.taskKey, parentTaskKey)
-        if (member.parentTaskKey !== parentTaskKey) continue
-        if (requestSet.requestSetRevision < member.nativeRevision
-          || requestSet.requestSetRevision > member.nativeRevision
-            && [...member.branches.values()].some((branch) => [...branch.instances.values()]
-            .some((interaction) => interaction.state === 'opened'
-              && interaction.sequence > requestSet.requestSetRevision))) continue
-        const previous = completeSets.get(requestSet.taskKey)
-        if (!previous || requestSet.requestSetRevision > previous.requestSetRevision) {
-          completeSets.set(requestSet.taskKey, requestSet)
+      for (const [sets, byMember] of [[native.interactionSets, completeSets], [native.nativeRequestSets, nativeSets]]) {
+        for (const value of Array.isArray(sets) ? sets : []) {
+          const requestSet = normalizeCompanionInteractionSetEvidenceV1(value, 'codex')
+          if (!requestSet || invalidMembers.has(requestSet.taskKey)) continue
+          const member = fallbackMember(requestSet.taskKey, parentTaskKey)
+          if (member.parentTaskKey !== parentTaskKey) continue
+          if (requestSet.requestSetRevision < member.nativeRevision
+            || requestSet.requestSetRevision > member.nativeRevision
+              && [...member.branches.values()].some((branch) => [...branch.instances.values()]
+              .some((interaction) => interaction.state === 'opened'
+                && interaction.sequence > requestSet.requestSetRevision))) continue
+          const previous = byMember.get(requestSet.taskKey)
+          if (!previous || requestSet.requestSetRevision > previous.requestSetRevision) {
+            byMember.set(requestSet.taskKey, requestSet)
+          }
         }
       }
     }
-    const handoffSets = new Map([...completeSets].filter(([taskKey, requestSet]) => (
+    // Verified native coverage can replace coarse waits for its member.
+    // Whole-member coverage is tracked separately for the V7 request set.
+    const handoffSets = new Map([...nativeSets, ...completeSets].filter(([taskKey, requestSet]) => (
       requestSet.requestSetRevision > fallbackMember(taskKey, parentTaskKey).nativeRevision
     )))
     const members = (Array.isArray(source.members) ? source.members : []).map(record)
@@ -598,6 +742,7 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
       const member = fallbackMember(value.taskKey, parentTaskKey)
       if (member.parentTaskKey !== parentTaskKey) continue
       projectQuestionCard(member, value, completeSets.get(value.taskKey), interactions)
+      projectRolloutQuestions(member, value, completeSets.get(value.taskKey), interactions)
       if (!value.kind && Number.isSafeInteger(value.clearSequence) && value.clearSequence > 0) {
         const branch = member.branches.get(value.branchRef)
         if (branch && value.turnEpoch >= branch.turnEpoch) retire(branch, value.clearSequence)
@@ -692,7 +837,9 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
       .find((candidate) => typeof candidate === 'string' && candidate.length > 0 && candidate.length <= 512
         || Number.isSafeInteger(candidate))
     if (identity === undefined) return ''
-    return crypto.createHash('sha256')
+    const hash = crypto.createHash('sha256')
+    if (typeof identity === 'number') hash.update('codex-integer-request-id\0')
+    return hash
       .update(correlationSalt)
       .update('\0')
       .update(String(identity))
@@ -706,12 +853,18 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
     const method = typeof source.method === 'string' ? source.method.slice(0, 120) : ''
     const suppliedCorrelation = codexDesktopRequestCorrelation(source)
     const suppliedStartedAt = codexDesktopRequestTimestamp(source)
+    const nativeTurnId = record(source.params).turnId || source.turnId
+    const nativeTurnRef = typeof nativeTurnId === 'string' ? codexDesktopRequestCorrelation({ id: nativeTurnId }) : ''
+    const nativeMemberId = record(source.params).threadId
+    const nativeMemberRef = typeof nativeMemberId === 'string' ? codexDesktopRequestCorrelation({ id: nativeMemberId }) : ''
     const sameInstance = Boolean(previous)
+      && previous.type === type && previous.method === method
+      && (!nativeTurnRef || !previous.nativeTurnRef || previous.nativeTurnRef === nativeTurnRef)
+      && (!nativeMemberRef || !previous.nativeMemberRef || previous.nativeMemberRef === nativeMemberRef)
+      && (!suppliedStartedAt || !previous.startedAt || previous.startedAt === suppliedStartedAt)
       && (suppliedCorrelation
         ? previous.correlation === suppliedCorrelation
-        : previous.type === type
-          && previous.method === method
-          && (!suppliedStartedAt || !previous.startedAt || previous.startedAt === suppliedStartedAt))
+        : !previous.identityExact)
     const correlation = suppliedCorrelation
       || (sameInstance ? previous.correlation : '')
     const observedSequence = sameInstance && Number.isInteger(previous?.observedSequence)
@@ -726,9 +879,18 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
       observedAt: timestampMs(observedAt) || Date.now(),
       observedSequence,
       interactionRef,
-      identityExact: Boolean(suppliedCorrelation)
+      identityExact: Boolean(suppliedCorrelation),
+      scopeObserved: true,
+      ...(sameInstance ? {
+        requestOwnerEpoch: previous.requestOwnerEpoch,
+        requestTurnRef: previous.requestTurnRef,
+        turnEpoch: previous.turnEpoch,
+        requestKind: previous.requestKind
+      } : {})
     }
     if (correlation) projection.correlation = correlation
+    if (nativeTurnRef) projection.nativeTurnRef = nativeTurnRef
+    if (nativeMemberRef) projection.nativeMemberRef = nativeMemberRef
     if (method === PLAN_IMPLEMENTATION_METHOD && typeof source.params?.turnId === 'string'
       && source.params.turnId && source.id === `implement-plan:${source.params.turnId}`
       && suppliedCorrelation && (source.requestId == null || source.requestId === source.id)
@@ -763,12 +925,13 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
       const method = typeof source.method === 'string' ? source.method.slice(0, 120) : ''
       const startedAt = codexDesktopRequestTimestamp(source)
       const correlation = codexDesktopRequestCorrelation(source)
+      const turnId = record(source.params).turnId || source.turnId
+      const turnRef = typeof turnId === 'string' ? codexDesktopRequestCorrelation({ id: turnId }) : ''
       const matchIndex = observations.findIndex((item, index) => !used.has(index)
-        && (correlation
-          ? item.correlation === correlation
-          : item.type === type
-            && item.method === method
-            && (!startedAt || !item.startedAt || item.startedAt === startedAt)))
+        && item.type === type && item.method === method
+        && (!turnRef || !item.nativeTurnRef || item.nativeTurnRef === turnRef)
+        && (!startedAt || !item.startedAt || item.startedAt === startedAt)
+        && (correlation ? item.correlation === correlation : !item.identityExact))
       if (matchIndex >= 0) used.add(matchIndex)
       return codexDesktopProjectedRequest(source, observedAt, matchIndex >= 0 ? observations[matchIndex] : null)
     })
@@ -814,6 +977,159 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
     return ''
   }
 
+  function codexDesktopBindRequestScope(bridge, threadId, shadow, previous, owner, liveRequestSet = false) {
+    const prior = previous?.requestScope
+    const sameOwner = prior?.owner === owner && prior.generation === bridge.streamGeneration && !previous.ownerDisconnectedAt
+    const liveTurn = shadow.asyncTurns?.at(-1)
+    const turn = liveTurn?.turnRef ? liveTurn : shadow.currentCanonicalTurn
+    const scope = {
+      owner, generation: bridge.streamGeneration,
+      ownerEpoch: sameOwner ? prior.ownerEpoch : nextLiveEvidenceSequence(),
+      turnRef: turn?.turnRef || (sameOwner ? prior.turnRef : ''),
+      turnEpoch: turn?.startedAt || (sameOwner && !turn?.turnRef ? prior.turnEpoch : 0) || 0
+    }
+    shadow.requestScope = scope
+    if (prior && (!sameOwner || prior.turnRef && scope.turnRef && prior.turnRef !== scope.turnRef)) {
+      for (const flag of shadow.runtime?.activeFlags || []) shadow.runtimeWaitingSequences[flag] = nextLiveEvidenceSequence()
+    }
+    const state = shadow.waitingState
+    if (!state) return false
+    const resolutions = pendingResolutions.get(state)
+    const held = new Set()
+    const matching = new Set()
+    const heldFlags = new Set()
+    const memberRef = codexDesktopRequestCorrelation({ id: threadId })
+    for (const request of shadow.requests || []) {
+      const observed = request.scopeObserved === true
+      delete request.scopeObserved
+      delete request.resolutionUnconfirmed
+      if (observed || !request.requestOwnerEpoch) {
+        const requestTurnRef = request.nativeTurnRef || scope.turnRef
+        const kind = JSON.stringify([codexDesktopRequestKind(request), request.type, request.method])
+        if (request.requestOwnerEpoch && (request.requestOwnerEpoch !== scope.ownerEpoch
+          || request.requestTurnRef !== requestTurnRef || request.requestKind !== kind)) {
+          request.observedAt = now()
+          request.observedSequence = nextLiveEvidenceSequence()
+          delete request.interactionState
+          delete request.resolutionSequence
+        }
+        request.requestOwnerEpoch = scope.ownerEpoch
+        request.requestTurnRef = requestTurnRef
+        request.requestKind = kind
+        if (requestTurnRef === scope.turnRef && scope.turnEpoch) request.turnEpoch = scope.turnEpoch
+      }
+      const resolution = resolutions?.get(request.correlation)
+      const flag = codexDesktopRequestFlag(request)
+      if (request.nativeMemberRef && request.nativeMemberRef !== memberRef) {
+        request.resolutionUnconfirmed = true
+        held.add(request.observedSequence)
+        if (flag) heldFlags.add(flag)
+        continue
+      }
+      if (!resolution || !flag || resolution.ownerEpoch && resolution.ownerEpoch !== request.requestOwnerEpoch
+        || resolution.turnRef && resolution.turnRef !== request.requestTurnRef
+        || resolution.turnAtReceipt && request.requestTurnRef && resolution.turnAtReceipt !== request.requestTurnRef
+        || resolution.method && resolution.method !== request.method) continue
+      matching.add(request.correlation)
+      if (request.startedAt > resolution.observedAt
+        || liveRequestSet && observed && resolution.absentScope === prior && prior?.ownerEpoch === scope.ownerEpoch
+          && prior.turnRef === scope.turnRef) {
+        resolutions.delete(request.correlation)
+        continue
+      }
+      if (request.interactionState || state.resolvedRequestSequences?.has(request.observedSequence)) {
+        if (request.resolutionSequence === resolution.sequence) heldFlags.add(flag)
+        continue
+      }
+      if (resolution.turnRef && resolution.method && resolution.ownerEpoch && request.nativeTurnRef === resolution.turnRef) {
+        bridge.resolveWaitingRequestObservations(threadId, [request], resolution.sequence, shadow)
+      } else {
+        request.resolutionUnconfirmed = true
+        held.add(request.observedSequence)
+      }
+      heldFlags.add(flag)
+    }
+    // A verified empty request set followed by a live insertion proves a new
+    // opening even when a provider reuses the request id without a timestamp.
+    for (const [correlation, resolution] of resolutions || []) {
+      if (!matching.has(correlation)) resolution.absentScope = scope
+    }
+    state.unconfirmedRequestSequences = held
+    shadow.unconfirmedRuntimeRequestFlags = [...heldFlags]
+    return held.size > 0
+  }
+
+  function codexDesktopResolveServerRequest(bridge, threadId, correlation, { turnRef = '', method = '' } = {}, limit) {
+    const shadow = bridge.shadows.get(threadId) || bridge.sideShadows.get(threadId)
+    const scope = shadow?.requestScope
+    const state = bridge.waitingStateFor(threadId)
+    const profile = bridge.streamProtocolFor(threadId)
+    const current = scope && !shadow.ownerDisconnectedAt && profile?.available === true
+      && scope.generation === bridge.streamGeneration && profile.ownerClientId === scope.owner
+    const matchesIdentity = request => request?.correlation === correlation && codexDesktopRequestFlag(request)
+      && (!turnRef || request.requestTurnRef === turnRef) && (!method || request.method === method)
+    const matches = (shadow?.requests || []).filter(request => matchesIdentity(request) && request.requestOwnerEpoch === scope?.ownerEpoch)
+    const match = matches.length === 1 ? matches[0] : null
+    if (current && match && (!match.resolutionUnconfirmed || turnRef && method && match.nativeTurnRef === turnRef)
+      && !state.requestHistory.some(request => matchesIdentity(request)
+      && request.observedSequence !== match.observedSequence)) {
+      if (match.interactionState || state.resolvedRequestSequences.has(match.observedSequence)) return false
+      return Boolean(bridge.resolveWaitingRequestObservations(threadId, [match], 0, shadow))
+    }
+    if (!matches.length) {
+      let resolutions = pendingResolutions.get(state)
+      if (!resolutions) { resolutions = new Map(); pendingResolutions.set(state, resolutions) }
+      if (!resolutions.has(correlation)) {
+        resolutions.set(correlation, {
+          turnRef, method, ownerEpoch: current ? scope.ownerEpoch : 0,
+          turnAtReceipt: !turnRef && current ? scope.turnRef : '',
+          sequence: nextLiveEvidenceSequence(), observedAt: now()
+        })
+      }
+      if (resolutions.size > limit) resolutions.delete(resolutions.keys().next().value)
+    }
+    bridge.scheduleWaitingEdgeRefresh(threadId, { preserveOwner: true })
+    return false
+  }
+
+  function codexDesktopRequestInstanceRef(threadId, shadow, request, kind = codexDesktopRequestKind(request)) {
+    if (!kind || !request?.interactionRef || !Number.isSafeInteger(request.observedSequence)) return ''
+    if (request.asyncQuestion === true && request.nativeTurnRef && request.correlation) {
+      // The same native message item can be recovered from this member's rollout.
+      return asyncQuestionInstanceRef(threadId, request.nativeTurnRef, request.correlation)
+    }
+    return anonymousInteractionRef('codex-desktop-request', threadId,
+      request.requestOwnerEpoch || shadow.requestScope?.ownerEpoch,
+      request.requestTurnRef || request.planTurnRef || shadow.requestScope?.turnRef,
+      kind, request.interactionRef, request.observedSequence)
+  }
+
+  function codexDesktopSampleRequestEdges(bridge, threadId, shadow, previous, terminalOnly) {
+    const state = shadow.waitingState
+    if (!state) return []
+    let sampled = sampledRequestEdges.get(state)
+    if (!sampled) { sampled = new Map(); sampledRequestEdges.set(state, sampled) }
+    const earlier = new Set((previous?.requests || []).map(request => request.observedSequence))
+    const edges = []
+    const candidates = [...(shadow.requests || []), ...(shadow.interactionTerminals || []),
+      ...(currentPlanItemMember(shadow, bridge)?.projected || [])]
+    for (const request of candidates) {
+      if (request.identityExact !== true || request.resolutionUnconfirmed) continue
+      const requestEdge = request.interactionState || 'opened'
+      if (requestEdge === 'opened' && (terminalOnly || earlier.has(request.observedSequence)
+        || dependencies.waitingEvidenceVisible?.(state, codexDesktopRequestFlag(request), request.observedSequence) === false)) continue
+      const requestRef = codexDesktopRequestInstanceRef(threadId, shadow, request)
+      const turnRef = request.requestTurnRef || request.planTurnRef || shadow.requestScope?.turnRef
+      const key = `${requestRef}:${requestEdge}`
+      if (!requestRef || !turnRef || sampled.has(key)) continue
+      sampled.set(key, true)
+      edges.push({ requestRef, requestEdge, turnRef })
+      if (edges.length === 32) break
+    }
+    while (sampled.size > 800) sampled.delete(sampled.keys().next().value)
+    return edges
+  }
+
   function codexDesktopRuntimeHasWaitingFlags(runtime) {
     return (Array.isArray(runtime?.activeFlags) ? runtime.activeFlags : [])
       .some((flag) => flag === 'waitingOnUserInput' || flag === 'waitingOnApproval')
@@ -829,12 +1145,22 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
       && !codexDesktopRuntimeIsPlainActive(previousRuntime)
   }
 
-  function codexDesktopRemovedWaitingRequests(previousRequests, currentRequests) {
+  function codexDesktopRemovedWaitingRequests(previousRequests, currentRequests, evidence) {
     const currentSequences = new Set((Array.isArray(currentRequests) ? currentRequests : [])
       .map((request) => request?.observedSequence)
       .filter(Number.isInteger))
-    return (Array.isArray(previousRequests) ? previousRequests : [])
-      .filter((request) => !currentSequences.has(request?.observedSequence))
+    const supplied = Array.isArray(evidence) ? evidence : evidence?.asyncQuestionClosures
+    const closures = new Set(Array.isArray(supplied) ? supplied.filter(Number.isInteger) : [])
+    const removed = (Array.isArray(previousRequests) ? previousRequests : [])
+      .filter((request) => {
+        if (request?.resolutionUnconfirmed || currentSequences.has(request?.observedSequence)) return false
+        if (request?.asyncQuestion !== true) return true
+        return request.asyncSettlement === 'answered' || request.asyncSettlement === 'terminal'
+          || closures.has(request.observedSequence)
+          || ['resolved', 'cancelled', 'execution-started'].includes(request.interactionState)
+      })
+    if (evidence && !Array.isArray(evidence) && Array.isArray(evidence.asyncQuestionClosures)) evidence.asyncQuestionClosures = []
+    return removed
   }
 
   function canonicalPlanTurn(history, key) {
@@ -1021,6 +1347,7 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
         if (request?.asyncQuestion === true || request?.planTurnRef && shadow.waitingState?.resolvedRequestSequences?.has(request.observedSequence)
           || ['resolved', 'cancelled', 'execution-started'].includes(request?.interactionState)
           || !codexDesktopRequestFlag(request)) return false
+        if (request.requestOwnerEpoch && shadow.requestScope?.ownerEpoch !== request.requestOwnerEpoch) return false
         const kind = codexDesktopRequestKind(request)
         return kind === 'plan-choice' || kind === 'plan-implementation'
           || request.identityExact === true && completedPlanContext
@@ -1041,35 +1368,50 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
       .filter((request) => codexDesktopRequestFlag(request) && Number.isInteger(request?.observedSequence))
     if (!candidates.length) return 0
     const state = bridge.waitingStateFor(threadId)
-    const observations = candidates.filter(request => !request.planTurnRef || !state.resolvedRequestSequences.has(request.observedSequence))
+    const observations = candidates.filter(request => !state.resolvedRequestSequences.has(request.observedSequence))
     if (!observations.length) return 0
     const resolvedSequence = Number.isInteger(sequence) && sequence > 0
       ? sequence
       : nextLiveEvidenceSequence()
+    const terminals = shadow && new Map((shadow.interactionTerminals || []).map(value => [value.observedSequence, value]))
     for (const request of observations) {
       state.resolvedRequestSequences.delete(request.observedSequence)
       state.resolvedRequestSequences.set(request.observedSequence, resolvedSequence)
-      bridge.recordInteractionTerminalOnShadow(shadow, request, 'resolved', resolvedSequence)
+      if (!terminals || !request.interactionRef) continue
+      request.interactionState = 'resolved'
+      request.resolutionSequence = resolvedSequence
+      terminals.delete(request.observedSequence)
+      terminals.set(request.observedSequence, { ...request })
+    }
+    if (terminals) {
+      while (terminals.size > resolvedLimit) terminals.delete(terminals.keys().next().value)
+      shadow.interactionTerminals = [...terminals.values()]
+      shadow.requestSetRevision = Math.max(Number(shadow.requestSetRevision) || 0, resolvedSequence)
+      shadow.requestSetComplete = true
+      shadow.requestSetAuthority = 'provider-live'
     }
     while (state.resolvedRequestSequences.size > resolvedLimit) {
       const oldest = state.resolvedRequestSequences.keys().next().value
       if (!Number.isInteger(oldest)) break
       state.resolvedRequestSequences.delete(oldest)
     }
-    const clearedAsyncFlags = codexDesktopAsyncResolvedRuntimeFlags(
-      observations, shadow?.requests, state, visible) || []
-    if (clearedAsyncFlags.length) bridge.clearWaitingEvidence(threadId, clearedAsyncFlags, { sequence: resolvedSequence })
+    const clearedFlags = resolvedRuntimeFlags(observations, shadow, state, visible)
+    if (clearedFlags.length) bridge.clearWaitingEvidence(threadId, clearedFlags, { sequence: resolvedSequence })
     bridge.recordWaitingResolutionOnShadow(shadow, resolvedSequence)
     return resolvedSequence
   }
 
-  function codexDesktopAsyncResolvedRuntimeFlags(observations, requests, state, visible) {
-    // Only exact async-question closure can retire that input epoch's older
-    // runtime flag; other current input instances remain independently live.
+  function resolvedRuntimeFlags(observations, shadow, state, visible) {
+    // A matching closure can retire a prior coarse flag only when no other
+    // instance still supports it. A newer explicit flag has its own sequence.
+    const scope = shadow?.requestScope
     return [...new Set(observations
-      .filter((request) => request.asyncQuestion === true && request.identityExact === true)
+      .filter(request => request.identityExact === true && (request.asyncQuestion === true
+        || scope && shadow.requestSetComplete === true && request.requestOwnerEpoch === scope.ownerEpoch
+          && request.requestTurnRef === scope.turnRef
+          && shadow.runtime?.activeFlags?.includes(codexDesktopRequestFlag(request))))
       .map(codexDesktopRequestFlag))]
-      .filter((flag) => !(requests || []).some((request) => (
+      .filter((flag) => !(shadow?.requests || []).some((request) => (
         codexDesktopRequestFlag(request) === flag && visible(state, flag, request.observedSequence)
       )))
   }
@@ -1115,6 +1457,7 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
     if (!requestSetRevision) return null
     const byInstance = new Map()
     const interactionSets = []
+    const nativeRequestSets = []
     for (const [threadId, shadow] of shadowEntries) {
       const requestSetRevision = Math.max(0, Number(shadow.requestSetRevision) || 0,
         Number(shadow.activityEventSequence) || 0,
@@ -1129,10 +1472,11 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
       const turnEpoch = threadId === parentThreadId
         ? Number(known.lastTurnStartedAt) || 0
         : Number(shadow.currentCanonicalTurn?.startedAt) || 0
-      if (shadow.requestSetComplete === true) interactionSets.push({
-        revision: COMPANION_V7_REVISIONS.interaction, provider: 'codex',
-        taskKey, requestSetRevision, complete: true
-      })
+      const derivedHistoryUnproven = shadow.asyncQuestionCoverage === 'partial' || shadow.asyncQuestionCoverage === 'unverified'
+      if (shadow.requestSetComplete === true && (shadow.waitingState?.unconfirmedRequestSequences?.size || 0) === 0) {
+        const sets = derivedHistoryUnproven ? nativeRequestSets : interactionSets
+        sets.push({ revision: COMPANION_V7_REVISIONS.interaction, provider: 'codex', taskKey, requestSetRevision, complete: true })
+      }
       const candidates = [
         ...(Array.isArray(shadow.requests) ? shadow.requests : []),
         ...(Array.isArray(shadow.interactionTerminals) ? shadow.interactionTerminals : [])
@@ -1141,10 +1485,9 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
       if (planMember) candidates.push(...planMember.projected)
       const visibleRequestFlags = new Set()
       for (const request of candidates) {
+        if (request.resolutionUnconfirmed) continue
         const kind = codexDesktopRequestKind(request)
-        const interactionRef = typeof request?.interactionRef === 'string' && /^[a-f0-9]{16,64}$/i.test(request.interactionRef)
-          ? request.interactionRef.toLowerCase()
-          : ''
+        const interactionRef = codexDesktopRequestInstanceRef(threadId, shadow, request, kind)
         if (!kind || !interactionRef) continue
         const terminal = ['resolved', 'cancelled', 'execution-started'].includes(request.interactionState)
         if (!terminal) {
@@ -1179,10 +1522,14 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
           byInstance.set(instanceKey, evidence)
         }
       }
-      for (const flag of Array.isArray(shadow.runtime?.activeFlags) ? shadow.runtime.activeFlags : []) {
-        if (visibleRequestFlags.has(flag)) continue
-        const sequence = Number(shadow.runtimeWaitingSequences?.[flag]) || 0
-        if (!sequence || !waitingEvidenceVisible(shadow.waitingState, flag, sequence)) continue
+      for (const flag of ['waitingOnUserInput', 'waitingOnApproval']) {
+        const state = shadow.waitingState
+        const observed = Number(shadow.runtimeWaitingSequences?.[flag] || state?.runtimeWaitingSequences?.[flag]) || 0
+        if (!observed) continue
+        const cleared = Number(flag === 'waitingOnApproval' ? state?.approvalClearSequence : state?.inputClearSequence) || 0
+        const resolved = cleared >= observed
+        if (!resolved && (!shadow.runtime?.activeFlags?.includes(flag) || visibleRequestFlags.has(flag)
+          || shadow.unconfirmedRuntimeRequestFlags?.includes(flag) || !waitingEvidenceVisible(state, flag, observed))) continue
         const interactionRef = crypto.createHash('sha256')
           .update('codex-runtime-interaction-v1')
           .update('\0')
@@ -1190,7 +1537,7 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
           .update('\0')
           .update(flag)
           .update('\0')
-          .update(String(sequence))
+          .update(String(observed))
           .digest('hex')
           .slice(0, 32)
         byInstance.set(`${branchRef}\0${interactionRef}`, {
@@ -1200,11 +1547,11 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
           branchRef,
           interactionRef,
           kind: flag === 'waitingOnApproval' ? 'approval' : 'user-input',
-          state: 'opened',
-          sequence,
+          state: resolved ? 'resolved' : 'opened',
+          sequence: resolved ? cleared : observed,
           turnEpoch,
           requestSetRevision,
-          authority: shadow.activityEvidence === 'activity-event' ? 'provider-live' : 'provider-snapshot',
+          authority: resolved || shadow.activityEvidence === 'activity-event' ? 'provider-live' : 'provider-snapshot',
           exact: true
         })
       }
@@ -1213,7 +1560,8 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
       taskKey: known.key,
       requestSetRevision,
       interactions: [...byInstance.values()],
-      interactionSets
+      interactionSets,
+      ...(nativeRequestSets.length ? { nativeRequestSets } : {})
     }
   }
 
@@ -1226,6 +1574,9 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
     codexDesktopReconcileOwnerTarget,
     codexDesktopClearOwnerRefreshes,
     codexDesktopProjectFallbackInteractions,
+    codexDesktopRolloutQuestionEvidence,
+    codexDesktopAsyncQuestionAnswers,
+    codexDesktopQuestionEvidence,
     codexDesktopClearFallbackInteractions,
     codexDesktopResetFallbackInteractions,
     codexDesktopCompanionInteractionsForParent,
@@ -1237,11 +1588,13 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
     codexDesktopIsPlanImplementationRequest,
     codexDesktopRequestKind,
     codexDesktopRequestFlag,
+    codexDesktopBindRequestScope,
+    codexDesktopResolveServerRequest,
+    codexDesktopSampleRequestEdges,
     codexDesktopRuntimeHasWaitingFlags,
     codexDesktopRuntimeBecamePlainActive,
     codexDesktopRemovedWaitingRequests,
     codexDesktopRetainCausallyOpenRequests,
-    codexDesktopAsyncResolvedRuntimeFlags,
     codexDesktopResolveWaitingRequestObservations,
     codexDesktopResumedWaitingEvidence
   }

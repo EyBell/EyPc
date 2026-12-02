@@ -1,6 +1,7 @@
 'use strict'
 
 const { COMPANION_V7_REVISIONS } = require('../companion/contracts-v7.cjs')
+const { readCodexAsyncQuestionReplies } = require('./rollout-evidence.cjs')
 
 /**
  * Builds and incrementally patches the Desktop conversation "shadow": the
@@ -149,19 +150,8 @@ function createCodexDesktopShadow(dependencies = {}) {
         && !content.some((part) => typeof part?.text === 'string' && part.text.includes('<send_user_message_question_reply>'))
       const text = Array.isArray(content) && content.length === 1 && content[0]?.type === 'text'
         ? content[0].text : null
-      if (typeof text === 'string' && text.length <= 262144) {
-        const match = text.trim().match(/^<send_user_message_question_reply>([\s\S]*)<\/send_user_message_question_reply>$/)
-        if (match) try {
-          const parsed = JSON.parse(match[1])
-          for (const reply of (Array.isArray(parsed) ? parsed : [parsed]).slice(0, 100)) {
-            if (typeof reply?.question !== 'string' || typeof reply?.answer !== 'string') continue
-            const key = JSON.parse(reply.questionItemId)
-            if (Array.isArray(key) && key.length === 3 && key[0] === 'request_user_input_async'
-              && typeof key[1] === 'string' && Number.isInteger(key[2]) && key[2] >= 0) {
-              answered.push(`${projectedRequest({ id: key[1] }).correlation}:${key[2]}`)
-            }
-          }
-        } catch {}
+      for (const { callId, slot } of readCodexAsyncQuestionReplies(text)) {
+        answered.push(`${projectedRequest({ id: callId }).correlation}:${slot}`)
       }
     }
     return {
@@ -270,7 +260,64 @@ function createCodexDesktopShadow(dependencies = {}) {
     return shadow.rootGoalEvidence
   }
 
-  function refreshAsyncRequests(shadow, previous = shadow.requests) {
+  function questionView(turn) {
+    if (turn?.itemsView === 'partial' || turn?.partialItems === true) return 'partial'
+    if (turn?.itemsView === 'full') return 'complete'
+    return 'unverified'
+  }
+
+  function isQuestionEvidence(item) {
+    return item?.type === 'agentMessage' || item?.type === 'userMessage' || item?.type === 'steeringUserMessage'
+      || item?.count > 0 || item?.answered?.length > 0 || item?.continuesConversation === true
+  }
+
+  // History and the live overlay meet on salted item identity. A shorter live
+  // list keeps its replies and new questions. A partial list does not delete
+  // items it simply failed to load. Only an explicit full view replaces them.
+  function mergeAsyncTurn(historyTurn, overlay) {
+    const historyView = questionView(historyTurn)
+    const overlayView = questionView(overlay)
+    let items = overlay.items
+    let view = overlayView
+    if (overlayView === 'complete') {
+      items = overlay.items
+      view = 'complete'
+    } else if (historyView === 'partial' || overlayView === 'partial') {
+      items = unionAsyncItems(historyTurn.items, overlay.items)
+      view = 'partial'
+    } else if (overlay.items.length >= historyTurn.items.length) {
+      items = overlay.items
+      view = 'unverified'
+    } else {
+      items = unionAsyncItems(historyTurn.items, overlay.items.filter(isQuestionEvidence))
+      view = 'unverified'
+    }
+    return {
+      ...overlay,
+      items,
+      ...(view === 'partial' ? { itemsView: 'partial', partialItems: true }
+        : view === 'complete' ? { itemsView: 'full', partialItems: false } : {})
+    }
+  }
+
+  function unionAsyncItems(base, extra) {
+    const merged = []
+    const positions = new Map()
+    for (const item of base || []) {
+      if (item?.itemRef) positions.set(item.itemRef, merged.length)
+      merged.push(item)
+    }
+    for (const item of extra || []) {
+      if (item?.itemRef && positions.has(item.itemRef)) merged[positions.get(item.itemRef)] = item
+      else {
+        if (item?.itemRef) positions.set(item.itemRef, merged.length)
+        merged.push(item)
+      }
+    }
+    return merged
+  }
+
+  function refreshAsyncRequests(shadow, previous = shadow.requests, observed = previous) {
     const overlays = shadow.asyncTurns || []
     // Only the current live overlay can supply activity; canonical history
     // may contain old inProgress turns and is not a running proof.
@@ -283,9 +330,7 @@ function createCodexDesktopShadow(dependencies = {}) {
     const turns = history.map((turn) => {
       const overlay = overlays.find((value) => value.turnRef && value.turnRef === turn.turnRef)
       if (!overlay) return turn
-      // The native view prefers the longer loaded item list while the live
-      // overlay supplies status. No message bodies are needed for this lane.
-      return { ...overlay, items: overlay.items.length >= turn.items.length ? overlay.items : turn.items }
+      return mergeAsyncTurn(turn, overlay)
     }).concat(overlays.filter((turn) => !turn.turnRef || !historyRefs.has(turn.turnRef)))
     const latest = turns[turns.length - 1]
     // Generation completion does not answer an asynchronously presented question.
@@ -299,29 +344,122 @@ function createCodexDesktopShadow(dependencies = {}) {
     shadow.canonicalLatestComplete = shadow.asyncCanonical?.latestComplete === true
     shadow.currentCanonicalTurn = canonical?.turnRef
       ? { turnRef: canonical.turnRef, status: canonical.status, startedAt: canonical.startedAt } : null
+    const instanceKey = (turnRef, key) => `${turnRef}\0${key}`
+    const prior = (previous || []).filter((request) => request.asyncQuestion === true)
+    const observations = new Map()
+    for (const request of observed || []) {
+      if (request.asyncQuestion !== true) continue
+      const key = instanceKey(request.nativeTurnRef, request.asyncQuestionKey)
+      if (!observations.has(key)) observations.set(key, request)
+    }
     const open = new Map()
+    const answeredInstances = new Set()
+    const seenQuestionItems = new Set()
+    const answers = [...(shadow.asyncQuestionAnswers || [])]
+    let clearedByContinuation = false
     const questionTurns = pendingSideTurn ? turns.slice(turns.indexOf(pendingSideTurn)) : latest ? [latest] : []
-    for (const turn of questionTurns) {
+    const memberRef = shadow.asyncQuestionMemberRef || shadow.memberRef
+    const compatibleMember = (turn) => !memberRef || (!shadow.memberRef || shadow.memberRef === memberRef)
+      && (!turn?.memberRef || turn.memberRef === memberRef)
+    const relevantTurns = questionTurns.filter(compatibleMember)
+    const presentingTurns = new Set()
+    for (const turn of relevantTurns) {
       const presentsQuestions = turn === pendingSideTurn || turn === latest && turn.turnRef
         && ['inProgress', 'completed'].includes(turn.status)
+      if (presentsQuestions && turn.turnRef) presentingTurns.add(turn.turnRef)
       for (const item of turn.items) {
         if (item.replyAccepted) {
-          if (item.continuesConversation) open.clear()
-          for (const key of item.answered) open.delete(key)
+          if (item.continuesConversation) {
+            open.clear()
+            clearedByContinuation = true
+          }
+          for (const key of item.answered) {
+            const instance = instanceKey(turn.turnRef, key)
+            answeredInstances.add(instance)
+            open.delete(instance)
+            const correlation = observations.get(instance)?.correlation
+              || projectedRequest({ type: 'userInput', method: 'requestUserInput', id: `async:${key}` }).correlation
+            if (correlation && turn.turnRef) answers.push({ turnRef: turn.turnRef, correlation })
+          }
         }
         if (!presentsQuestions || !item.itemRef) continue
-        for (let slot = 0; slot < item.count; slot++) open.set(`${item.itemRef}:${slot}`, turn.startedAt)
+        if (item.type === 'agentMessage') seenQuestionItems.add(instanceKey(turn.turnRef, item.itemRef))
+        for (let slot = 0; slot < item.count; slot++) {
+          const key = `${item.itemRef}:${slot}`
+          const instance = instanceKey(turn.turnRef, key)
+          if (!answeredInstances.has(instance)) open.set(instance, { key, turn })
+        }
       }
     }
-    const values = Array.from(open, ([key, turnEpoch]) => ({
-      type: 'userInput', method: 'requestUserInput', id: `async:${key}`, turnEpoch
-    }))
-    const prior = (previous || []).filter((request) => request.asyncQuestion === true)
-    const requests = projectedRequests(values, prior).map((request, index) => ({
-      ...request, asyncQuestion: true, turnEpoch: values[index].turnEpoch
-    }))
-    shadow.asyncRequestSetChanged = prior.map((request) => request.observedSequence).join(',') !== requests.map((request) => request.observedSequence).join(',')
-    shadow.requests = [...(shadow.requests || []).filter((request) => !request.asyncQuestion), ...requests]
+    const views = relevantTurns.map(questionView)
+    const coverage = relevantTurns.length !== questionTurns.length || views.includes('partial') ? 'partial'
+      : views.length > 0 && views.every((view) => view === 'complete') ? 'complete' : 'unverified'
+    const observedAt = Date.now()
+    const fresh = new Map(Array.from(open, ([instance, { key, turn }]) => [instance, {
+      ...projectedRequest({ type: 'userInput', method: 'requestUserInput', id: `async:${key}` }, observedAt, observations.get(instance)),
+      asyncQuestion: true, asyncQuestionKey: key, turnEpoch: turn.startedAt, nativeTurnRef: turn.turnRef
+    }]))
+    const merged = []
+    const used = new Set()
+    const closures = []
+    const answerIds = new Set()
+    const uniqueAnswers = []
+    for (const answer of answers) {
+      const answerId = `${answer.turnRef}\0${answer.correlation}`
+      if (answerIds.has(answerId)) continue
+      answerIds.add(answerId)
+      uniqueAnswers.push(answer)
+    }
+    function settlementReason(old) {
+      const key = old?.asyncQuestionKey
+      if (key && answeredInstances.has(instanceKey(old.nativeTurnRef, key))) return 'answered'
+      const itemRef = typeof key === 'string' ? key.slice(0, key.lastIndexOf(':')) : ''
+      const itemSeen = itemRef && seenQuestionItems.has(instanceKey(old.nativeTurnRef, itemRef))
+      if (clearedByContinuation && (itemSeen || coverage === 'complete')) return 'answered'
+      if (coverage === 'complete' || itemSeen
+        || latest?.turnRef && compatibleMember(latest) && !presentingTurns.has(old.nativeTurnRef)) return 'terminal'
+      return ''
+    }
+    for (const old of prior) {
+      const instance = instanceKey(old.nativeTurnRef, old.asyncQuestionKey)
+      const replacement = fresh.get(instance)
+      if (replacement) {
+        merged.push(replacement)
+        used.add(instance)
+        delete old.asyncSettlement
+        continue
+      }
+      const reason = settlementReason(old)
+      if (!reason) {
+        merged.push(old)
+        delete old.asyncSettlement
+        continue
+      }
+      old.asyncSettlement = reason
+      if (Number.isInteger(old.observedSequence)) closures.push(old.observedSequence)
+    }
+    for (const [instance, request] of fresh) {
+      if (!used.has(instance)) merged.push(request)
+    }
+    if (shadow.asyncQuestionCoverage !== coverage) shadow.asyncQuestionCoverageRevision = nextLiveEvidenceSequence()
+    shadow.asyncQuestionCoverage = coverage
+    shadow.asyncQuestionAnswers = uniqueAnswers.slice(-CODEX_DESKTOP_WAITING_REQUEST_HISTORY_LIMIT)
+    // Closures belong to the shadow, not the requests array: a later patch in
+    // the same transaction replaces that array and would drop an answer that
+    // already settled. Reopening the same sequence removes its closure.
+    const openSequences = new Set(merged.map((request) => request.observedSequence).filter(Number.isInteger))
+    const batchClosures = []
+    const seenClosures = new Set()
+    for (const sequence of [...(Array.isArray(shadow.asyncQuestionClosures) ? shadow.asyncQuestionClosures : []), ...closures]) {
+      if (!Number.isInteger(sequence) || seenClosures.has(sequence) || openSequences.has(sequence)) continue
+      seenClosures.add(sequence)
+      batchClosures.push(sequence)
+    }
+    while (batchClosures.length > CODEX_DESKTOP_WAITING_REQUEST_HISTORY_LIMIT) batchClosures.shift()
+    shadow.asyncQuestionClosures = batchClosures
+    shadow.asyncRequestSetChanged = prior.map((request) => request.observedSequence).join(',') !== merged.map((request) => request.observedSequence).join(',')
+    const nativeRequests = (shadow.requests || []).filter((request) => !request.asyncQuestion)
+    shadow.requests = [...nativeRequests, ...merged]
   }
 
   function patchAsyncTurns(shadow, source) {
@@ -521,7 +659,7 @@ function createCodexDesktopShadow(dependencies = {}) {
     return null
   }
 
-  function codexDesktopShadowFromSnapshot(change, previousShadow = null, waitingState = null) {
+  function codexDesktopShadowFromSnapshot(change, previousShadow = null, waitingState = null, threadId = '') {
     const state = record(change.conversationState)
     const revision = Number.isInteger(change.revision) && change.revision >= 0 ? change.revision : -1
     const runtime = codexDesktopRuntimeProjection(state.threadRuntimeStatus)
@@ -548,6 +686,7 @@ function createCodexDesktopShadow(dependencies = {}) {
     const shadow = {
       revision,
       ...(state.id ? { memberRef: historyRef(state.id) } : {}),
+      ...(threadId ? { asyncQuestionMemberRef: historyRef(threadId) } : {}),
       activityRevision: revision,
       activityEvidence: 'initial-snapshot',
       runtime,
@@ -578,7 +717,7 @@ function createCodexDesktopShadow(dependencies = {}) {
       runtimeWaitingSequences,
       waitingState
     }
-    refreshAsyncRequests(shadow, codexDesktopRequestObservationCandidates(previousShadow, waitingState))
+    refreshAsyncRequests(shadow, previousShadow?.requests || [], codexDesktopRequestObservationCandidates(previousShadow, waitingState))
     if (waitingState) {
       waitingState.runtimeWaitingSequences = {
         ...(waitingState.runtimeWaitingSequences || {}),
@@ -763,6 +902,7 @@ function createCodexDesktopShadow(dependencies = {}) {
       else if (typeof source.value === 'string') requests[index][field] = source.value.slice(0, field === 'type' ? 80 : 120)
       else return false
       requests[index].observedAt = Date.now()
+      requests[index].scopeObserved = true
       return true
     }
     const timestampField = (patchPath.length === 3

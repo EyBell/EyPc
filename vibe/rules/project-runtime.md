@@ -32,7 +32,7 @@
 2. 按 `hostGeneration`、`packageRevision` 和 Main、Float 各自当前的 `windowGeneration` 配对包与回执。从 `consumerReceipts` 或监听的 `receipt` 事件取实际值。匿名 `taskRef` 只在同一宿主代次内配对。[回执出口](../../preload/companion/task-state-bridge.cjs#L1)
 3. Main 用可见 `presentation` 回执的实际 `counts` 核对同包 `views.counts` 的 `active`、`input`、`unread`。展开 Float 用可见 `row` 回执按 `taskRef` 核对 `views.groups`、任务相位和图钉来源。有置顶计数字段时分别报原生置顶、本地置顶和置顶组，可从摘要的 `pinCounts.native`、`pinCounts.local` 和 `pinCounts.group` 读取。同一任务可以同时计入原生置顶和本地置顶。
 4. 仅收包或应用、隐藏、折叠、视口外、回执缺失或字段不全时，记录实际阶段，展示标为待核验。首包未完整或相关数据仍在核验中时，保留该状态。真实零值须有完整包和相应字段支持。宿主或窗口换代后重新配对。匹配的可见回执与包内值不一致时，记录包号、窗代和对应字段或匿名任务引用。
-5. 任务数和展示验收只采用脚本及同包回执。截图、无障碍树、人工数行均不作为取数或通过依据。若发现差异，沿原专题处理，F1 本身只核验现有展示。[同包实测凭证](../specs/261114/codex-state-sync/status-read-investigation-261116.md#script-display-f1-261124)
+5. 任务数和展示验收只采用脚本及同包回执。核验时保持窗口当前状态，缺少可见回执按第 4 项登记待核。若发现差异，沿原专题处理。[同包实测凭证](../specs/261114/codex-state-sync/status-read-investigation-261116.md#script-display-f1-261124)
 
 Codex、Orca、Cursor 和 Claude Code 的原生状态按[项目状态对账入口](local-context.md#project-skills)逐来源核验。2026-11-16 的开发收尾 F1 走[构建主本](documentation.md#build-and-core-version-sync-required)。
 
@@ -52,3 +52,6 @@ node scripts/read-eypc-task-state.mjs --check-transitions --expect=manifest.json
 3. 正常和有持久证据的断线热更新分别验 P95 ≤ 2 秒和 ≤ 5 秒。每组至少 20 条匹配的独立原生事件才可判通过。冷启从宿主握手计时，首批有缓存 ≤ 3 秒、无缓存 ≤ 5 秒，Codex 全量核清 ≤ 15 秒，全启用来源可取证时 ≤ 20 秒。冷启超时期间，动态更新继续按自身证据发布。重复通知目标 P95 ≤ 1 秒，活动普通分页、归档分页和活动快索引分页的增量均为 0。歧义补读按每条实发回执核 1 秒截止。
 4. Main 角标与 Float 的相位、分组、图钉和按钮沿[同包回执](#companion-task-count-acceptance)配对。继续资格还需核对应根组的只读派发门。实载、统计样本、来源失联和窗口可见各记自己的核验结果。[实施与回执](../specs/261114/codex-state-sync/delivery.md#incremental-state-sync-261126)
 5. 热更新回放在清单加入 `"hotUpdate": true`。每项带 `memberRef`、`turnRef` 和 `connectionMode`。`normal` 对应事件发生时该成员已有可信订阅，`disconnected` 对应桥失联且有独立持久证据。先启动 `--watch`，订阅和落盘事件的模式回执随流输出为 `inventory.hotUpdateEvidence`。可提供匿名 `nativeEventRef` 区分同轮的多次事件。脚本按前帧和首个正确包的 `publishedAt` 打分，分别报两组样本不足、漏收、错包和超时。歧义补读用 `queuedAt` 从原成员的 `targeted-dispatch` 回执核实际发出。长时监听可用 `--watch --task-refs=<匿名根引用,匿名根引用>` 只保留目标任务行和全包统计，宿主换代后需更新引用。冷启动另轮核验时可单独运行首批和分段覆盖检查。[架构交付](../specs/261114/codex-state-sync/delivery.md#v7-hot-sync-architecture-261126)
+6. 同包名单对账在清单加入 `roster`，由 `packageRevision`、`providers`、`groups` 和独立原生 `roots` 指定范围。每条根填写 `taskRef`、`provider` 及在该范围内的 `groups`，需要逐成员对账时填写 `memberRefs`。对账进行中角标可填写 `activeBadgeRefs`，沿动态窗、图钉和可打开资格计算。回放使用未筛选的完整包，报告缺项、多项、重复项和错组。范围或成员证据不齐时登记待核。
+7. 待输入热更新同时填写 `requestRef`、`memberRef` 和 `turnRef`。`requestEdge` 缺省为 `opened`，解除可填 `resolved`、`cancelled` 或 `execution-started`。已独立证实的开放时间用 `expectAt`，结束时间用 `requestClosedAt`。R6 允许已关的极短请求保留开闭和未入包记录，可发布期间仍开放却遗漏则单列漏收。Float 的继续按钮用同根 `turnRef` 和只读 `continueDispatchAllowed` 联合验收。采样或窗口回执早于发包时，时间结论待核。[本批交付](../specs/261114/codex-state-sync/delivery.md#v7-evidence-admission-261202)
+8. 开放窗内逐版核同一请求。完整包的漏收记录首个错版，缺开放字段或缺版则待核。`missingRevision` 给出第一处可能落入开放窗的缺版，`receiptBoundAt` 给出该版应用回执能确认的最早发包上界。原生解除后仍存在的请求记迟关，见到第一处正确关闭包时记录 `closePackageRevision` 和 `closeLatencyMs`。确认关闭后再次出现记复开。[L-开放窗回放](../specs/261114/codex-state-sync/delivery.md#async-question-continuity-261202)

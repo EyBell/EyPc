@@ -1,13 +1,18 @@
 import { createRequire } from 'node:module'
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import http from 'node:http'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 const require = createRequire(import.meta.url)
 const { createCodexDesktopRequestProjection } = require('../../preload/codex/desktop-request-projection.cjs')
 const { createCompanionTaskKernel: createCompanionTaskKernelRaw } = require('../../preload/companion/task-kernel.cjs') as {
   createCompanionTaskKernel(options?: Record<string, unknown>): any
+}
+const { startCompanionTaskStateBridge } = require('../../preload/companion/task-state-bridge.cjs') as {
+  startCompanionTaskStateBridge(options: Record<string, unknown>): { close(): void }
 }
 const {
   codexBranchObservationV7,
@@ -22,6 +27,8 @@ const {
   providerPinPolicy
 } = require('../../preload/companion/provider-registry.cjs') as Record<string, (...args: any[]) => any>
 const providerManifest = require('../../preload/companion/provider-manifest.json') as Record<string, any>
+const codexOnlyProviders = { codex: true, claude: false }
+const claudeOnlyProviders = { codex: false, claude: true }
 
 function createCompanionTaskKernel(options: Record<string, unknown> = {}) {
   return createCompanionTaskKernelRaw({ now: () => 1_000, ...options })
@@ -256,6 +263,16 @@ function draft(tasks: unknown[], revision = 1, overrides: Record<string, unknown
       orca: { status: providers.orca ? 'ready' : 'disabled', generation: sourceGenerations.orca, errorCode: '' }
     }
   }
+}
+
+function publishInitialHostSnapshot(kernel: Record<string, any>, tasks: unknown[], relations: unknown[] = []) {
+  const snapshot = kernel.publishEvidence(draft(tasks, 1, {
+    producer: 'host-preflight',
+    providers: kernel.getPackage().providers,
+    relations
+  }))
+  expect(snapshot).toMatchObject({ complete: true })
+  return snapshot
 }
 
 function publishCodexParentEvidenceV7(
@@ -543,7 +560,7 @@ describe('Codex fallback handoff through the Kernel', () => {
       nextLiveEvidenceSequence: nextSequence
     })
     const kernel = createCompanionTaskKernel({
-      initialConfiguration: { enabled: true, providers: { codex: true, claude: false } }
+      initialConfiguration: { enabled: true, providers: codexOnlyProviders }
     })
     const member = (overrides: Record<string, any> = {}) => ({
       taskKey: 'codex-a', branchRef: 'root', kind: 'user-input',
@@ -573,6 +590,7 @@ describe('Codex fallback handoff through the Kernel', () => {
         task({ key: 'codex-child:side-a', phase: 'running', phaseRevision: 100,
           turnStartedAt: member().turnEpoch })
       ], ++revision, {
+        providers: codexOnlyProviders,
         interactions: bundle.interactions,
         sourceLaneGenerations: {
           codex: { membership: 1, activity: 100, interaction: bundle.requestSetRevision,
@@ -583,7 +601,7 @@ describe('Codex fallback handoff through the Kernel', () => {
       next.evidenceBatches.codex.channels.interaction = {
         mode: 'snapshot', complete: true, generation: bundle.requestSetRevision, removedKeys: []
       }
-      kernel.publishEvidence(next)
+      expect(kernel.publishEvidence(next)).not.toBeNull()
       return bundle
     }
     return { kernel, member, native, publish }
@@ -738,7 +756,8 @@ describe('CompanionTaskKernel', () => {
     expect(kernelSource).toContain('function derivedCycleTier(task)')
     expect(kernelSource).toContain('function derivedDynamicGroup(task)')
     expect(kernelSource).toContain('function buildViews(tasks)')
-    expect(kernelSource).toContain('function reduceActivityCandidatesV7(activity = {})')
+    expect(kernelSource).toMatch(/function reduceActivityCandidatesV7\(activity\b/)
+    expect(kernelSource).toContain('const activityCandidate = reduceActivityCandidatesV7(activity,')
     expect(kernelSource).not.toContain('function reduceCodexTaskEvidenceV4(')
     expect(kernelSource).not.toContain('function reduceCodexParentBranchEvidenceV4(')
     expect(kernelSource).not.toContain('function reduceClaudeTaskEvidenceV4(')
@@ -753,7 +772,9 @@ describe('CompanionTaskKernel', () => {
     expect(controllerSource).not.toContain('syncCompanionTaskActions')
     expect(controllerSource).not.toContain('cycleOrderedTasks')
     expect(controllerSource).not.toContain('runDirectTaskCommand')
-    expect(floatSource).not.toMatch(/(?:cycleTier|dynamicGroup|cycleKeys)\s*:/)
+    expect(floatSource).toContain('const statusGroups = dynamicStatus.value.groups')
+    const floatSelectors = [...floatSource.matchAll(/\b(cycleTier|dynamicGroup|cycleKeys)\s*:\s*([^,}]+)/g)]
+    expect(floatSelectors.map(([, field, value]) => [field, value.trim()])).toEqual([['dynamicGroup', 'group.key']])
     expect(hostSource).not.toContain('function companionCycleTier(')
     expect(hostSource).not.toContain('function companionDynamicGroup(')
     expect(hostSource).toContain('claudeSessionObservationV7(session, unread')
@@ -1434,6 +1455,258 @@ describe('CompanionTaskKernel', () => {
     stop()
   })
 
+  it('ignores nodes and evidence watermarks in an unavailable renderer snapshot', () => {
+    const providers = { codex: true, claude: false }
+    const kernel = createCompanionTaskKernel({ initialConfiguration: { enabled: true, providers } })
+    try {
+      const { lease } = kernel.attach({ enabled: true, providers })
+      const root = task({ turnStartedAt: 100 })
+      kernel.syncPackage({ lease, draft: draft([root], 1, { providers, producer: 'renderer' }) })
+      const before = kernel.getLatest()
+      const failed = draft([{
+        ...root, phase: 'completed', phaseRevision: 200, statusEnteredAt: 200, terminalAt: 200
+      }], 2, { providers, producer: 'renderer' })
+      failed.providerHealth.codex = { status: 'unavailable', generation: 2, errorCode: 'timeout' }
+      kernel.syncPackage({ lease, draft: failed })
+      const after = kernel.getLatest()
+      expect(after.providerHealth.codex).toMatchObject({ status: 'unavailable', errorCode: 'timeout' })
+      expect(after.tasks[0].phase).toBe('running')
+      expect(after.sourceLaneGenerations.codex).toEqual(before.sourceLaneGenerations.codex)
+    } finally { kernel.close() }
+  })
+
+  it('publishes a new package when one request replaces another without changing the waiting phase', () => {
+    const providers = { codex: true, claude: false }
+    const kernel = createCompanionTaskKernel({ initialConfiguration: { enabled: true, providers } })
+    try {
+      const receipt = kernel.attach({ enabled: true, providers })
+      const root = task({ phase: 'completed', phaseRevision: 100, terminalAt: 100, unreadKnown: true, unread: false })
+      const oldRef = 'a'.repeat(32)
+      const newRef = 'b'.repeat(32)
+      kernel.syncPackage({ lease: receipt.lease, draft: draft([root], 1, { providers, interactions: [
+        interaction({ interactionRef: oldRef, sequence: 100, turnEpoch: 100, requestSetRevision: 100 })
+      ] }) })
+      const first = kernel.getLatest()
+      expect(first.tasks[0].phase).toBe('waiting-input')
+      expect(kernel.getCodexDiagnosticMembers(first).get(root.key)[0].openRequestRefs).toEqual([oldRef])
+      const changes = [
+        interaction({ interactionRef: oldRef, state: 'resolved', sequence: 101, turnEpoch: 100, requestSetRevision: 102 }),
+        interaction({ interactionRef: newRef, sequence: 102, turnEpoch: 100, requestSetRevision: 102 })
+      ]
+      const next = kernel.publishEvidence(draft([root], 2, { providers, interactions: changes }))
+      expect(next.tasks[0].phase).toBe('waiting-input')
+      expect(next.packageRevision).toBeGreaterThan(first.packageRevision)
+      expect(kernel.getCodexDiagnosticMembers(next).get(root.key)[0].openRequestRefs).toEqual([newRef])
+      expect(JSON.stringify(next)).not.toContain(newRef)
+      expect(kernel.publishEvidence(draft([root], 3, { providers, interactions: changes })).packageRevision).toBe(next.packageRevision)
+    } finally { kernel.close() }
+  })
+
+  it('freezes one diagnostic revision when the same turn swaps requests or coverage without a public change', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'eypc-v7-swap-'))
+    const providers = { codex: true, claude: false }
+    const records: Array<Record<string, unknown>> = []
+    const taskRef = (_provider: string, key: string) => `h:${createHash('sha256').update(key).digest('hex').slice(0, 16)}`
+    const kernel = createCompanionTaskKernel({
+      initialConfiguration: { enabled: true, providers },
+      diagnosticTaskRef: taskRef,
+      record: (entry: Record<string, unknown>) => records.push(entry)
+    })
+    const oldRef = 'a'.repeat(32)
+    const newRef = 'b'.repeat(32)
+    const thirdRef = 'c'.repeat(32)
+    const root = task({
+      phase: 'completed', phaseRevision: 100, statusEnteredAt: 100, terminalAt: 100,
+      unreadKnown: true, unread: false, causalKey: 'turn-1'
+    })
+    const opened = (interactionRef: string, sequence = 100) => interaction({
+      interactionRef, sequence, turnEpoch: 100, requestSetRevision: sequence
+    })
+    const bridge = startCompanionTaskStateBridge({
+      kernel, directory, taskRef, sessionId: 'v7-swap', report: () => {}
+    })
+    const stop = { current: () => {} }
+    let watch: http.ClientRequest | null = null
+    try {
+      const first = kernel.publishEvidence(draft([root], 1, {
+        providers, producer: 'host-preflight', interactions: [opened(oldRef)]
+      }))
+      expect(first).toMatchObject({
+        complete: true,
+        tasks: [{ phase: 'waiting-input', semanticRevision: first.tasks[0].semanticRevision }],
+        views: { counts: { input: 1 }, groups: { input: ['codex-a'] } }
+      })
+      expect(kernel.getCodexDiagnosticMembers(first).get(root.key)[0].openRequestRefs).toEqual([oldRef])
+      const revisions: number[] = []
+      stop.current = kernel.subscribe(first.packageRevision, (value: { packageRevision: number }) => {
+        revisions.push(value.packageRevision)
+      })
+      const endpoint = await (async () => {
+        for (let attempt = 0; attempt < 50; attempt += 1) {
+          try { return JSON.parse(readFileSync(join(directory, 'host.json'), 'utf8')) }
+          catch { await new Promise((resolve) => setTimeout(resolve, 20)) }
+        }
+        throw new Error('missing task-state endpoint')
+      })()
+      const readSnapshot = () => new Promise<Record<string, any>>((resolve, reject) => {
+        const request = http.get({
+          hostname: '127.0.0.1', port: endpoint.port, path: '/v1/task-state',
+          headers: { Authorization: `Bearer ${endpoint.token}` }
+        }, (response) => {
+          let body = ''
+          response.setEncoding('utf8')
+          response.on('data', (chunk) => { body += chunk })
+          response.on('end', () => resolve(JSON.parse(body)))
+        })
+        request.once('error', reject)
+      })
+      const handshake = await readSnapshot()
+      const openRefs = (body: Record<string, any>) => body.package.tasks[0].codexMembers[0].openRequestRefs
+      expect(handshake.package.packageRevision).toBe(first.packageRevision)
+      expect(handshake.package.views.counts.input).toBe(1)
+      expect(openRefs(handshake)).toEqual([oldRef])
+      expect(JSON.stringify(handshake)).not.toContain('codex-a')
+      expect(JSON.stringify(handshake)).not.toContain('turn-1')
+      let pending = ''
+      watch = http.get({
+        hostname: '127.0.0.1', port: endpoint.port, path: '/v1/task-state/watch',
+        headers: { Authorization: `Bearer ${endpoint.token}` }
+      })
+      const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
+        watch?.once('response', resolve)
+        watch?.once('error', reject)
+      })
+      response.setEncoding('utf8')
+      response.on('data', (chunk) => { pending += chunk })
+      const takeSnapshot = async () => {
+        const started = Date.now()
+        while (Date.now() - started < 2000) {
+          const newline = pending.indexOf('\n')
+          if (newline >= 0) {
+            const line = pending.slice(0, newline)
+            pending = pending.slice(newline + 1)
+            const event = JSON.parse(line)
+            if (event.type === 'snapshot') return event
+            continue
+          }
+          await new Promise((resolve) => setTimeout(resolve, 10))
+        }
+        throw new Error('missing diagnostic snapshot')
+      }
+      const subscribed = await takeSnapshot()
+      expect(subscribed.package.packageRevision).toBe(first.packageRevision)
+      expect(openRefs(subscribed)).toEqual([oldRef])
+      const changes = [
+        interaction({ interactionRef: oldRef, state: 'resolved', sequence: 101, turnEpoch: 100, requestSetRevision: 102 }),
+        opened(newRef, 102)
+      ]
+      const next = kernel.publishEvidence(draft([root], 2, { providers, interactions: changes }))
+      expect(next.packageRevision).toBe(first.packageRevision + 1)
+      expect(next.complete).toBe(true)
+      expect(next.views.counts).toEqual(first.views.counts)
+      expect(next.tasks[0]).toMatchObject({
+        phase: 'waiting-input', semanticRevision: first.tasks[0].semanticRevision, dynamicGroup: 'input'
+      })
+      expect(JSON.stringify(next)).not.toContain(newRef)
+      expect(kernel.getCodexDiagnosticMembers(first).get(root.key)[0].openRequestRefs).toEqual([oldRef])
+      expect(kernel.getCodexDiagnosticMembers(next).get(root.key)[0].openRequestRefs).toEqual([newRef])
+      expect(revisions).toEqual([next.packageRevision])
+      const watched = await takeSnapshot()
+      expect(watched.package.packageRevision).toBe(next.packageRevision)
+      expect(openRefs(watched)).toEqual([newRef])
+      const reread = await readSnapshot()
+      expect(reread.package.packageRevision).toBe(next.packageRevision)
+      expect(openRefs(reread)).toEqual([newRef])
+      expect(openRefs(handshake)).toEqual([oldRef])
+      const replay = kernel.publishEvidence(draft([root], 3, {
+        providers, interactions: changes, sourceGenerations: { codex: 2, claude: 2, cursor: 0, orca: 0 }
+      }))
+      expect(replay.packageRevision).toBe(next.packageRevision)
+      expect(revisions).toEqual([next.packageRevision])
+      expect(records.some((entry) => entry.event === 'same-state-no-op' && entry.cache === 'projection-reused')).toBe(true)
+      const reordered = kernel.publishEvidence(draft([root], 4, { providers, interactions: [...changes].reverse() }))
+      expect(reordered.packageRevision).toBe(next.packageRevision)
+      expect(revisions).toEqual([next.packageRevision])
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      expect(pending.includes('"type":"snapshot"')).toBe(false)
+      const incompleteRoot = { ...root, requestCoverageIncomplete: true, requestCoverageRevision: 11 }
+      const incomplete = kernel.publishEvidence(draft([incompleteRoot], 5, { providers, interactions: changes }))
+      expect(incomplete.packageRevision).toBe(next.packageRevision + 1)
+      expect(incomplete.complete).toBe(true)
+      expect(incomplete.views.counts.input).toBe(1)
+      expect(incomplete.tasks[0].phase).toBe('waiting-input')
+      expect(JSON.stringify(incomplete)).not.toContain('requestCoverageIncomplete')
+      expect(kernel.getCodexDiagnosticMembers(incomplete).get(root.key)[0].openRequestRefs).toBeUndefined()
+      expect(kernel.getCodexDiagnosticMembers(next).get(root.key)[0].openRequestRefs).toEqual([newRef])
+      const repeatedCoverage = kernel.publishEvidence(draft([incompleteRoot], 6, {
+        providers, interactions: [...changes].reverse()
+      }))
+      expect(repeatedCoverage.packageRevision).toBe(incomplete.packageRevision)
+      const replaced = kernel.publishEvidence(draft([incompleteRoot], 7, { providers, interactions: [
+        interaction({ interactionRef: newRef, state: 'resolved', sequence: 103, turnEpoch: 100, requestSetRevision: 104 }),
+        opened(thirdRef, 104)
+      ] }))
+      expect(replaced.packageRevision).toBe(incomplete.packageRevision + 1)
+      expect(replaced.views.counts.input).toBe(1)
+      expect(kernel.getCodexDiagnosticMembers(replaced).get(root.key)[0].openRequestRefs).toBeUndefined()
+      const covered = { ...root, requestCoverageIncomplete: false, requestCoverageRevision: 12 }
+      const restored = kernel.publishEvidence(draft([covered], 8, { providers, interactions: [opened(thirdRef, 104)] }))
+      expect(restored.packageRevision).toBe(replaced.packageRevision + 1)
+      expect(restored.views.counts.input).toBe(1)
+      expect(kernel.getCodexDiagnosticMembers(restored).get(root.key)[0].openRequestRefs).toEqual([thirdRef])
+      expect(kernel.getCodexDiagnosticMembers(incomplete).get(root.key)[0].openRequestRefs).toBeUndefined()
+      const many = Array.from({ length: 33 }, (_value, index) => opened((index + 1).toString(16).padStart(32, 'd'), 104))
+      const uncovered = kernel.publishEvidence(draft([root], 9, { providers, interactions: many }))
+      expect(uncovered.packageRevision).toBe(restored.packageRevision + 1)
+      expect(uncovered.views.counts.input).toBe(1)
+      expect(kernel.getCodexDiagnosticMembers(uncovered).get(root.key)[0].openRequestRefs).toBeUndefined()
+      const reorderedMany = kernel.publishEvidence(draft([root], 10, { providers, interactions: [...many].reverse() }))
+      expect(reorderedMany.packageRevision).toBe(uncovered.packageRevision)
+      const sameGeneration = {
+        codex: { membership: 20, activity: 20, interaction: 20, unread: 20, planArtifact: 20, metadata: 20, topology: 20 },
+        claude: { membership: 0, activity: 0, interaction: 0, unread: 0, planArtifact: 0, metadata: 0, topology: 0 },
+        cursor: { membership: 0, activity: 0, interaction: 0, unread: 0, planArtifact: 0, metadata: 0, topology: 0 },
+        orca: { membership: 0, activity: 0, interaction: 0, unread: 0, planArtifact: 0, metadata: 0, topology: 0 }
+      }
+      const coveredRoot = { ...covered, phaseRevision: 105, metadataRevision: 300, requestCoverageRevision: 20 }
+      const confirmed = kernel.publishEvidence(draft([coveredRoot], 11, {
+        providers, interactions: [opened(thirdRef, 105)], sourceLaneGenerations: sameGeneration
+      }))
+      expect(confirmed.packageRevision).toBe(reorderedMany.packageRevision + 1)
+      expect(confirmed.views.counts.input).toBe(1)
+      expect(kernel.getCodexDiagnosticMembers(confirmed).get(root.key)[0].openRequestRefs).toEqual([thirdRef])
+      expect(JSON.stringify(confirmed)).not.toContain('requestCoverage')
+      const lateIncomplete = kernel.publishEvidence(draft([{
+        ...coveredRoot, metadataRevision: 400, requestCoverageIncomplete: true, requestCoverageRevision: 19
+      }], 12, {
+        providers, interactions: [opened(thirdRef, 105)], sourceLaneGenerations: sameGeneration
+      }))
+      expect(lateIncomplete.packageRevision).toBe(confirmed.packageRevision)
+      expect(kernel.getCodexDiagnosticMembers(confirmed).get(root.key)[0].openRequestRefs).toEqual([thirdRef])
+      const newerIncomplete = kernel.publishEvidence(draft([{
+        ...coveredRoot, metadataRevision: 100, requestCoverageIncomplete: true, requestCoverageRevision: 22
+      }], 13, {
+        providers, interactions: [opened(thirdRef, 105)], sourceLaneGenerations: sameGeneration
+      }))
+      expect(newerIncomplete.packageRevision).toBe(confirmed.packageRevision + 1)
+      expect(newerIncomplete.views.counts.input).toBe(1)
+      expect(kernel.getCodexDiagnosticMembers(newerIncomplete).get(root.key)[0].openRequestRefs).toBeUndefined()
+      expect(kernel.getCodexDiagnosticMembers(confirmed).get(root.key)[0].openRequestRefs).toEqual([thirdRef])
+      const lateComplete = kernel.publishEvidence(draft([{ ...coveredRoot, requestCoverageRevision: 21 }], 14, {
+        providers, interactions: [opened(thirdRef, 105)], sourceLaneGenerations: sameGeneration
+      }))
+      expect(lateComplete.packageRevision).toBe(newerIncomplete.packageRevision)
+      expect(kernel.getCodexDiagnosticMembers(newerIncomplete).get(root.key)[0].openRequestRefs).toBeUndefined()
+      expect(JSON.stringify(lateComplete)).not.toContain('requestCoverage')
+    } finally {
+      stop.current()
+      watch?.destroy()
+      bridge.close()
+      kernel.close()
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
   it('tombstones a resolved interaction, ignores its stale replay and lets only a new instance reopen waiting', () => {
     const kernel = createCompanionTaskKernel({
       initialConfiguration: { enabled: true, providers: { codex: true, claude: false } }
@@ -1491,7 +1764,7 @@ describe('CompanionTaskKernel', () => {
       requestSetRevision: 101
     })
     const kernel = createCompanionTaskKernel({
-      initialConfiguration: { enabled: true, providers: { codex: true, claude: false } },
+      initialConfiguration: { enabled: true, providers: codexOnlyProviders },
       initialInteractionTombstones: [restored],
       persistInteractionTombstones: (rows: Record<string, any>[]) => {
         persisted.push(rows)
@@ -1502,6 +1775,7 @@ describe('CompanionTaskKernel', () => {
     kernel.publishEvidence(draft([
       task({ phase: 'completed', phaseRevision: 100, unreadKnown: true, unread: false })
     ], 1, {
+      providers: codexOnlyProviders,
       interactions: [interaction({ interactionRef: oldRef, sequence: 100, requestSetRevision: 100 })]
     }))
     expect(kernel.getPackage().tasks[0].phase).toBe('completed')
@@ -1510,6 +1784,7 @@ describe('CompanionTaskKernel', () => {
     kernel.publishEvidence(draft([
       task({ phase: 'completed', phaseRevision: 102, unreadKnown: true, unread: false })
     ], 2, {
+      providers: codexOnlyProviders,
       interactions: [interaction({ interactionRef: newRef, sequence: 102, requestSetRevision: 102 })]
     }))
     expect(kernel.getPackage().tasks[0].phase).toBe('waiting-input')
@@ -1517,6 +1792,7 @@ describe('CompanionTaskKernel', () => {
     kernel.publishEvidence(draft([
       task({ phase: 'completed', phaseRevision: 103, unreadKnown: true, unread: false })
     ], 3, {
+      providers: codexOnlyProviders,
       interactions: [interaction({
         interactionRef: newRef,
         state: 'resolved',
@@ -1732,11 +2008,11 @@ describe('CompanionTaskKernel', () => {
       record: (entry: Record<string, any>) => diagnostics.push(entry),
       initialConfiguration: { enabled: true, providers: { codex: true, claude: false } }
     })
-    const receipt = kernel.attach({ enabled: true, providers: { codex: true, claude: false } })
-    kernel.syncPackage({ lease: receipt.lease, draft: draft([
+    kernel.attach({ enabled: true, providers: { codex: true, claude: false } })
+    publishInitialHostSnapshot(kernel, [
       task({ key: 'codex-a', phase: 'completed', unread: false, providerPin: false, providerPinAuthority: 'app-server', capabilities: { open: true, archive: false, pause: false, resume: false, executePlan: false, pin: true } }),
       task({ key: 'codex-b', phase: 'completed', unread: false, providerPin: false, providerPinAuthority: 'app-server' })
-    ], 1, { providers: { codex: true, claude: false } }) })
+    ])
 
     await expect(kernel.dispatch({ action: 'set-provider-pin', key: 'codex-a', pinned: true, source: 'task-pin' }))
       .resolves.toMatchObject({ outcome: 'updated', key: 'codex-a', providerPin: true, method: 'thread/section/move' })
@@ -1919,10 +2195,10 @@ describe('CompanionTaskKernel', () => {
       now: () => now,
       initialConfiguration: { enabled: true, providers: { codex: true, claude: false }, dynamicTaskWindowHours: 1 }
     })
-    const receipt = kernel.attach({ enabled: true, providers: { codex: true, claude: false }, dynamicTaskWindowHours: 1 })
+    kernel.attach({ enabled: true, providers: { codex: true, claude: false }, dynamicTaskWindowHours: 1 })
     const revisions: number[] = []
     kernel.subscribe(0, (value: any) => { if (value.complete) revisions.push(value.packageRevision) })
-    kernel.syncPackage({ lease: receipt.lease, draft: draft([task()], 1, { providers: { codex: true, claude: false } }) })
+    publishInitialHostSnapshot(kernel, [task()])
     expect(kernel.getLatest().views.groups.active).toEqual(['codex-a'])
     expect(kernel.diagnostics().nextVisibilityTransitionAt).toBe(3_600_100)
 
@@ -2717,8 +2993,8 @@ describe('CompanionTaskKernel', () => {
       adapters: { codex: { open: opened } },
       initialConfiguration: { enabled: true, providers: { codex: true, claude: false, cursor: false } }
     })
-    const receipt = kernel.attach({ enabled: true, providers: { codex: true, claude: false, cursor: false } })
-    kernel.syncPackage({ lease: receipt.lease, draft: draft([task()], 1, { providers: { codex: true, claude: false, cursor: false } }) })
+    kernel.attach({ enabled: true, providers: { codex: true, claude: false, cursor: false } })
+    publishInitialHostSnapshot(kernel, [task()])
     const snapshot = kernel.getLatest()
     const command = {
       revision: 'companion-task-command-v1',
@@ -3640,7 +3916,7 @@ describe('CompanionTaskKernel', () => {
     const receipt = kernel.attach({ enabled: true, providers: { codex: true, claude: false } })
     // The attach-time cold preflight for the still-empty package fails on its own.
     await vi.waitFor(() => expect(preflight).toHaveBeenCalledTimes(1))
-    kernel.syncPackage({ lease: receipt.lease, draft: draft([task()], 1, { providers: { codex: true, claude: false } }) })
+    publishInitialHostSnapshot(kernel, [task()])
     kernel.syncPackage({
       lease: receipt.lease,
       draft: draft([task({ phase: 'unknown', cycleTier: 'none', dynamicGroup: 'none' })], 2, { providers: { codex: true, claude: false } })
@@ -3745,8 +4021,8 @@ describe('CompanionTaskKernel', () => {
       adapters: { codex: { open: opened } },
       initialConfiguration: { enabled: true, providers: { codex: true, claude: false } }
     })
-    const receipt = kernel.attach({ enabled: true, providers: { codex: true, claude: false } })
-    kernel.syncPackage({ lease: receipt.lease, draft: draft([task()], 1, { providers: { codex: true, claude: false } }) })
+    kernel.attach({ enabled: true, providers: { codex: true, claude: false } })
+    publishInitialHostSnapshot(kernel, [task()])
     expect(kernel.getPackage()).toMatchObject({ complete: true, freshness: 'fresh' })
 
     expect(kernel.handleEnter({ code: 'eypc-codex-input' })).toBe(true)
@@ -3849,9 +4125,10 @@ describe('CompanionTaskKernel', () => {
       initialConfiguration: { enabled: true, providers: { codex: true, claude: true } }
     })
     const receipt = kernel.attach({ enabled: true, providers: { codex: true, claude: true } })
+    const initial = publishInitialHostSnapshot(kernel, [])
     const published: Array<{ revision: number; phase: string; group: string }> = []
     kernel.onPackage((value: any) => {
-      if (!value.complete) return
+      if (!value.complete || value === initial) return
       const row = value.tasks[0]
       published.push({
         revision: value.packageRevision,
@@ -3890,7 +4167,7 @@ describe('CompanionTaskKernel', () => {
       adapters: { codex: { open: opened } },
       initialConfiguration: { enabled: true, providers: { codex: true, claude: false } }
     })
-    const receipt = kernel.attach({ enabled: true, providers: { codex: true, claude: false } })
+    kernel.attach({ enabled: true, providers: { codex: true, claude: false } })
     const publications: number[] = []
     const floatPublications: number[] = []
     kernel.onPackage((value: any) => {
@@ -3899,10 +4176,7 @@ describe('CompanionTaskKernel', () => {
     kernel.subscribe(0, (value: any) => {
       if (value.complete) floatPublications.push(value.packageRevision)
     })
-    const initial = kernel.syncPackage({
-      lease: receipt.lease,
-      draft: draft([task({ observationGeneration: 1 })], 1, { providers: { codex: true, claude: false } })
-    })
+    const initial = publishInitialHostSnapshot(kernel, [task({ observationGeneration: 1 })])
     const initialTaskRevision = initial.tasks[0].semanticRevision
     const initialPackageRevision = initial.packageRevision
     const consumerDiagnostics = kernel.diagnostics()
@@ -4158,16 +4432,15 @@ describe('phase sets and lane units stay single-owner', () => {
   })
 })
 
-describe('provider differences are declared, not branched', () => {
+describe('shared evidence reduction and provider traits', () => {
   const kernelSource = readFileSync(resolve(process.cwd(), 'preload/companion/task-kernel.cjs'), 'utf8')
 
-  // Real capability differences survive the causal-core extraction — Codex owns
-  // Plan lifecycle and fork topology, Claude revalidates its archive target at
-  // dispatch. They belong in one declared table so that adding a Provider is a
-  // row rather than a search for every conditional.
-  it('keeps no inline provider conditional in the reducer', () => {
-    expect(kernelSource).not.toMatch(/provider === '(codex|claude)'/)
-    expect(kernelSource).not.toMatch(/inferred === '(codex|claude)'/)
+  it('keeps the activity candidate reducer Provider-neutral', () => {
+    const start = kernelSource.indexOf('function reduceActivityCandidatesV7(')
+    const end = kernelSource.indexOf('\nfunction normalizeEvidenceNode(', start)
+    expect(start).toBeGreaterThanOrEqual(0)
+    expect(end).toBeGreaterThan(start)
+    expect(kernelSource.slice(start, end)).not.toMatch(/\b(?:provider|inferred) === '(codex|claude)'/)
   })
 
   it('declares a trait row for every registered provider', () => {
@@ -4196,6 +4469,7 @@ describe('claude evidence line uses the shared causal core', () => {
     ...overrides
   })
   const claudeLanes = (generation: number) => ({
+    providers: claudeOnlyProviders,
     sourceGenerations: { codex: 0, claude: generation },
     sourceLaneGenerations: {
       codex: { membership: 0, activity: 0, unread: 0 },
@@ -4204,7 +4478,7 @@ describe('claude evidence line uses the shared causal core', () => {
   })
 
   it('refuses an older terminal over a newer terminal at the same revision', () => {
-    const kernel = createCompanionTaskKernel()
+    const kernel = createCompanionTaskKernel({ initialConfiguration: { enabled: true, providers: claudeOnlyProviders } })
     kernel.publishEvidence(draft(
       [claudeTask({ phase: 'completed', phaseRevision: 5, statusEnteredAt: 2_000, revisionAt: 2_000 })],
       1,
@@ -4221,7 +4495,7 @@ describe('claude evidence line uses the shared causal core', () => {
   })
 
   it('still admits a strictly newer terminal at the same revision', () => {
-    const kernel = createCompanionTaskKernel()
+    const kernel = createCompanionTaskKernel({ initialConfiguration: { enabled: true, providers: claudeOnlyProviders } })
     kernel.publishEvidence(draft(
       [claudeTask({ phase: 'completed', phaseRevision: 5, statusEnteredAt: 1_000, revisionAt: 2_000 })],
       1,
@@ -4236,7 +4510,7 @@ describe('claude evidence line uses the shared causal core', () => {
   })
 
   it('keeps refusing a late running observation over a newer terminal', () => {
-    const kernel = createCompanionTaskKernel()
+    const kernel = createCompanionTaskKernel({ initialConfiguration: { enabled: true, providers: claudeOnlyProviders } })
     kernel.publishEvidence(draft(
       [claudeTask({ phase: 'completed', phaseRevision: 5, statusEnteredAt: 2_000, revisionAt: 2_000 })],
       1,
@@ -4257,8 +4531,9 @@ describe('source lane units', () => {
   // — directly, or through the aggregate — pins a lane to ~1.78e12, which no
   // counter can ever overtake, so every later generation is rejected as stale.
   it('never seeds the membership timestamp from the counter aggregate', () => {
-    const kernel = createCompanionTaskKernel()
+    const kernel = createCompanionTaskKernel({ initialConfiguration: { enabled: true, providers: codexOnlyProviders } })
     kernel.publishEvidence(draft([task()], 1, {
+      providers: codexOnlyProviders,
       sourceGenerations: { codex: 7, claude: 0 },
       sourceLaneGenerations: {
         codex: { membership: 0, activity: 7, unread: 7 },
@@ -4270,8 +4545,9 @@ describe('source lane units', () => {
   })
 
   it('treats an unstated membership lane as unchanged rather than older', () => {
-    const kernel = createCompanionTaskKernel()
+    const kernel = createCompanionTaskKernel({ initialConfiguration: { enabled: true, providers: codexOnlyProviders } })
     kernel.publishEvidence(draft([task()], 1, {
+      providers: codexOnlyProviders,
       sourceGenerations: { codex: 1, claude: 0 },
       sourceLaneGenerations: {
         codex: { membership: 1_786_600_000_000, activity: 1, unread: 1 },
@@ -4282,6 +4558,7 @@ describe('source lane units', () => {
 
     // A phase-only push carries no inventory observation at all.
     kernel.publishEvidence(draft([task({ phase: 'completed' })], 2, {
+      providers: codexOnlyProviders,
       sourceGenerations: { codex: 2, claude: 0 },
       sourceLaneGenerations: {
         codex: { membership: 0, activity: 2, unread: 2 },
@@ -5231,7 +5508,7 @@ describe('hand-set phase for an unknown task', () => {
     expect(current.views.groups.pinned).toEqual(['codex-manual-completed'])
   })
 
-  it('sends a hand-set completion that is unread to the unread backlog, not the pin group', () => {
+  it('keeps a hand-set completion separate from verified native unread completions', () => {
     const kernel = createCompanionTaskKernel({
       now: () => 1_000_000_000,
       initialConfiguration: { enabled: true, providers: { codex: true, claude: false } }
@@ -5252,12 +5529,10 @@ describe('hand-set phase for an unknown task', () => {
       })], 1, { providers: { codex: true, claude: false } })
     })
 
-    // The deliberate exception, and it is not the pin's: an unread completion
-    // stays reachable from the entry AND the ring's `unread` tier because the
-    // badge promises exactly that set. The row itself displays in 已完成未读.
-    expect(current.views.groups.pinned).toEqual([])
-    expect(current.views.groups.unread).toEqual(['codex-a'])
-    expect(current.views.counts.unread).toBe(1)
+    expect(current.tasks[0]).toMatchObject({ phase: 'completed', canonicalPhase: 'unknown', unread: true, completedUnread: false })
+    expect(current.views.groups.pinned).toEqual(['codex-a'])
+    expect(current.views.groups.unread).toEqual([])
+    expect(current.views.counts.unread).toBe(0)
     expect(current.views.attentionKeys.completedUnread).toEqual(['codex-a'])
     expect(current.views.cycleKeys).toEqual(['codex-a'])
   })
@@ -5811,8 +6086,8 @@ describe('continue-task backend command', () => {
     const continueTask = vi.fn(async (_target: Record<string, unknown>, _request: Record<string, unknown>) => ({ outcome: 'executed' }))
     const kernel = createCompanionTaskKernel({ adapters: { codex: { continueTask } },
       initialConfiguration: { enabled: true, providers: { codex: true, claude: false } } })
-    const { lease } = kernel.attach({ enabled: true, providers: { codex: true, claude: false } })
-    kernel.syncPackage({ lease, draft: draft(rows, 1, { providers: { codex: true, claude: false }, relations }) })
+    kernel.attach({ enabled: true, providers: { codex: true, claude: false } })
+    publishInitialHostSnapshot(kernel, rows, relations)
     return { kernel, continueTask }
   }
   const stopped = (extra: any = {}) => task({ phase: 'stopped', capabilities: { open: true, continueTask: true }, ...extra })

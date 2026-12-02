@@ -64,8 +64,22 @@ function isInternalReviewThreadSource(value) {
 /** Only native finite source shapes may supersede a verified source identity. */
 function codexThreadSourceKind(value) {
   if (isInternalReviewThreadSource(value)) return 'guardian_review'
-  if (isSubAgentThreadSource(value)) return 'machine'
+  if (value === 'subagent') return 'machine'
   if (['user', 'cli', 'exec', 'vscode', 'appServer'].includes(value)) return 'human'
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return 'unknown'
+  const source = value.subAgent
+  if (source === 'review' || source === 'compact') return 'machine'
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return 'unknown'
+  const keys = Object.keys(source)
+  if (keys.length !== 1) return 'unknown'
+  const [kind] = keys
+  if (kind === 'other' && typeof source.other === 'string' && source.other.length > 0) return 'machine'
+  if (kind === 'spawn' || kind === 'thread_spawn') {
+    const spawn = record(source[kind])
+    const parent = kind === 'spawn' ? spawn.parentThreadId : spawn.parent_thread_id
+    if (typeof parent === 'string' && NATIVE_THREAD_ID.test(parent)
+      && Number.isInteger(spawn.depth) && spawn.depth >= 0) return 'machine'
+  }
   return 'unknown'
 }
 

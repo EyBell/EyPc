@@ -14,14 +14,19 @@ const HOST_TIMEOUT_MS = 5_000
 const MAX_MANIFEST_BYTES = 1024 * 1024
 const MAX_REPLAY_BYTES = 64 * 1024 * 1024
 const MAX_TRANSITIONS = 256
+const MAX_ROSTER_ROOTS = 10_000
 const MAX_REPLAY_EVENTS = 5_000
 const REF = /^h:[a-f0-9]{16}$/
+const REQUEST_REF = /^[a-f0-9]{32}$/
+const REQUEST_EDGES = new Set(['opened', 'resolved', 'cancelled', 'execution-started'])
 const HOST_GENERATION = /^[a-f0-9]{32}$/
 const TRANSITION_ID = /^[A-Za-z0-9:_-]{1,64}$/
 const MEMBER = /^(?:main|side|side:[0-7])$/
 const PHASES = new Set(['running', 'waiting-input', 'waiting-approval', 'completed', 'stopped', 'unknown'])
+const WAITING_PHASES = new Set(['waiting-input', 'waiting-approval'])
 const TURNS = new Set(['not-started', 'turn-running', 'turn-completed', 'turn-interrupted', 'turn-failed', 'unknown'])
 const GROUPS = new Set(['pinned', 'input', 'active', 'unknown', 'stopped', 'unread', 'completed'])
+const PROVIDERS = new Set(['codex', 'claude', 'cursor', 'orca'])
 const PINS = new Set(['none', 'local', 'native'])
 const BADGES = ['active', 'input', 'unread']
 const NON_VISIBLE = new Set(['hidden', 'folded', 'background', 'not-displayed', 'not-in-viewport', 'rows-unavailable', 'empty', 'expanded', 'unconfirmed'])
@@ -48,8 +53,9 @@ const knownArg = (arg) => arg === '--watch' || arg === '--summary' || arg === '-
 
 function projectWatchSnapshot(event) {
   if (!taskRefs || event.type !== 'snapshot' || !Array.isArray(event.package?.tasks)) return event
+  const { badgeMembers, ...views } = event.package.views || {}
   return { ...event, taskScope: [...taskRefs],
-    package: { ...event.package, tasks: event.package.tasks.filter(task => taskRefs.has(task.taskRef)) } }
+    package: { ...event.package, views, tasks: event.package.tasks.filter(task => taskRefs.has(task.taskRef)) } }
 }
 
 function summarize(event) {
@@ -284,7 +290,7 @@ function readForbidden(forbidden) {
 
 function readManifest(file) {
   const manifest = boundedJson(file, MAX_MANIFEST_BYTES)
-  assertKeys(manifest, new Set(['schema', 'hostGeneration', 'deadlineMs', 'sloP95Ms', 'hotUpdate', 'segments', 'transitions', 'presentation']))
+  assertKeys(manifest, new Set(['schema', 'hostGeneration', 'deadlineMs', 'sloP95Ms', 'hotUpdate', 'segments', 'transitions', 'presentation', 'roster']))
   if (manifest.schema !== 'eypc-task-transition-manifest-v1' || !HOST_GENERATION.test(manifest.hostGeneration)
     || !safeCount(manifest.deadlineMs)) throw new Error('manifest')
   if (manifest.sloP95Ms !== undefined && (!safeCount(manifest.sloP95Ms) || manifest.sloP95Ms < 1)) throw new Error('manifest')
@@ -296,7 +302,8 @@ function readManifest(file) {
     assertKeys(transition, new Set(['id', 'taskRef', 'member', 'memberRef', 'memberPhase', 'turnRef', 'phase', 'turn',
       'turnStartedAt', 'terminalAt', 'semanticRevision', 'expectAt', 'expectAtPrecisionMs', 'hostReceivedAt', 'admittedAt', 'deadlineMs',
       'unread', 'memberUnread', 'planReady', 'continueTask', 'continueDispatchAllowed', 'forbidden', 'precisionMs', 'segment',
-      'connectionMode', 'nativeEventRef', 'statusRequestedAt', 'statusReceivedAt', 'queuedAt', 'requestedAt']))
+      'connectionMode', 'nativeEventRef', 'statusRequestedAt', 'statusReceivedAt', 'queuedAt', 'requestedAt',
+      'requestRef', 'requestEdge', 'requestClosedAt']))
     if (!TRANSITION_ID.test(transition.id) || seen.has(transition.id) || !REF.test(transition.taskRef)
       || !PHASES.has(transition.phase) || !safeCount(transition.expectAt)) throw new Error('manifest')
     if (transition.expectAtPrecisionMs !== undefined && (![1, 1000].includes(transition.expectAtPrecisionMs)
@@ -305,6 +312,11 @@ function readManifest(file) {
     for (const field of ['memberRef', 'turnRef', 'nativeEventRef']) {
       if (transition[field] !== undefined && !REF.test(transition[field])) throw new Error('manifest')
     }
+    if (transition.requestRef !== undefined && (!REQUEST_REF.test(transition.requestRef)
+      || !transition.memberRef || !transition.turnRef)) throw new Error('manifest')
+    if (transition.requestEdge !== undefined && (!transition.requestRef || !REQUEST_EDGES.has(transition.requestEdge))) throw new Error('manifest')
+    if (transition.requestClosedAt !== undefined && (!transition.requestRef || requestEdge(transition) !== 'opened'
+      || !safeCount(transition.requestClosedAt) || transition.requestClosedAt <= transition.expectAt)) throw new Error('manifest')
     if (transition.member === 'side' && !transition.memberRef && !transition.turnRef && !(transition.turnStartedAt > 0)) {
       throw new Error('manifest')
     }
@@ -330,8 +342,34 @@ function readManifest(file) {
     seen.add(transition.id)
   }
   if (manifest.presentation !== undefined) readPresentation(manifest.presentation)
-  if (!manifest.transitions.length && !manifest.presentation) throw new Error('manifest')
+  if (manifest.roster !== undefined) readRoster(manifest.roster)
+  if (!manifest.transitions.length && !manifest.presentation && !manifest.roster) throw new Error('manifest')
   return manifest
+}
+
+function validSet(values, allowed, minimum, maximum) {
+  return Array.isArray(values) && values.length >= minimum && values.length <= maximum
+    && new Set(values).size === values.length && values.every(allowed)
+}
+
+function readRoster(roster) {
+  assertKeys(roster, new Set(['packageRevision', 'providers', 'groups', 'roots', 'activeBadgeRefs']))
+  if (!safeCount(roster.packageRevision) || roster.packageRevision < 1
+    || !validSet(roster.providers, provider => PROVIDERS.has(provider), 1, PROVIDERS.size)
+    || !validSet(roster.groups, group => GROUPS.has(group), 1, GROUPS.size)
+    || !Array.isArray(roster.roots) || roster.roots.length > MAX_ROSTER_ROOTS) throw new Error('manifest')
+  const roots = new Set()
+  const members = new Set()
+  for (const row of roster.roots) {
+    assertKeys(row, new Set(['taskRef', 'provider', 'groups', 'memberRefs']))
+    if (!REF.test(row.taskRef) || roots.has(row.taskRef) || !roster.providers.includes(row.provider)
+      || !validSet(row.groups, group => roster.groups.includes(group), 1, roster.groups.length)) throw new Error('manifest')
+    roots.add(row.taskRef)
+    if (row.memberRefs === undefined) continue
+    if (row.provider !== 'codex' || !validSet(row.memberRefs, ref => REF.test(ref) && !members.has(ref), 1, 32)) throw new Error('manifest')
+    for (const ref of row.memberRefs) members.add(ref)
+  }
+  if (roster.activeBadgeRefs !== undefined && !validSet(roster.activeBadgeRefs, ref => roots.has(ref), 0, roots.size)) throw new Error('manifest')
 }
 
 function readPresentation(presentation) {
@@ -350,10 +388,11 @@ function readPresentation(presentation) {
     if (!safeCount(presentation.float.windowGeneration) || presentation.float.windowGeneration < 1
       || !Array.isArray(presentation.float.rows) || !presentation.float.rows.length || presentation.float.rows.length > 128) throw new Error('manifest')
     for (const row of presentation.float.rows) {
-      assertKeys(row, new Set(['taskRef', 'group', 'phase', 'pinSource', 'pinned', 'continueTask']))
+      assertKeys(row, new Set(['taskRef', 'group', 'phase', 'pinSource', 'pinned', 'continueTask', 'turnRef']))
       if (!REF.test(row.taskRef) || !GROUPS.has(row.group) || !PHASES.has(row.phase) || !PINS.has(row.pinSource)) throw new Error('manifest')
       if (row.pinned !== undefined && typeof row.pinned !== 'boolean') throw new Error('manifest')
       if (row.continueTask !== undefined && typeof row.continueTask !== 'boolean') throw new Error('manifest')
+      if (row.turnRef !== undefined && !REF.test(row.turnRef)) throw new Error('manifest')
     }
   }
 }
@@ -397,6 +436,22 @@ function elapsedMs(from, to) {
   return safeCount(from) && safeCount(to) && to >= from ? to - from : null
 }
 
+function outOfOrder(...values) {
+  const clocks = values.map(positiveClock).filter(value => value !== null)
+  return clocks.some((value, index) => index > 0 && value < clocks[index - 1])
+}
+
+function requestEdge(expected) {
+  return expected.requestEdge || 'opened'
+}
+
+function requestPresence(task, expected) {
+  if (!Array.isArray(task?.codexMembers)) return null
+  const members = identifiedMembers(task, expected)
+  if (members.length !== 1 || !validSet(members[0].openRequestRefs, ref => REQUEST_REF.test(ref), 0, 32)) return null
+  return members[0].openRequestRefs.includes(expected.requestRef)
+}
+
 function publishClock(pkg) {
   if (!pkg || typeof pkg !== 'object') return null
   if (safeCount(pkg.capturedAt) && pkg.capturedAt > 0) return pkg.capturedAt
@@ -423,7 +478,8 @@ function targetSignature(task, expected) {
   return JSON.stringify([
     task.phase ?? null, task.unread ?? null, task.planReady ?? null, task.continueTask ?? null,
     task.continueDispatchAllowed ?? null, member?.phase ?? null, member?.turn ?? null, member?.unread ?? null,
-    projected?.phase ?? null, projected?.turn ?? null
+    projected?.phase ?? null, projected?.turn ?? null,
+    expected.requestRef ? requestPresence(task, expected) : null
   ])
 }
 
@@ -513,6 +569,11 @@ function compareTransition(task, expected) {
     member = memberProjection(task, expected.member || 'main')
   }
   if (expected.member && !member) return 'unavailable'
+  if (expected.requestRef) {
+    const present = requestPresence(task, expected)
+    if (present === null) return 'unavailable'
+    if (present !== (requestEdge(expected) === 'opened')) return 'mismatch'
+  }
   const checks = [
     [task.phase, expected.phase], [task.unread, expected.unread],
     [task.planReady, expected.planReady], [task.continueTask, expected.continueTask],
@@ -626,11 +687,69 @@ function sawRollback(expected, events, deadlineMs, readClock = eventClock) {
   return false
 }
 
-function checkTransitionsAgainst(manifest, events, disconnectAfter = null) {
+
+function packageRevisionOf(event) {
+  const revision = event?.package?.packageRevision
+  return Number.isSafeInteger(revision) && revision >= 0 ? revision : null
+}
+
+function openRevisionGap(events, host, openAt, closeAt) {
+  const bounds = new Map()
+  for (const item of receiptItems(events)) {
+    const receipt = item.receipt
+    if (item.hostGeneration !== host || receipt.kind !== 'delivery' || receipt.outcome !== 'applied') continue
+    if (!safeCount(receipt.packageRevision) || !safeCount(receipt.observedAt) || receipt.observedAt <= 0) continue
+    const prior = bounds.get(receipt.packageRevision)
+    if (prior === undefined || receipt.observedAt < prior) bounds.set(receipt.packageRevision, receipt.observedAt)
+  }
+  const packages = []
+  for (const event of snapshotsOf(events, host)) {
+    const at = hotPublishedAt(event.package)
+    const revision = packageRevisionOf(event)
+    if (at === null || revision === null) continue
+    packages.push({ at, revision, sequence: event.sequence })
+  }
+  packages.sort((left, right) => left.at - right.at || left.sequence - right.sequence)
+  let missingRevision = null
+  let receiptBoundAt = null
+  let incomparable = false
+  const overlaps = (lower, upper) => upper >= openAt && lower < closeAt
+  const note = (revision, bound) => {
+    if (missingRevision !== null && revision >= missingRevision) return
+    missingRevision = revision
+    receiptBoundAt = bound
+  }
+  for (let index = 1; index < packages.length; index += 1) {
+    const left = packages[index - 1]
+    const right = packages[index]
+    if (!overlaps(left.at, right.at)) continue
+    if (right.revision < left.revision) {
+      incomparable = true
+      continue
+    }
+    for (let revision = left.revision + 1; revision < right.revision; revision += 1) {
+      const bound = bounds.get(revision)
+      // Only a comparable applied receipt can rule out a missing revision.
+      // Stop at the first unknown, regardless of how large the revision jump is.
+      if (bound !== undefined && bound >= left.at && bound < openAt) continue
+      note(revision, bound !== undefined && bound >= left.at ? bound : null)
+      break
+    }
+  }
+  const last = packages[packages.length - 1]
+  if (last && last.at < closeAt) {
+    for (const [revision, bound] of bounds) {
+      if (revision <= last.revision || bound < openAt || !overlaps(last.at, bound)) continue
+      note(revision, bound)
+    }
+  }
+  return missingRevision === null && !incomparable ? null : { missingRevision, receiptBoundAt, incomparable }
+}
+
+function checkTransitionsAgainst(manifest, events, disconnectAfter = null, incompleteReplay = false) {
   const sameHost = snapshotsOf(events, manifest.hostGeneration)
   const foreign = events.some((event) => event.hostGeneration !== manifest.hostGeneration)
   const hotUpdate = manifest.hotUpdate === true
-  const readClock = hotUpdate ? (event) => hotPublishedAt(event?.package) : eventClock
   const nativeEvents = new Set()
   const items = []
   const samples = []
@@ -648,6 +767,7 @@ function checkTransitionsAgainst(manifest, events, disconnectAfter = null) {
   let intermediate = 0
   let duplicates = 0
   let dispatchTimeouts = 0
+  let closedBeforePublication = 0
   let outputsMatch = true
   const segmentSamples = new Map((manifest.segments || []).map((segment) => [segment.id, []]))
   const segmentReads = Object.fromEntries((manifest.segments || []).map((segment) => [segment.id, 0]))
@@ -661,12 +781,17 @@ function checkTransitionsAgainst(manifest, events, disconnectAfter = null) {
     }
   }
   for (const expected of manifest.transitions) {
-    const item = { id: expected.id, taskRef: expected.taskRef, status: 'missing', reason: 'missing', latencyMs: null }
+    const item = { id: expected.id, taskRef: expected.taskRef, status: 'missing', reason: 'missing', latencyMs: null,
+      ...(expected.requestRef ? { requestRef: expected.requestRef, requestEdge: requestEdge(expected) } : {}) }
+    const readClock = hotUpdate || expected.requestRef ? event => hotPublishedAt(event?.package) : eventClock
+    const closingAt = expected.requestClosedAt
     const identity = hotUpdate ? expected.nativeEventRef || JSON.stringify([
       expected.taskRef, expected.memberRef, expected.turnRef, expected.phase, expected.memberPhase,
-      expected.turn, expected.unread, expected.memberUnread, expected.planReady, expected.continueTask
+      expected.turn, expected.unread, expected.memberUnread, expected.planReady, expected.continueTask,
+      expected.requestRef, expected.requestRef ? requestEdge(expected) : null
     ]) : ''
-    const measured = !hotUpdate || expected.memberRef && expected.turnRef && CONNECTION_MODES.has(expected.connectionMode)
+    const requestScoped = expected.requestRef || ![expected.phase, expected.memberPhase].some(phase => WAITING_PHASES.has(phase))
+    const measured = !hotUpdate || expected.memberRef && expected.turnRef && requestScoped && CONNECTION_MODES.has(expected.connectionMode)
     if (measured && identity && nativeEvents.has(identity)) {
       duplicates += 1
       items.push({ ...item, status: 'duplicate', reason: 'same-native-event' })
@@ -698,6 +823,15 @@ function checkTransitionsAgainst(manifest, events, disconnectAfter = null) {
       let sawWrongPackage = false
       let sawUnavailable = false
       let sawCoverage = false
+      let sawTimeConflict = false
+      let hadOpportunity = false
+      let confirmedClosed = false
+      let delayedClose = false
+      let sawFieldGap = false
+      let firstWrong = null
+      let firstClose = null
+      let reopenEvent = null
+      let delayedEvent = null
       let baseline = null
       let previousSignature = null
       let previousForbidden = false
@@ -708,17 +842,61 @@ function checkTransitionsAgainst(manifest, events, disconnectAfter = null) {
         }
         const clock = readClock(event)
         const task = event.package.tasks.find((candidate) => candidate?.taskRef === expected.taskRef)
+        if (outOfOrder(event.package.publishedAt, event.package.capturedAt)) {
+          sawTimeConflict ||= Boolean(task)
+          continue
+        }
         if (clock !== null && clock < expected.expectAt) {
-          if (hotUpdate) {
+          if (hotUpdate || closingAt !== undefined) {
             baseline = event
             previousSignature = targetSignature(task, expected)
             previousForbidden = forbiddenHit(task, expected)
           }
           continue
         }
-        if (hotUpdate && !clock) continue
+        if ((hotUpdate || expected.requestRef) && !clock) {
+          sawUnavailable ||= Boolean(task)
+          continue
+        }
+        if (closingAt !== undefined) {
+          const present = requestPresence(task, expected)
+          if (clock >= closingAt) {
+            if (present === true) {
+              if (confirmedClosed) reopenEvent ||= event
+              else if (!delayedEvent) {
+                delayedClose = true
+                delayedEvent = event
+              }
+            } else if (present === false) {
+              if (!confirmedClosed) firstClose = event
+              confirmedClosed = true
+            } else {
+              sawFieldGap = true
+              sawCoverage = true
+            }
+            continue
+          }
+          if (present === false || (present === null && !task && event.package.complete === true)) {
+            hadOpportunity = true
+            firstWrong ||= event
+            continue
+          }
+          if (present === null) {
+            sawFieldGap = true
+            sawCoverage = true
+          } else hadOpportunity = true
+        }
         const compared = compareTransition(task, expected)
-        if (compared === 'match') { matched = { event, task }; break }
+        if (compared === 'match') {
+          if (outOfOrder(expected.expectAt, expected.hostReceivedAt, expected.admittedAt, event.package.publishedAt, clock)) {
+            sawTimeConflict = true
+            continue
+          }
+          matched ||= { event, task }
+          if (closingAt === undefined) break
+          continue
+        }
+        if (matched) continue
         if (hotUpdate) {
           const signature = targetSignature(task, expected)
           const forbiddenNow = forbiddenHit(task, expected)
@@ -736,11 +914,66 @@ function checkTransitionsAgainst(manifest, events, disconnectAfter = null) {
         if (compared === 'coverage') sawCoverage = true
       }
       const before = baseline?.package.tasks.find((task) => task?.taskRef === expected.taskRef)
-      if (hotUpdate && (!baseline || compareTransition(before, expected) === 'match')) {
+      const provedAbsentBefore = requestPresence(before, expected) === false || !before && baseline?.package.complete === true
+      const gap = closingAt === undefined ? null : openRevisionGap(events, manifest.hostGeneration, expected.expectAt, closingAt)
+      if (gap?.incomparable) sawTimeConflict = true
+      const noteClose = () => {
+        if (!firstClose) return
+        const closeLatency = elapsedMs(closingAt, readClock(firstClose))
+        if (closeLatency !== null) item.closeLatencyMs = closeLatency
+        const closeRevision = packageRevisionOf(firstClose)
+        if (closeRevision !== null) item.closePackageRevision = closeRevision
+      }
+      if (reopenEvent) {
+        item.status = 'mismatch'
+        item.reason = 'request-reopened'
+        const revision = packageRevisionOf(reopenEvent)
+        if (revision !== null) item.packageRevision = revision
+        noteClose()
+      } else if ((hotUpdate || closingAt !== undefined) && (!baseline || compareTransition(before, expected) === 'match')) {
         item.status = 'pending'
         item.reason = 'transition-baseline-unverified'
+      } else if (closingAt !== undefined && firstWrong) {
+        item.reason = 'request-missing-in-window'
+        const revision = packageRevisionOf(firstWrong)
+        if (revision !== null) item.packageRevision = revision
+      } else if (closingAt !== undefined && gap?.missingRevision !== null && gap?.missingRevision !== undefined) {
+        item.status = 'pending'
+        item.reason = 'request-window-unverified'
+        item.missingRevision = gap.missingRevision
+        if (gap.receiptBoundAt !== null) item.receiptBoundAt = gap.receiptBoundAt
+      } else if (closingAt !== undefined && sawFieldGap) {
+        item.status = 'pending'
+        item.reason = 'request-window-unverified'
+      } else if (closingAt !== undefined && delayedClose && !confirmedClosed) {
+        item.status = 'pending'
+        item.reason = 'request-close-delayed'
+        if (matched) {
+          const latency = elapsedMs(expected.expectAt, readClock(matched.event))
+          if (latency !== null) item.latencyMs = latency
+        }
+        const held = packageRevisionOf(delayedEvent)
+        if (held !== null) item.packageRevision = held
+      } else if (closingAt !== undefined && sawTimeConflict) {
+        item.status = 'pending'
+        item.reason = 'time-order'
+      } else if (closingAt !== undefined && !confirmedClosed) {
+        item.status = 'pending'
+        item.reason = 'request-window-unverified'
       } else if (!matched) {
-        if (hotUpdate && !sawMismatch && dispatchTimedOut(events, manifest.hostGeneration, expected)) {
+        if (sawTimeConflict) {
+          item.status = 'pending'
+          item.reason = 'time-order'
+        } else if (closingAt !== undefined && confirmedClosed && hadOpportunity) {
+          item.reason = 'request-missing-in-window'
+        } else if (closingAt !== undefined && provedAbsentBefore && confirmedClosed && !sawCoverage && !sawUnavailable
+          && !incompleteReplay && !safeCount(disconnectAfter) && (expected.expectAtPrecisionMs || 1) === 1) {
+          item.status = 'closed-before-publication'
+          item.reason = 'request-closed-before-publication'
+        } else if (closingAt !== undefined && !hadOpportunity && !sawMismatch) {
+          item.status = 'pending'
+          item.reason = 'request-window-unverified'
+        } else if (hotUpdate && !sawMismatch && dispatchTimedOut(events, manifest.hostGeneration, expected)) {
           item.status = 'dispatch-timeout'
           item.reason = 'dispatch-timeout'
         } else if (sawMismatch) {
@@ -778,7 +1011,9 @@ function checkTransitionsAgainst(manifest, events, disconnectAfter = null) {
           const currentPhase = member && typeof member.phase === 'string' ? member.phase : matched.task.phase
           if (matched.task.phase !== currentPhase) outputsMatch = false
           item.latencyMs = latency
-          if (hotUpdate) item.packageRevision = matched.event.package.packageRevision
+          if (hotUpdate || expected.requestRef) item.packageRevision = matched.event.package.packageRevision
+          noteClose()
+          if (delayedClose) item.closeDelayed = true
           if (latencyMin !== latency) item.latencyRangeMs = [latencyMin, latency]
           samples.push(latency)
           lowerSamples.push(latencyMin)
@@ -824,6 +1059,7 @@ function checkTransitionsAgainst(manifest, events, disconnectAfter = null) {
       }
     }
     if (item.status === 'timely') timely += 1
+    else if (item.status === 'closed-before-publication') closedBeforePublication += 1
     else if (item.status === 'timeout') timeout += 1
     else if (item.status === 'dispatch-timeout') dispatchTimeouts += 1
     else if (item.status === 'missing') missing += 1
@@ -881,6 +1117,7 @@ function checkTransitionsAgainst(manifest, events, disconnectAfter = null) {
     status, reason, expected: manifest.transitions.length, timely, missing, timeout, mismatched, pending, rolledBack,
     observed: scoredSamples.length, p95Ms, p50Ms: percentile(scoredSamples, 0.5), maxMs: scoredSamples.length ? Math.max(...scoredSamples) : null,
     outputsMatch, items,
+    ...(closedBeforePublication ? { closedBeforePublication } : {}),
     ...(hotUpdate ? { duplicates, intermediate } : {}),
     ...(dispatchTimeouts ? { dispatchTimeouts } : {}),
     ...(slo ? { slo } : {}),
@@ -919,6 +1156,91 @@ function firstCorrectPackage(events, host, revision, surface, expected) {
   return { event: revisions[0] || null, intermediate }
 }
 
+function checkRoster(manifest, events) {
+  const { roster, hostGeneration } = manifest
+  const event = snapshotsOf(events, hostGeneration).find(item => item.package.packageRevision === roster.packageRevision
+    && !Array.isArray(item.taskScope))
+  const pkg = event?.package
+  const groups = pkg?.views?.groups
+  if (!pkg || pkg.complete !== true || roster.groups.some(group => !Array.isArray(groups?.[group])
+    || groups[group].some(ref => !REF.test(ref))) || pkg.providers && roster.providers.some(provider =>
+    pkg.providers[provider]?.enabled !== true || ['disabled', 'unavailable'].includes(pkg.providers[provider].status))) {
+    return { status: 'pending', reason: 'roster-coverage-unverified' }
+  }
+
+  const expected = new Map(roster.roots.map(root => [root.taskRef, root]))
+  const tasks = new Map()
+  const duplicateRoots = new Set()
+  for (const task of pkg.tasks) {
+    if (!REF.test(task?.taskRef)) return { status: 'pending', reason: 'roster-coverage-unverified' }
+    if (tasks.has(task.taskRef) && (expected.has(task.taskRef) || roster.providers.includes(task.provider))) duplicateRoots.add(task.taskRef)
+    tasks.set(task.taskRef, task)
+  }
+  const observed = new Map()
+  for (const group of roster.groups) {
+    for (const ref of groups[group]) {
+      const task = tasks.get(ref)
+      if (task && !roster.providers.includes(task.provider) && !expected.has(ref)) continue
+      let seen = observed.get(ref)
+      if (!seen) { seen = new Set(); observed.set(ref, seen) }
+      if (seen.has(group)) duplicateRoots.add(ref)
+      seen.add(group)
+    }
+  }
+  const missingRoots = [...expected.keys()].filter(ref => !tasks.has(ref))
+  const extraRoots = [...observed.keys()].filter(ref => !expected.has(ref))
+  const wrongGroups = []
+  const wrongProviders = []
+  const missingMembers = []
+  const extraMembers = []
+  const duplicateMembers = []
+  const unverifiedMembers = []
+  for (const [taskRef, root] of expected) {
+    const task = tasks.get(taskRef)
+    if (!task) continue
+    if (task.provider !== root.provider) wrongProviders.push({ taskRef, expected: root.provider,
+      actual: PROVIDERS.has(task.provider) ? task.provider : null })
+    const actualGroups = [...(observed.get(taskRef) || [])].sort()
+    const expectedGroups = [...root.groups].sort()
+    if (actualGroups.join(',') !== expectedGroups.join(',')) wrongGroups.push({ taskRef, expected: expectedGroups, actual: actualGroups })
+    if (!root.memberRefs) continue
+    const refs = Array.isArray(task.codexMembers) ? task.codexMembers.map(member => member?.memberRef) : null
+    if (!Array.isArray(refs) || task.codexMemberTotal !== refs.length || refs.some(ref => !REF.test(ref))) {
+      unverifiedMembers.push(taskRef)
+      continue
+    }
+    const actual = new Set(refs)
+    const wanted = new Set(root.memberRefs)
+    for (const memberRef of wanted) if (!actual.has(memberRef)) missingMembers.push({ taskRef, memberRef })
+    for (const memberRef of actual) if (!wanted.has(memberRef)) extraMembers.push({ taskRef, memberRef })
+    for (const memberRef of actual) if (refs.indexOf(memberRef) !== refs.lastIndexOf(memberRef)) duplicateMembers.push({ taskRef, memberRef })
+  }
+  const activeBadge = roster.activeBadgeRefs && checkActiveBadge(pkg, roster, tasks)
+  const mismatch = activeBadge?.status === 'mismatch'
+    || [missingRoots, extraRoots, duplicateRoots, wrongGroups, wrongProviders, missingMembers, extraMembers, duplicateMembers]
+    .some(items => (items.length || items.size) > 0)
+  const pending = unverifiedMembers.length ? 'member-coverage-unverified' : activeBadge?.status === 'pending' ? activeBadge.reason : ''
+  const status = mismatch ? 'mismatch' : pending ? 'pending' : 'pass'
+  return { status, reason: mismatch ? 'roster-mismatch' : pending || 'ok',
+    packageRevision: roster.packageRevision, missingRoots, extraRoots, duplicateRoots: [...duplicateRoots], wrongGroups, wrongProviders,
+    missingMembers, extraMembers, duplicateMembers, unverifiedMembers, ...(activeBadge ? { activeBadge } : {}) }
+}
+
+function checkActiveBadge(pkg, roster, tasks) {
+  const refs = pkg.views?.badgeMembers?.active
+  const count = pkg.views?.counts?.active
+  if (!Array.isArray(refs) || !safeCount(count) || refs.some(ref => !REF.test(ref))) {
+    return { status: 'pending', reason: 'badge-members-unverified' }
+  }
+  const expected = new Set(roster.activeBadgeRefs)
+  const actual = new Set(refs.filter(ref => !tasks.has(ref) || roster.providers.includes(tasks.get(ref).provider)))
+  const missing = [...expected].filter(ref => !actual.has(ref))
+  const extra = [...actual].filter(ref => !expected.has(ref))
+  const countMismatch = count !== refs.length || new Set(refs).size !== refs.length
+  const mismatch = missing.length || extra.length || countMismatch
+  return { status: mismatch ? 'mismatch' : 'pass', reason: mismatch ? 'badge-members-mismatch' : 'ok', missing, extra, countMismatch }
+}
+
 function checkSurface(manifest, events, surface) {
   const presentation = manifest.presentation
   const expected = presentation?.[surface]
@@ -948,6 +1270,8 @@ function checkSurface(manifest, events, surface) {
   const timeOf = (kind, outcome) => latestItem(windowed.filter(({ receipt }) =>
     receipt.kind === kind && receipt.outcome === outcome))?.receipt.observedAt
   const published = publishedClock(selected.package)
+  const timeConflict = outOfOrder(selected.package.publishedAt, selected.package.capturedAt)
+    || windowed.some(({ receipt }) => outOfOrder(published, receipt.observedAt))
   stages.receivedMs = elapsedMs(published, timeOf('delivery', 'received'))
   stages.appliedMs = elapsedMs(published, timeOf('delivery', 'applied'))
   const hiding = latestPresentation && NON_VISIBLE.has(latestPresentation.receipt.outcome) ? latestPresentation : null
@@ -961,7 +1285,8 @@ function checkSurface(manifest, events, surface) {
     const main = { ...stages, visibleMs: elapsedMs(published, visiblePresentation.receipt.observedAt),
       ...compareMain(visiblePresentation.receipt, selected.package, expected.counts),
       ...(correct.intermediate ? { intermediate: true } : {}) }
-    return applyButton(main, visiblePresentation.receipt, expected.continueTask)
+    const checked = applyButton(main, visiblePresentation.receipt, expected.continueTask)
+    return timeConflict && checked.status === 'pass' ? { ...checked, status: 'pending', reason: 'time-order', visibleMs: null } : checked
   }
   if (hiding && ['hidden', 'folded'].includes(hiding.receipt.outcome)) {
     return { ...stages, status: 'pending', reason: hiding.receipt.outcome, visible: false, ...(correct.intermediate ? { intermediate: true } : {}) }
@@ -973,6 +1298,7 @@ function checkSurface(manifest, events, surface) {
   let rowStatus = 'pass'
   let rowReason = 'ok'
   const rowTimes = []
+  const dispatch = []
   for (const row of expected.rows) {
     const latestRow = latestItem(windowed.filter((item) => item.receipt.kind === 'row' && item.receipt.taskRef === row.taskRef))
     const rowVerdict = compareRow(latestRow?.receipt, selected.package, row)
@@ -982,12 +1308,17 @@ function checkSurface(manifest, events, surface) {
       rowReason = rowVerdict
     } else {
       rowTimes.push(elapsedMs(published, latestRow.receipt.observedAt))
+      if (row.continueTask !== undefined) dispatch.push(checkContinueDispatch(selected.package, row))
     }
   }
   const intermediate = correct.intermediate ? { intermediate: true } : {}
+  const actionVerdict = dispatch.find(action => action.status === 'mismatch') || dispatch.find(action => action.status === 'pending')
+  const actionDetails = dispatch.length ? { dispatch } : {}
+  if (actionVerdict?.status === 'mismatch') return { ...stages, status: 'mismatch', reason: actionVerdict.reason, ...actionDetails, ...intermediate }
   return rowStatus === 'pass'
-    ? { ...stages, visibleMs: rowTimes.every(value => value !== null) ? Math.max(...rowTimes) : null, ...intermediate }
-    : { ...stages, status: 'pending', reason: rowReason, ...intermediate }
+    ? { ...stages, ...(timeConflict || actionVerdict ? { status: 'pending', reason: timeConflict ? 'time-order' : actionVerdict.reason } : {}),
+      visibleMs: rowTimes.every(value => value !== null) && !timeConflict ? Math.max(...rowTimes) : null, ...actionDetails, ...intermediate }
+    : { ...stages, status: 'pending', reason: rowReason, ...actionDetails, ...intermediate }
 }
 
 function compareMain(receipt, taskPackage, expected) {
@@ -1020,11 +1351,23 @@ function compareRow(receipt, taskPackage, expected) {
     if (typeof receipt.continueTask !== 'boolean') return 'field-unavailable'
     if (typeof task.continueTask !== 'boolean') return 'field-unavailable'
     if (receipt.continueTask !== expected.continueTask || task.continueTask !== expected.continueTask) return 'mismatch'
-    if (typeof task.continueDispatchAllowed === 'boolean' && task.continueDispatchAllowed !== expected.continueTask) return 'mismatch'
   }
   return 'match'
 }
 
+function checkContinueDispatch(pkg, row) {
+  const identity = { taskRef: row.taskRef, ...(row.turnRef ? { turnRef: row.turnRef } : {}) }
+  const task = pkg.tasks.find(candidate => candidate?.taskRef === row.taskRef)
+  if (typeof task?.continueDispatchAllowed !== 'boolean') return { ...identity, status: 'pending', reason: 'dispatch-unverified' }
+  if (row.turnRef || row.continueTask) {
+    const roots = Array.isArray(task.codexMembers) ? task.codexMembers.filter(member => member?.root === true) : []
+    if (!row.turnRef || roots.length !== 1 || !REF.test(roots[0].turnRef)) return { ...identity, status: 'pending', reason: 'dispatch-turn-unverified' }
+    if (roots[0].turnRef !== row.turnRef) return { ...identity, status: 'mismatch', reason: 'dispatch-turn-mismatch' }
+  }
+  const allowed = task.continueDispatchAllowed
+  return { ...identity, allowed, ...(allowed === row.continueTask ? { status: 'pass', reason: 'ok' }
+    : { status: 'mismatch', reason: 'dispatch-mismatch' }) }
+}
 function applyButton(result, receipt, expected) {
   if (typeof expected !== 'boolean') return result
   if (typeof receipt?.continueTask !== 'boolean') return { ...result, status: 'pending', reason: 'button-unavailable', button: 'unavailable' }
@@ -1173,6 +1516,7 @@ function segmentProof(events, host, expected, packageEvent = null) {
     for (const raw of Array.isArray(sample.members) ? sample.members : []) {
       const member = projectSampleMember(raw)
       if (!member || !bound.members.some((item) => sameMember(member, item))) continue
+      if (expected.requestRef && (raw.requestRef !== expected.requestRef || raw.requestEdge !== requestEdge(expected))) continue
       if (wantsMode && (!packageEvent || modeEvidenceCounts(sample, raw, packageEvent, expected) && connectionSinceCounts(raw, expected, packageEvent))) {
         mode = preferProof(mode, member.connectionMode === undefined ? 'unverified' : member.connectionMode === expected.connectionMode ? 'match' : 'mismatch')
       }
@@ -1240,9 +1584,9 @@ function inventorySummary(events, host) {
   }
 }
 
-function evaluateTransitions(manifest, events, disconnectAfter = null) {
+function evaluateTransitions(manifest, events, disconnectAfter = null, incompleteReplay = false) {
   const unique = dedupeEvents(events)
-  const transitions = manifest.transitions.length || manifest.hotUpdate ? checkTransitionsAgainst(manifest, unique, disconnectAfter) : {
+  const transitions = manifest.transitions.length || manifest.hotUpdate ? checkTransitionsAgainst(manifest, unique, disconnectAfter, incompleteReplay) : {
     status: 'pass', reason: 'ok', expected: 0, timely: 0, missing: 0, timeout: 0, mismatched: 0, pending: 0,
     observed: 0, p95Ms: null, outputsMatch: true, items: []
   }
@@ -1250,7 +1594,8 @@ function evaluateTransitions(manifest, events, disconnectAfter = null) {
     ...(manifest.presentation.main ? { main: checkSurface(manifest, unique, 'main') } : {}),
     ...(manifest.presentation.float ? { float: checkSurface(manifest, unique, 'float') } : {})
   } : null
-  const parts = [transitions, display?.main, display?.float].filter(Boolean)
+  const roster = manifest.roster ? checkRoster(manifest, unique) : null
+  const parts = [transitions, roster, display?.main, display?.float].filter(Boolean)
   const selected = parts.find((part) => part.status === 'mismatch')
     || parts.find((part) => part.status === 'fail')
     || parts.find((part) => part.status === 'pending')
@@ -1263,6 +1608,7 @@ function evaluateTransitions(manifest, events, disconnectAfter = null) {
     hostGeneration: manifest.hostGeneration,
     expected: transitions.expected,
     timely: transitions.timely,
+    ...(transitions.closedBeforePublication ? { closedBeforePublication: transitions.closedBeforePublication } : {}),
     missing: transitions.missing,
     timeout: transitions.timeout,
     ...(transitions.dispatchTimeouts ? { dispatchTimeouts: transitions.dispatchTimeouts } : {}),
@@ -1282,6 +1628,7 @@ function evaluateTransitions(manifest, events, disconnectAfter = null) {
     ...(transitions.stages ? { stages: transitions.stages } : {}),
     outputsMatch: transitions.outputsMatch,
     ...(display ? { display } : {}),
+    ...(roster ? { roster } : {}),
     items: transitions.items
   }
 }
@@ -1293,6 +1640,7 @@ function pendingCheck(manifest, reason) {
     hostGeneration: manifest.hostGeneration, expected: manifest.transitions.length, timely: 0, missing: 0, timeout: 0,
     mismatched: 0, pending: manifest.transitions.length, observed: 0, p95Ms: null, outputsMatch: true,
     reads: { snapshots: 0, receipts: 0, inventory: 0 },
+    ...(manifest.roster ? { roster: { status: 'pending', reason: pendingReason } } : {}),
     capture: { deadlineMs: manifest.deadlineMs, exceeded: 0 },
     items: manifest.transitions.map((transition) => ({
       id: transition.id, taskRef: transition.taskRef, status: 'pending', reason: pendingReason, latencyMs: null
@@ -1346,7 +1694,7 @@ async function main() {
         return
       }
       const result = !replay.events.length && replay.unavailable
-        ? pendingCheck(manifest, replay.unavailable) : evaluateTransitions(manifest, replay.events, replay.disconnectAfter)
+        ? pendingCheck(manifest, replay.unavailable) : evaluateTransitions(manifest, replay.events, replay.disconnectAfter, Boolean(replay.unavailable))
       await write(result)
       if (result.verdict !== 'pass') process.exitCode = 1
       return

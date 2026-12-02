@@ -1488,7 +1488,7 @@ describe('Codex Companion V4 UI contract', () => {
     })
   })
 
-  describe('water collapse callback regression', () => {
+  describe('water collapse transition acknowledgements', () => {
     afterEach(() => { vi.restoreAllMocks() })
 
     function controlledCollapse() {
@@ -1496,72 +1496,72 @@ describe('Codex Companion V4 UI contract', () => {
       const frames: FrameRequestCallback[] = []
       vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => frames.push(callback))
       const cancelFrame = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => undefined)
-      const timers = vi.spyOn(globalThis, 'setTimeout')
-      let activate!: Parameters<NonNullable<NonNullable<Window['eypcFloat']>['onActivate']>>[0]
+      const transitionReady = vi.fn(() => true)
       let state!: Parameters<NonNullable<Window['eypcFloat']>['onState']>[0]
       const fixture = mountFloat(true, floatSnapshot(), {
-        onActivate: (listener) => { activate = listener; return () => undefined },
+        transitionReady,
         onState: (listener) => { state = listener; return () => undefined }
       })
-      const collapse = async () => {
-        await fixture.wrapper.get('.codex-float-root').trigger('keydown', { key: 'Escape', code: 'Escape' })
-        const timeout = timers.mock.calls.filter(([, delay]) => delay === 200).at(-1)![0] as () => void
-        return timeout
+      const expanded = { expanded: true, pinned: false, resizing: false, resizeCorner: 'bottom-right' as const, expandedSize: null }
+      const prepare = (windowGeneration: number) => {
+        state({ ...expanded, windowGeneration, transition: { id: 1, windowGeneration, phase: 'collapsing' } })
+        return fixture.wrapper.vm.$nextTick()
       }
-      const reopen = async () => {
-        activate({})
-        state({ expanded: true, pinned: false, resizing: false, resizeCorner: 'bottom-right', expandedSize: null })
-        await fixture.wrapper.vm.$nextTick()
+      let nextFrame = 0
+      const draw = (time: number) => {
+        const pending = frames.slice(nextFrame)
+        nextFrame = frames.length
+        for (const callback of pending) callback(time)
       }
-      return { ...fixture, frames, cancelFrame, collapse, reopen }
+      return { ...fixture, frames, draw, cancelFrame, transitionReady, prepare, reopen: () => state(expanded) }
     }
 
-    it.each(['frames', 'timeout'])('sends once after the normal %s boundary', async (mode) => {
-      const { collapse, frames, setExpansion } = controlledCollapse()
-      await collapse()
-      expect(setExpansion).not.toHaveBeenCalled()
-      if (mode === 'frames') {
-        frames[0]!(0)
-        expect(setExpansion).not.toHaveBeenCalled()
-        frames[1]!(16)
-      } else {
-        await vi.advanceTimersByTimeAsync(199)
-        expect(setExpansion).not.toHaveBeenCalled()
-        await vi.advanceTimersByTimeAsync(1)
-      }
-      await vi.advanceTimersByTimeAsync(200)
-      frames.forEach((callback) => callback(400))
+    it('requests collapse once and acknowledges it after two frames', async () => {
+      const { wrapper, prepare, draw, setExpansion, transitionReady } = controlledCollapse()
+      await wrapper.get('.codex-float-root').trigger('keydown', { key: 'Escape', code: 'Escape' })
       expect(setExpansion.mock.calls).toEqual([[false, false]])
+      await prepare(1)
+      expect(transitionReady).not.toHaveBeenCalled()
+      draw(0)
+      expect(transitionReady).not.toHaveBeenCalled()
+      draw(16)
+      expect(transitionReady.mock.calls).toEqual([[1, 1]])
+      await prepare(1)
+      draw(32)
+      draw(48)
+      expect(transitionReady.mock.calls).toEqual([[1, 1]])
+    })
+
+    it('drops a collapse replaced before the next render', async () => {
+      const { prepare, reopen, draw, transitionReady } = controlledCollapse()
+      const scheduled = prepare(1)
+      reopen()
+      await scheduled
+      draw(0)
+      draw(16)
+      expect(transitionReady).not.toHaveBeenCalled()
     })
 
     it.each(['restart', 'reopen', 'unmount'].flatMap(
-      (transition) => ['frame', 'timeout'].map((callback) => ({ transition, callback }))
-    ))('ignores already queued $callback after $transition', async ({ transition, callback }) => {
-      const { wrapper, collapse, reopen, frames, setExpansion, cancelFrame } = controlledCollapse()
-      const staleTimeout = await collapse()
-      frames[0]!(0)
-      const staleFrame = frames[1]!
+      (transition) => ['first', 'second'].map((stage) => [stage, transition] as const)
+    ))('ignores the %s collapse frame after %s', async (stage, transition) => {
+      const { wrapper, prepare, reopen, frames, transitionReady, cancelFrame } = controlledCollapse()
+      await prepare(1)
+      const index = stage === 'second' ? 1 : 0
+      if (index === 1) frames[0]!(0)
+      const staleFrame = frames[index]!
       if (transition === 'unmount') {
         wrapper.unmount()
         mounted.splice(mounted.indexOf(wrapper), 1)
-      } else {
-        await reopen()
-        if (transition === 'restart') await collapse()
-      }
-      setExpansion.mockClear()
-      if (callback === 'frame') staleFrame(16)
-      else staleTimeout()
-      expect(setExpansion).not.toHaveBeenCalled()
-      expect(cancelFrame).toHaveBeenCalled()
+      } else if (transition === 'restart') await prepare(2)
+      else reopen()
+      staleFrame(16)
+      expect(transitionReady).not.toHaveBeenCalled()
+      if (transition !== 'reopen') expect(cancelFrame).toHaveBeenCalledWith(index + 1)
       if (transition === 'restart') {
-        // 旧回调不能抢发，也不能清除新一轮的 200ms 兜底。
-        await vi.advanceTimersByTimeAsync(199)
-        expect(setExpansion).not.toHaveBeenCalled()
-        await vi.advanceTimersByTimeAsync(1)
-        expect(setExpansion.mock.calls).toEqual([[false, false]])
-      } else {
-        await vi.advanceTimersByTimeAsync(200)
-        expect(setExpansion).not.toHaveBeenCalled()
+        frames.at(-1)!(32)
+        frames.at(-1)!(48)
+        expect(transitionReady.mock.calls).toEqual([[1, 2]])
       }
     })
   })

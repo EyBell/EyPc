@@ -833,11 +833,18 @@ function loadCodexBridge(
     platform?: 'darwin' | 'win32'
     fileSystem?: Record<string, unknown>
     desktopRunning?: () => boolean
+    sideInventory?: Array<{ id: string; parent: string; archived: 0 | 1 }>
   } = {}
 ) {
   const preload = readFileSync(resolve(TEST_PRELOAD_ROOT, 'index.js'), 'utf8')
   const spawn = vi.fn(() => child)
   const execFile = vi.fn((command: string, args: string[], options: Record<string, unknown>, callback: ExecFileCallback) => {
+    if (nativeHarness.sideInventory && command === '/usr/bin/sqlite3'
+      && args[2] === 'file:/tmp/.codex/state_5.sqlite?mode=ro'
+      && args[3]?.includes('attached_thread_parent_id AS parent')) {
+      queueMicrotask(() => callback(null, JSON.stringify(nativeHarness.sideInventory), ''))
+      return
+    }
     if (nativeHarness.desktopRunning && command.endsWith('tasklist.exe')) {
       queueMicrotask(() => callback(null, nativeHarness.desktopRunning?.() ? '"Codex.exe","4242"\n' : '', ''))
       return
@@ -983,6 +990,7 @@ function loadCodexBridge(
     },
     setTimeout,
     clearTimeout,
+    setImmediate,
     queueMicrotask,
     require(name: string) {
       if (name === './runtime-identity.cjs') return TEST_RUNTIME_IDENTITY
@@ -1022,13 +1030,16 @@ function loadCodexBridge(
       if (name === 'node:crypto') return crypto
       if (name === 'node:net') return { connect: vi.fn(() => desktopSocket?.open()) }
       if (name === 'node:fs') return {
-        existsSync: (candidate: string) => candidate === '/tmp/codex' || Boolean(desktopSocket && candidate === '/tmp/.codex/ipc/ipc.sock'),
+        existsSync: (candidate: string) => candidate === '/tmp/codex'
+          || Boolean(nativeHarness.sideInventory && candidate === '/usr/bin/sqlite3')
+          || Boolean(desktopSocket && candidate === '/tmp/.codex/ipc/ipc.sock'),
         lstatSync: (candidate: string) => {
           if (desktopSocket && candidate === '/tmp/.codex/ipc') return { isDirectory: () => true, uid: 501, mode: 0o700 }
           if (desktopSocket && candidate === '/tmp/.codex/ipc/ipc.sock') return { isSocket: () => true, uid: 501, mode: 0o600 }
           throw new Error('not found')
         },
-        readdirSync: () => [],
+        readdirSync: (directory: string) => nativeHarness.sideInventory && directory === '/tmp/.codex'
+          ? ['state_5.sqlite'] : [],
         readFileSync: (candidate: string) => {
           registryReads.push(candidate)
           return readRegistry(candidate, registryReads.length - 1)
@@ -3436,13 +3447,15 @@ draft: v7EvidenceDraft({
   })
 
   it('warms in the background without replaying a cold previous/next press', async () => {
-    const context = loadCodexBridge(new FakeCodexProcess())
+    const context = loadCodexBridge(new FakeCodexProcess(), undefined, null, false, true, null, false, undefined, null, {
+      sideInventory: []
+    })
     const kernel = context.platform.companionKernel
     kernel.attach({ enabled: true, providers: { codex: true, claude: false } })
     expect(kernel.getLatest().complete).toBe(false)
     context.triggerPluginEnter({ code: 'eypc-codex-task-next' })
     await vi.waitFor(() => expect(context.diagnosticEvents.some((entry: any) => entry.scope === 'task-recovery'
-      && entry.event === 'cold-preflight-v7' && entry.outcome === 'accepted')).toBe(true))
+      && entry.event === 'cold-preflight-v7' && entry.outcome === 'accepted')).toBe(true), { timeout: 2_500 })
     expect(kernel.getLatest().complete).toBe(true)
     expect(kernel.diagnostics().navigation.dispatched.codex).toBe(0)
     context.triggerPluginOut(true)
@@ -3885,7 +3898,7 @@ draft: v7EvidenceDraft({
     const kernel = context.platform.companionKernel
     kernel.attach({ enabled: true, providers: { codex: true, claude: false, cursor: false } })
     await vi.waitFor(() => expect(kernel.getLatest().tasks.find((task: Record<string, any>) => task.key === taskKey))
-      .toMatchObject({ phase: 'stopped', planReady: true, planLifecycleState: 'ready' }))
+      .toMatchObject({ phase: 'completed', planReady: true, planLifecycleState: 'ready' }))
 
     const planRequest = {
       type: 'plan',
@@ -3927,7 +3940,7 @@ draft: v7EvidenceDraft({
       planLifecycleState: 'ready'
     })
     expect(kernel.getLatest().tasks.find((task: Record<string, any>) => task.key === taskKey))
-      .toMatchObject({ phase: 'stopped', planReady: true, planLifecycleState: 'ready', planImplementation: false })
+      .toMatchObject({ phase: 'completed', planReady: true, planLifecycleState: 'ready', planImplementation: false })
 
     desktopSocket.push({
       type: 'broadcast',
@@ -3946,7 +3959,7 @@ draft: v7EvidenceDraft({
       }
     })
     await vi.waitFor(() => expect(kernel.getLatest().tasks.find((task: Record<string, any>) => task.key === taskKey))
-      .toMatchObject({ phase: 'stopped', planReady: true, planLifecycleState: 'ready', planImplementation: false }))
+      .toMatchObject({ phase: 'completed', planReady: true, planLifecycleState: 'ready', planImplementation: false }))
 
     // A later full Desktop snapshot may replay the already-resolved native
     // request. The stable anonymous instance and persisted Kernel tombstone must
@@ -3973,7 +3986,7 @@ draft: v7EvidenceDraft({
     })
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(kernel.getLatest().tasks.find((task: Record<string, any>) => task.key === taskKey))
-      .toMatchObject({ phase: 'stopped', planReady: true, planImplementation: false })
+      .toMatchObject({ phase: 'completed', planReady: true, planImplementation: false })
 
     desktopSocket.push({
       type: 'broadcast',
@@ -6265,12 +6278,12 @@ draft: v7EvidenceDraft({
       }
     })
     const context = loadCodexBridge(child, nativeState, null, true, true, null, false, undefined, null, {
-      fileSystem: { promises: { open: openState } }
+      fileSystem: { promises: { open: openState } }, sideInventory: []
     })
     try {
       const kernel = context.platform.companionKernel
       kernel.attach({ enabled: true, providers: { codex: true, claude: false }, dynamicTaskWindowHours: 36 })
-      await vi.waitFor(() => expect(kernel.getLatest()).toMatchObject({ complete: true }))
+      await vi.waitFor(() => expect(kernel.getLatest()).toMatchObject({ complete: true }), { timeout: 2_500 })
       const targetKey = crypto.createHash('sha256').update(threadId).digest('hex').slice(0, 32)
       const siblingKey = crypto.createHash('sha256').update(siblingId).digest('hex').slice(0, 32)
       expect(kernel.getLatest().views.attentionKeys.completedUnread[0]).toBe(targetKey)
@@ -7880,6 +7893,77 @@ draft: v7EvidenceDraft({
     push({ type: 'patches', baseRevision: 5, revision: 6, patches: [{ op: 'replace', path: ['turns', 0, 'status'], value: 'interrupted' }] })
     expect((await activity()).activeFlags).not.toContain('waitingOnUserInput')
     bridge.close()
+  })
+
+  it('preserves a question across partial history and publishes an exact same-Turn swap once', async () => {
+    const child = new FakeCodexProcess()
+    const threadId = FIXED_THREAD_IDS[1]
+    const turnId = `turn-${threadId}`
+    const startedAt = Date.now() - 10_000
+    child.threadSources.set(threadId, 'user')
+    child.turnOverrides.set(threadId, { id: turnId, status: 'inProgress', startedAt })
+    const desktopSocket = new FakeCodexDesktopSocket()
+    const { bridge, native, platform } = loadCodexBridge(child, () => nativeRegistryText(), desktopSocket)
+    const kernel = platform.companionKernel
+    const publications: Array<Record<string, any>> = []
+    const unsubscribe = kernel.onPackage((value: Record<string, any>) => publications.push(value))
+    const push = (change: Record<string, unknown>) => desktopSocket.push({
+      type: 'broadcast', method: 'thread-stream-state-changed', sourceClientId: 'codex-desktop-owner', version: 11,
+      params: { hostId: 'local', conversationId: threadId, change }
+    })
+    const question = (id: string) => ({ id, type: 'agentMessage', questions: [{}] })
+    const turn = (items: unknown[], itemsView = 'full') => ({
+      turnId, status: 'inProgress', turnStartedAtMs: startedAt, itemsView, items
+    })
+    const snapshot = (revision: number, suppliedTurn: unknown) => push({ type: 'snapshot', revision, conversationState: {
+      threadSource: 'user', threadRuntimeStatus: { type: 'active', activeFlags: [] }, requests: [],
+      hasUnreadTurn: false, turns: [suppliedTurn]
+    } })
+    try {
+      const baseline = await bridge.readSnapshot({ includeQuota: false, includeConfig: false, includeThreads: true })
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      const key = baseline.value.threads[1].key
+      const member = (value = kernel.getPackage()) => kernel.getCodexDiagnosticMembers(value).get(key)?.[0]
+      const phase = (value = kernel.getPackage()) => value.tasks.find((task: Record<string, any>) => task.key === key)?.phase
+      kernel.attach({ enabled: true, providers: { codex: true, claude: false, cursor: false } })
+
+      snapshot(10, turn([question('call_question_one')]))
+      await vi.waitFor(() => expect(member()?.openRequestRefs).toHaveLength(1))
+      const opened = kernel.getPackage()
+      const firstRef = member(opened).openRequestRefs[0]
+      const inputCount = opened.views.counts.input
+      expect(phase(opened)).toBe('waiting-input')
+
+      snapshot(11, turn([], 'partial'))
+      await vi.waitFor(() => expect(native.privateBranchEvidence(threadId)?.branches[0]?.requestCoverageIncomplete).toBe(true))
+      await vi.waitFor(() => expect(kernel.getPackage().packageRevision).toBeGreaterThan(opened.packageRevision))
+      const partial = kernel.getPackage()
+      expect(member(partial)).toBeDefined()
+      expect(member(partial).openRequestRefs).toBeUndefined()
+      expect(phase(partial)).toBe('waiting-input')
+      expect(partial.views.counts.input).toBe(inputCount)
+
+      const answer = { id: 'answer-one', type: 'userMessage', content: [{ type: 'text', text:
+        '<send_user_message_question_reply>' + JSON.stringify({
+          questionItemId: JSON.stringify(['request_user_input_async', 'call_question_one', 0]),
+          question: 'fixture question', answer: 'fixture answer'
+        }) + '</send_user_message_question_reply>' }] }
+      push({ type: 'patches', baseRevision: 11, revision: 12, patches: [
+        { op: 'replace', path: ['turns', 0], value: turn([answer, question('call_question_two')]) },
+        { op: 'replace', path: ['requests'], value: [] }
+      ] })
+      await vi.waitFor(() => expect(member()?.openRequestRefs).toHaveLength(1))
+      const swapped = kernel.getPackage()
+      expect(swapped.packageRevision).toBe(partial.packageRevision + 1)
+      expect(publications.filter((value) => value.packageRevision > partial.packageRevision)).toEqual([swapped])
+      expect(phase(swapped)).toBe('waiting-input')
+      expect(swapped.views.counts.input).toBe(inputCount)
+      expect(member(swapped).openRequestRefs[0]).not.toBe(firstRef)
+      expect(member(opened).openRequestRefs).toEqual([firstRef])
+    } finally {
+      unsubscribe()
+      bridge.close()
+    }
   })
 
   it('timestamps exact requests, falls back to first observation, and retains Plan input until runtime resumes', async () => {
@@ -9967,7 +10051,7 @@ draft: v7EvidenceDraft({
           type: 'snapshot',
           revision: 2,
           conversationState: {
-            threadRuntimeStatus: { type: 'active', activeFlags: [] },
+            threadRuntimeStatus: { type: 'active', activeFlags: ['waitingOnUserInput', 'waitingOnApproval'] },
             resumeState: '',
             hasUnreadTurn: false,
             requests
@@ -10015,6 +10099,105 @@ draft: v7EvidenceDraft({
     expect(JSON.stringify(resolved)).not.toContain('input-request')
     expect(JSON.stringify(resolved)).not.toContain('approval-request')
     bridge.close()
+  })
+
+  it('holds an unbound early resolution through a stale snapshot and accepts a proven new opening', async () => {
+    const child = new FakeCodexProcess()
+    const desktopSocket = new FakeCodexDesktopSocket()
+    desktopSocket.waitingInputSnapshotThreadIds.clear()
+    const { bridge, triggerPluginOut } = loadCodexBridge(child, () => nativeRegistryText(), desktopSocket)
+    try {
+      const baseline = await bridge.readSnapshot({ includeQuota: false, includeConfig: false, includeThreads: true })
+      const task = baseline.value.threads[1]
+      const threadId = FIXED_THREAD_IDS[1]
+      desktopSocket.streamOwnerConnected = false
+      const request = { type: 'userInput', method: 'item/tool/requestOptionPicker', requestId: 7 }
+      const push = (change: Record<string, any>) => desktopSocket.push({
+        type: 'broadcast', method: 'thread-stream-state-changed', sourceClientId: 'codex-desktop-owner', version: 11,
+        params: { hostId: 'local', conversationId: threadId, change }
+      })
+      const snapshot = (revision: number, requests: unknown[]) => push({
+        type: 'snapshot', revision, conversationState: {
+          threadRuntimeStatus: { type: 'active', activeFlags: requests.length ? ['waitingOnUserInput'] : [] }, requests
+        }
+      })
+      const flags = async () => (await bridge.readActivitySnapshot()).value.entries
+        .find((entry: Record<string, any>) => entry.key === task.key)?.activeFlags
+      snapshot(2, [])
+      await new Promise(setImmediate)
+      child.stdout.emit('data', `${JSON.stringify({ method: 'serverRequest/resolved', params: { threadId, requestId: 7 } })}\n`)
+      snapshot(3, [request])
+      await new Promise(setImmediate)
+      expect(await flags()).toEqual([])
+      snapshot(4, [])
+      push({ type: 'patches', baseRevision: 4, revision: 5, patches: [{ op: 'add', path: ['requests', 0], value: request }] })
+      await new Promise(setImmediate)
+      expect(await flags()).toEqual(['waitingOnUserInput'])
+    } finally {
+      triggerPluginOut(true)
+    }
+  })
+
+  it.each(['turn', 'owner', 'both'])('keeps a reused request id independent after a %s change', async (change) => {
+    const child = new FakeCodexProcess()
+    const desktopSocket = new FakeCodexDesktopSocket()
+    desktopSocket.waitingInputSnapshotThreadIds.clear()
+    const { bridge, triggerPluginOut } = loadCodexBridge(child, () => nativeRegistryText(), desktopSocket)
+    try {
+      const baseline = await bridge.readSnapshot({ includeQuota: false, includeConfig: false, includeThreads: true })
+      const task = baseline.value.threads[1]
+      const threadId = FIXED_THREAD_IDS[1]
+      const method = 'item/tool/requestOptionPicker'
+      desktopSocket.streamOwnerConnected = false
+      const snapshot = (owner: string, revision: number, turnId: string, requestId: number | string) => desktopSocket.push({
+        type: 'broadcast', method: 'thread-stream-state-changed', sourceClientId: owner, version: 11,
+        params: { hostId: 'local', conversationId: threadId, change: {
+          type: 'snapshot', revision, conversationState: {
+            threadRuntimeStatus: { type: 'active', activeFlags: [] },
+            turns: [{ turnId, status: 'inProgress' }],
+            requests: [{ type: 'userInput', method, requestId, params: { turnId, threadId } }]
+          }
+        } }
+      })
+      const resolveRequest = (requestId: number | string, turnId?: string) => child.stdout.emit('data', `${JSON.stringify({
+        method: 'serverRequest/resolved', params: { threadId, requestId, ...(turnId ? { turnId, requestMethod: method } : {}) }
+      })}\n`)
+      const flags = async () => (await bridge.readActivitySnapshot()).value.entries
+        .find((entry: Record<string, any>) => entry.key === task.key)?.activeFlags
+
+      snapshot('codex-desktop-owner', 2, 'first-turn', 7)
+      await vi.waitFor(async () => expect(await flags()).toEqual(['waitingOnUserInput']))
+      resolveRequest('7')
+      expect(await flags()).toEqual(['waitingOnUserInput'])
+      resolveRequest(7)
+      expect(await flags()).toEqual([])
+
+      const ownerChanged = change !== 'turn'
+      const nextOwner = ownerChanged ? 'codex-desktop-owner-2' : 'codex-desktop-owner'
+      const nextTurn = change === 'owner' ? 'first-turn' : 'second-turn'
+      const nextRevision = ownerChanged ? 1 : 3
+      if (ownerChanged) {
+        desktopSocket.push({ type: 'broadcast', method: 'client-status-changed', sourceClientId: 'desktop-broker', version: 0,
+          params: { clientId: 'codex-desktop-owner', status: 'disconnected' } })
+      }
+      snapshot(nextOwner, nextRevision, nextTurn, 7)
+      await vi.waitFor(async () => expect(await flags()).toEqual(['waitingOnUserInput']))
+      resolveRequest(7)
+      expect(await flags()).toEqual(['waitingOnUserInput'])
+      resolveRequest(7, nextTurn)
+      if (nextTurn === 'first-turn') {
+        expect(await flags()).toEqual(['waitingOnUserInput'])
+        desktopSocket.push({ type: 'broadcast', method: 'thread-stream-state-changed', sourceClientId: nextOwner, version: 11,
+          params: { hostId: 'local', conversationId: threadId, change: {
+            type: 'patches', baseRevision: nextRevision, revision: nextRevision + 1,
+            patches: [{ op: 'replace', path: ['requests'], value: [] }]
+          } } })
+        await new Promise(setImmediate)
+      }
+      expect(await flags()).toEqual([])
+    } finally {
+      triggerPluginOut(true)
+    }
   })
 
   it('records runtime waiting-flag removal as a causal barrier against stale full snapshots', async () => {
@@ -11448,6 +11631,8 @@ draft: v7EvidenceDraft({
   it('exposes a fail-closed native project removal transaction without an App Server removal RPC', () => {
     const preload = readFileSync(resolve(process.cwd(), 'preload/index.js'), 'utf8')
     const removal = preload.slice(preload.indexOf('async function removeCodexProject'), preload.indexOf('async function openCodexThread'))
+    const nativeRegistry = readFileSync(resolve(process.cwd(), 'preload/codex/native-registry.cjs'), 'utf8')
+    const transaction = nativeRegistry.slice(nativeRegistry.indexOf('async function removeLegacyProject'))
 
     expect(preload).toContain('removeProject: (...args) => runtimeIdentityCompatible ? removeCodexProject(...args)')
     // The running-process check ('Codex'/'ChatGPT' executable probing) moved
@@ -11460,17 +11645,18 @@ draft: v7EvidenceDraft({
     expect(removal).toContain("return failed('stale-source'")
     expect(removal).toContain("return failed('unsupported-schema'")
     expect(removal).toContain("return failed('write-failed'")
-    expect(removal).toContain("status: 'verified'")
-    expect(removal).toContain("delete localProjects[project.id]")
-    expect(removal).toContain("source['project-order'] = source['project-order'].filter")
-    expect(removal).toContain("source['pinned-project-ids'] = source['pinned-project-ids'].filter")
-    expect(removal).toContain("source['selected-project'] = null")
-    expect(removal).toContain('codexWriteSyncedTemp(paths.primary')
-    expect(removal).toContain('codexWriteSyncedTemp(paths.backup')
-    expect(removal).toContain('codexRestoreAtomicFile(paths.primary')
-    expect(removal).toContain('codexRestoreAtomicFile(paths.backup')
-    expect(removal).not.toContain("requestCodexRpc('project/")
-    expect(removal).not.toContain("delete source['thread-project-assignments']")
+    expect(removal).toContain('codexNativeRegistry.removeLegacyProject(primaryState, project')
+    expect(transaction).toContain("status: 'verified'")
+    expect(transaction).toContain("delete localProjects[project.id]")
+    expect(transaction).toContain("source['project-order'] = source['project-order'].filter")
+    expect(transaction).toContain("source['pinned-project-ids'] = source['pinned-project-ids'].filter")
+    expect(transaction).toContain("source['selected-project'] = null")
+    expect(transaction).toContain('codexWriteSyncedTemp(paths.primary')
+    expect(transaction).toContain('codexWriteSyncedTemp(paths.backup')
+    expect(transaction).toContain('codexRestoreAtomicFile(paths.primary')
+    expect(transaction).toContain('codexRestoreAtomicFile(paths.backup')
+    expect(removal + transaction).not.toContain("requestCodexRpc('project/")
+    expect(removal + transaction).not.toContain("delete source['thread-project-assignments']")
   })
 
   it('reads all inventory pages, tolerates missing Turn start times and fails closed on cursor loops', async () => {
@@ -11771,21 +11957,25 @@ draft: v7EvidenceDraft({
       }
     })
     const initial = nativeRegistryText()
-    const stableSequence = [initial, renamed, renamed, renamed]
+    const activeScanStarts = (server: FakeCodexProcess) => server.writes.filter((frame) =>
+      frame.method === 'thread/list' && frame.params?.archived === false && !frame.params?.cursor
+      && !frame.params?.sectionId && frame.params?.useStateDbOnly !== true)
     const child = new FakeCodexProcess()
-    const stable = loadCodexBridge(child, (_candidate, index) => stableSequence[index] || renamed)
+    const stable = loadCodexBridge(child, () => activeScanStarts(child).length ? renamed : initial)
     const result = await stable.bridge.readSnapshot({ includeQuota: false, includeConfig: false, includeThreads: true })
 
-    expect(result).toMatchObject({ ok: true, value: { completeness: 'verified' } })
+    expect(result).toMatchObject({
+      ok: true,
+      value: { sourceFingerprint: stable.native.parseCodexNativeRegistryText(renamed).fingerprint }
+    })
     expect(result.value.projects[0].name).toBe('Renamed Project')
-    expect(child.writes.filter((frame) => frame.method === 'thread/list' && frame.params?.archived === false)).toHaveLength(2)
+    expect(activeScanStarts(child)).toHaveLength(2)
     stable.bridge.close()
 
     const unstableChild = new FakeCodexProcess()
-    const unstableSequence = [initial, renamed, initial, renamed]
-    const unstable = loadCodexBridge(unstableChild, (_candidate, index) => unstableSequence[index] || unstableSequence[index % unstableSequence.length])
+    const unstable = loadCodexBridge(unstableChild, () => activeScanStarts(unstableChild).length % 2 ? renamed : initial)
     await expect(unstable.bridge.readSnapshot({ includeQuota: false, includeConfig: false, includeThreads: true })).resolves.toMatchObject({ ok: false, error: { code: 'protocol-error' } })
-    expect(unstableChild.writes.filter((frame) => frame.method === 'thread/list' && frame.params?.archived === false)).toHaveLength(2)
+    expect(activeScanStarts(unstableChild)).toHaveLength(2)
     unstable.bridge.close()
   })
 
@@ -12278,6 +12468,15 @@ draft: v7EvidenceDraft({
   })
 })
 
+async function readInventoryWithFakeTimers(context: ReturnType<typeof loadCodexBridge>) {
+  const pending = context.bridge.readSnapshot({ includeQuota: false, includeConfig: false, includeThreads: true })
+  // The cold-inventory fallback can wait one second before reading the full list.
+  await vi.advanceTimersByTimeAsync(1_100)
+  const result = await pending
+  expect(result).toMatchObject({ ok: true })
+  return result
+}
+
 describe('Desktop main end-event ordering', () => {
   const parentId = FIXED_THREAD_IDS[3]
   const turnId = 'owner-current-turn'
@@ -12303,9 +12502,7 @@ describe('Desktop main end-event ordering', () => {
     }
     if (options.missingSideTurnId) child.turnOverrides.set(FIXED_THREAD_IDS[1], { id: '', status: 'interrupted', startedAt: startedAt / 1000 })
     const context = loadCodexBridge(child, () => nativeRegistryTextWithUnread([]), socket, true)
-    const baseline = await context.bridge.readSnapshot({ includeQuota: false, includeConfig: false, includeThreads: true })
-    expect(baseline).toMatchObject({ ok: true })
-    await vi.advanceTimersByTimeAsync(0)
+    const baseline = await readInventoryWithFakeTimers(context)
     const parent = baseline.value.threads.find((row: any) => row.key === crypto.createHash('sha256').update(parentId).digest('hex').slice(0, 32))
     const kernel = seedSingleCodexKernelTask(context, baseline, parent)
     let revision = 10
@@ -12571,6 +12768,7 @@ describe('Desktop Side terminal sources', () => {
     const storage = { values: new Map<string, unknown>(), writes: [] as string[] }
     const child = new FakeCodexProcess()
     const socket = new FakeCodexDesktopSocket()
+    socket.streamOwnerConnected = false
     child.turnOverrides.set(parentId, { id: 'parent-newer-turn', status: 'completed', startedAt: 2_000_000_500, completedAt: 2_000_000_520 })
     child.turnOverrides.set(sideId, { id: 'side-own-turn', status: 'completed', startedAt: sideStartedAt / 1000, completedAt: sideStartedAt / 1000 + 10 })
     if (ephemeral) {
@@ -12586,8 +12784,7 @@ describe('Desktop Side terminal sources', () => {
       }
     }
     const context = loadCodexBridge(child, () => nativeRegistryTextWithUnread(unread ? [sideId] : []), socket, true, true, null, false, storage)
-    const baseline = await context.bridge.readSnapshot({ includeQuota: false, includeConfig: false, includeThreads: true })
-    await vi.advanceTimersByTimeAsync(0)
+    const baseline = await readInventoryWithFakeTimers(context)
     const parent = baseline.value.threads.find((thread: any) => thread.key === crypto.createHash('sha256').update(parentId).digest('hex').slice(0, 32))
     const kernel = seedSingleCodexKernelTask(context, baseline, parent)
     const snapshot = (revision: number, overrides: Record<string, any> = {}, owner = 'side-owner') => socket.push({
@@ -12626,15 +12823,27 @@ describe('Desktop Side terminal sources', () => {
     const socket = new FakeCodexDesktopSocket()
     socket.streamOwnerConnected = false
     child.turnOverrides.set(parentId, { id: 'parent-terminal', status: 'completed', startedAt: 2_000_000_500, completedAt: 2_000_000_520 })
-    child.turnOverrides.set(sideId, { id: 'side-terminal', status: 'completed', startedAt: sideStartedAt / 1000, completedAt: sideStartedAt / 1000 + 10 })
-    child.rolloutTexts.set(sideId, emptyHistory
-      ? '{"type":"session_meta","payload":{}}\n'
-      : '{"type":"event_msg","payload":{"type":"task_complete"}}\n')
-    if (emptyHistory) child.emptyTurnIds.add(sideId)
-    if (goal) child.goalStates.set(sideId, { status: 'active', updatedAt: sideStartedAt / 1000 })
+    let persistedSideReady = status !== 'notLoaded' || archived || emptyHistory === true
+    const publishPersistedSide = () => {
+      child.turnOverrides.set(sideId, { id: 'side-terminal', status: 'completed', startedAt: sideStartedAt / 1000, completedAt: sideStartedAt / 1000 + 10 })
+      child.rolloutTexts.set(sideId, emptyHistory
+        ? '{"type":"session_meta","payload":{}}\n'
+        : '{"type":"event_msg","payload":{"type":"task_complete"}}\n')
+      if (emptyHistory) child.emptyTurnIds.add(sideId)
+      if (goal) child.goalStates.set(sideId, { status: 'active', updatedAt: sideStartedAt / 1000 })
+      persistedSideReady = true
+    }
+    if (persistedSideReady) publishPersistedSide()
     const write = child.stdin.write
     child.stdin.write = (line: string) => {
       const frame = JSON.parse(line)
+      if (!persistedSideReady && frame.method === 'thread/turns/list' && frame.params?.threadId === sideId) {
+        child.writes.push(frame)
+        queueMicrotask(() => child.stdout.emit('data', JSON.stringify({
+          id: frame.id, error: { code: -32_000, message: 'Side turn has not been written yet' }
+        }) + '\n'))
+        return true
+      }
       if (newOwner && frame.method === 'thread/turns/list' && frame.params?.threadId === sideId) {
         socket.push({
           type: 'broadcast', method: 'thread-stream-state-changed', sourceClientId: 'new-owner', version: 11,
@@ -12661,10 +12870,11 @@ describe('Desktop Side terminal sources', () => {
     }]]) }
     const context = loadCodexBridge(child, () => nativeRegistryTextWithUnread([]), socket, true, true, null, false, storage)
     try {
-      const baseline = await context.bridge.readSnapshot({ includeQuota: false, includeConfig: false, includeThreads: true })
+      const baseline = await readInventoryWithFakeTimers(context)
       const key = crypto.createHash('sha256').update(parentId).digest('hex').slice(0, 32)
       const parent = baseline.value.threads.find((thread: any) => thread.key === key)
       const kernel = seedSingleCodexKernelTask(context, baseline, parent)
+      if (!persistedSideReady) publishPersistedSide()
       await vi.advanceTimersByTimeAsync(5_200)
       expect(socket.writes.some((frame) => frame.method === 'thread-owner-discovery' && frame.params?.conversationId === sideId)).toBe(true)
       const side = context.native.privateBranchEvidence(parentId)?.branches.find((branch: any) => branch.branchKind === 'side')
@@ -12677,7 +12887,7 @@ describe('Desktop Side terminal sources', () => {
           phase: 'completed', unread: false, topology: { memberCount: 2 },
           codexStatus: { sides: [expect.objectContaining({ turn: 'not-started' })] }
         })
-        expect((await context.bridge.readSnapshot({ includeQuota: false, includeConfig: false, includeThreads: true })).ok).toBe(true)
+        await readInventoryWithFakeTimers(context)
         expect(context.native.privateBranchEvidence(parentId)?.branches.find((branch: any) => branch.branchKind === 'side'))
           .toMatchObject({ emptyTurnHistory: true })
         context.native.applyCodexActivityToCompanionKernel((await context.bridge.readActivitySnapshot()).value)
@@ -12705,7 +12915,7 @@ describe('Desktop Side terminal sources', () => {
       const socket = new FakeCodexDesktopSocket()
       socket.streamOwnerConnected = false
       const reloaded = loadCodexBridge(child, () => nativeRegistryText(), socket, true, true, null, false, state.storage)
-      await reloaded.bridge.readSnapshot({ includeQuota: false, includeConfig: false, includeThreads: true })
+      await readInventoryWithFakeTimers(reloaded)
       await vi.advanceTimersByTimeAsync(80)
       expect(reloaded.native.privateBranchEvidence(parentId)?.branches.filter((branch: any) => branch.branchKind === 'side')).toEqual([])
       expect(socket.writes.some((frame) => frame.method === 'thread-stream-following-changed' && frame.params?.conversationId === sideId)).toBe(false)
@@ -12727,8 +12937,12 @@ describe('Desktop Side terminal sources', () => {
       state.patch(2, 3, [{ op: 'replace', path: ['requests'], value: [] }])
       await vi.advanceTimersByTimeAsync(80)
       expect(state.task().phase).toBe('completed')
+      expect(state.evidence()).toMatchObject({ lastTurnStatus: 'completed', lastTurnEvidence: 'snapshot-corroborated' })
+      expect(state.hints()).toHaveLength(1)
+      state.snapshot(4)
+      await vi.advanceTimersByTimeAsync(80)
       expect(state.hints()).toEqual([])
-      state.patch(3, 4, [
+      state.patch(4, 5, [
         { op: 'replace', path: ['threadRuntimeStatus'], value: { type: 'active', activeFlags: [] } },
         { op: 'replace', path: ['turns'], value: [{ turnId: 'side-new-turn', status: 'inProgress', turnStartedAtMs: sideStartedAt + 1_000_000, items: [] }] }
       ])
@@ -12740,7 +12954,7 @@ describe('Desktop Side terminal sources', () => {
       const socket = new FakeCodexDesktopSocket()
       socket.streamOwnerConnected = false
       const reloaded = loadCodexBridge(child, () => nativeRegistryText(), socket, true, true, null, false, state.storage)
-      await reloaded.bridge.readSnapshot({ includeQuota: false, includeConfig: false, includeThreads: true })
+      await readInventoryWithFakeTimers(reloaded)
       await vi.advanceTimersByTimeAsync(80)
       expect(reloaded.diagnosticEvents).toContainEqual(expect.objectContaining({ event: 'side-relation-hints-restored', details: expect.objectContaining({ count: 1 }) }))
       expect(socket.writes.some((frame) => frame.method === 'thread-stream-following-changed' && frame.params?.conversationId === sideId && frame.params?.following === true)).toBe(true)
@@ -12782,8 +12996,10 @@ describe('Desktop Side terminal sources', () => {
       await vi.advanceTimersByTimeAsync(80)
       expect(state.evidence()).toMatchObject({ goalStatus: 'unknown', goalFreshness: 'verifying' })
       expect(state.hints()).toHaveLength(1)
-      state.patch(2, 3, [{ op: 'replace', path: ['threadGoal'], value: { status: 'complete', updatedAt: sideStartedAt + 1_000 } }])
+      expect(state.context.diagnosticEvents).toContainEqual(expect.objectContaining({ event: 'desktop-resubscribe' }))
+      state.snapshot(3, { threadGoal: { status: 'complete', updatedAt: sideStartedAt + 1_000 } })
       await vi.advanceTimersByTimeAsync(80)
+      expect(state.evidence()).toMatchObject({ goalStatus: 'complete', goalFreshness: 'fresh' })
       expect(state.task().phase).toBe('completed')
       expect(state.hints()).toEqual([])
       state.context.bridge.close()

@@ -29,6 +29,9 @@ const CODEX_ROLLOUT_EVIDENCE_REVISION = COMPANION_V7_REVISIONS.rolloutEvidence
 const MAX_ROLLOUT_LINE_BYTES = 1_000_000
 /** Correlation ids come from the same untrusted stream. */
 const MAX_CALL_ID_LENGTH = 200
+const MAX_ASYNC_QUESTION_SLOTS = 100
+const MAX_ASYNC_QUESTION_EDGES = 400
+const ASYNC_QUESTION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/
 /** Structural mutation also proves execution when native attribution is absent. */
 const PLAN_EXECUTION_ITEM_TYPES = new Set(['filechange'])
 const PLAN_EXECUTION_EVENT_TYPES = new Set(['patch_apply_begin', 'patch_apply_end'])
@@ -37,6 +40,25 @@ const QUESTION_CARD_MARKER = ':::question_for_user'
 const QUESTION_CARD_OPEN = /^ {0,3}:::question_for_user(?:\{(?:recommend=([1-9]\d*))?\})?[ \t]*$/
 const QUESTION_CARD_CLOSE = /^ {0,3}:::[ \t]*$/
 const MARKDOWN_FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/
+
+function readCodexAsyncQuestionReplies(value) {
+  if (typeof value !== 'string' || value.length > 262144) return []
+  const match = value.trim().match(/^<send_user_message_question_reply>([\s\S]*)<\/send_user_message_question_reply>$/)
+  if (!match) return []
+  let payload
+  try { payload = JSON.parse(match[1]) } catch { return [] }
+  const replies = []
+  for (const reply of (Array.isArray(payload) ? payload : [payload]).slice(0, MAX_ASYNC_QUESTION_SLOTS)) {
+    if (typeof reply?.question !== 'string' || typeof reply.answer !== 'string') continue
+    let key
+    try { key = JSON.parse(reply.questionItemId) } catch { continue }
+    if (!Array.isArray(key) || key.length !== 3 || key[0] !== 'request_user_input_async') continue
+    const [, callId, slot] = key
+    if (typeof callId === 'string' && ASYNC_QUESTION_ID.test(callId)
+      && Number.isInteger(slot) && slot >= 0 && slot < MAX_ASYNC_QUESTION_SLOTS) replies.push({ callId, slot })
+  }
+  return replies
+}
 
 function hasCodexQuestionCard(value) {
   if (typeof value !== 'string' || !value.includes(QUESTION_CARD_MARKER)) return false
@@ -139,20 +161,27 @@ function createCodexRolloutEvidence(dependencies = {}) {
     return typeof turnId === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(turnId) ? turnId : ''
   }
 
-  function codexRolloutPendingUserInputStateText(text, initialCorrelations) {
+  function codexRolloutPendingUserInputStateText(text, initialCorrelations, knownTurnId = '', previousQuestions, previousTerminal, previousIdentityOverflow) {
     const calls = new Map()
+    const asyncQuestionEdges = new Map()
+    const settledQuestions = new Map()
     if (initialCorrelations instanceof Set) {
       for (const callId of initialCorrelations) {
-        if (typeof callId === 'string' && callId.length <= MAX_CALL_ID_LENGTH) calls.set(callId, { turnId: '', since: 0 })
+        if (typeof callId === 'string' && callId.length <= MAX_CALL_ID_LENGTH) calls.set(callId, { turnId: knownTurnId, since: 0 })
       }
     }
-    const empty = { known: calls.size > 0, pending: calls.size > 0, correlations: new Set(calls.keys()), edge: 'none', waitingSince: 0 }
-    if (typeof text !== 'string' || !text) return empty
     let known = calls.size > 0
     let edge = 'none'
     let waitingSince = 0
     let currentTurnId = ''
     let currentStart = null
+    let questionTurnId = ''
+    let questionTurnLive = Boolean(knownTurnId)
+    let failedTurnId = ''
+    let questionTerminal = null
+    let asyncQuestionOverflow = false
+    let asyncQuestionTurnStarted = false
+    let settledIdentityOverflow = false
     const recomputeSince = () => {
       waitingSince = 0
       for (const owner of calls.values()) {
@@ -165,7 +194,120 @@ function createCodexRolloutEvidence(dependencies = {}) {
       }
       recomputeSince()
     }
-    for (const line of text.split(/\r?\n/)) {
+    const questionTimeOrder = (leftAt, leftPrecision, rightAt, rightPrecision) => {
+      const left = Number(leftAt) || 0
+      const right = Number(rightAt) || 0
+      if (left <= 0 || right <= 0) return 'unknown'
+      const width = value => value === 1 || value === 1000 ? value : 0
+      const leftWidth = width(leftPrecision)
+      const rightWidth = width(rightPrecision)
+      const pointOrder = () => left === right || right > left ? 'before' : 'after'
+      if (!leftWidth && !rightWidth) return pointOrder()
+      const leftSpan = leftWidth || 1
+      const rightSpan = rightWidth || 1
+      if (leftSpan === 1 && rightSpan === 1) return pointOrder()
+      if (left + leftSpan <= right) return 'before'
+      if (right + rightSpan <= left) return 'after'
+      return 'unknown'
+    }
+    const trimSettledQuestions = () => {
+      while (settledQuestions.size > MAX_ASYNC_QUESTION_EDGES) {
+        settledQuestions.delete(settledQuestions.keys().next().value)
+        settledIdentityOverflow = true
+        asyncQuestionOverflow = true
+      }
+    }
+    const rememberSettled = (prefix) => {
+      if (settledQuestions.has(prefix)) return
+      settledQuestions.set(prefix, true)
+      trimSettledQuestions()
+    }
+    const trimAsyncQuestionEdges = () => {
+      while (asyncQuestionEdges.size > MAX_ASYNC_QUESTION_EDGES) {
+        let victimKeys = null
+        const seen = new Set()
+        for (const entry of asyncQuestionEdges.values()) {
+          const prefix = JSON.stringify([entry.turnId, entry.callId, entry.slot])
+          if (seen.has(prefix) || !settledQuestions.has(prefix)) continue
+          seen.add(prefix)
+          victimKeys = []
+          for (const [key, candidate] of asyncQuestionEdges) {
+            if (candidate.turnId === entry.turnId && candidate.callId === entry.callId && candidate.slot === entry.slot) {
+              victimKeys.push(key)
+            }
+          }
+          break
+        }
+        asyncQuestionOverflow = true
+        if (!victimKeys?.length) {
+          asyncQuestionEdges.delete(Array.from(asyncQuestionEdges.keys()).at(-1))
+          continue
+        }
+        for (const key of victimKeys) asyncQuestionEdges.delete(key)
+      }
+    }
+    const noteAsyncQuestion = (turnId, callId, slot, state, at, precision = 0) => {
+      if (!at) return
+      const prefix = JSON.stringify([turnId, callId, slot])
+      const key = `${prefix}:${state}`
+      if (state === 'opened' && settledQuestions.has(prefix)) return
+      if (asyncQuestionEdges.has(key) || asyncQuestionEdges.has(`${prefix}:resolved`)
+        || asyncQuestionEdges.has(`${prefix}:cancelled`)) return
+      if (state === 'opened' && settledIdentityOverflow) return
+      if (state === 'resolved' || state === 'cancelled') rememberSettled(prefix)
+      const stored = { turnId, callId, slot, state, at }
+      if (precision === 1 || precision === 1000) stored.precision = precision
+      asyncQuestionEdges.set(key, stored)
+      trimAsyncQuestionEdges()
+    }
+    const settleOpenEdges = () => {
+      if (!questionTerminal) return
+      for (const entry of [...asyncQuestionEdges.values()]) {
+        if (entry.turnId !== questionTerminal.turnId || entry.state !== 'opened') continue
+        if (!asyncQuestionEdges.has(JSON.stringify([entry.turnId, entry.callId, entry.slot]) + ':opened')) continue
+        if (questionTimeOrder(entry.at, entry.precision || 0, questionTerminal.at, questionTerminal.precision) !== 'before') continue
+        noteAsyncQuestion(entry.turnId, entry.callId, entry.slot, 'cancelled', questionTerminal.at, questionTerminal.precision)
+      }
+    }
+    const rememberTerminal = (turnId, kind, at, precision) => {
+      if (!turnId || !(at > 0) || (kind !== 'aborted' && kind !== 'failed')) return
+      if (questionTurnId && turnId !== questionTurnId) return
+      const nextPrecision = precision === 1 || precision === 1000 ? precision : 0
+      if (questionTerminal?.turnId === turnId
+        && questionTimeOrder(questionTerminal.at, questionTerminal.precision, at, nextPrecision) !== 'before') return
+      questionTerminal = { turnId, kind, at, precision: nextPrecision }
+      settleOpenEdges()
+    }
+    const adoptPreviousTerminal = () => {
+      if (!previousTerminal || typeof previousTerminal !== 'object' || !knownTurnId) return
+      const turnId = typeof previousTerminal.turnId === 'string' && previousTerminal.turnId
+        ? previousTerminal.turnId : knownTurnId
+      if (turnId !== knownTurnId) return
+      const kind = previousTerminal.kind === 'failed' || previousTerminal.kind === 'aborted' ? previousTerminal.kind : ''
+      rememberTerminal(turnId, kind, Number(previousTerminal.at) || 0, previousTerminal.precision || 0)
+    }
+    const setQuestionTurn = (turnId) => {
+      if (!turnId || turnId === questionTurnId) return
+      questionTurnId = turnId
+      asyncQuestionEdges.clear()
+      settledQuestions.clear()
+      asyncQuestionOverflow = false
+      asyncQuestionTurnStarted = false
+      settledIdentityOverflow = false
+      if (questionTerminal && questionTerminal.turnId !== turnId) questionTerminal = null
+      if (turnId !== knownTurnId) return
+      if (!questionTerminal) adoptPreviousTerminal()
+      for (const entry of previousQuestions || []) {
+        if (entry?.turnId === turnId) noteAsyncQuestion(turnId, entry.callId, entry.slot, entry.state, entry.at, entry.precision || 0)
+      }
+      if (previousIdentityOverflow === true) {
+        settledIdentityOverflow = true
+        asyncQuestionOverflow = true
+      }
+      settleOpenEdges()
+    }
+    if (knownTurnId) setQuestionTurn(knownTurnId)
+    for (const line of typeof text === 'string' ? text.split(/\r?\n/) : []) {
       if (!line || line.length > MAX_ROLLOUT_LINE_BYTES) continue
       let parsed
       try { parsed = JSON.parse(line) } catch { continue }
@@ -183,8 +325,31 @@ function createCodexRolloutEvidence(dependencies = {}) {
         if (currentStart?.turnStartedAt && at && currentTurnId && eventTurnId && currentTurnId !== eventTurnId
           && compareCodexTurnOrder(currentStart, start) !== 'newer') continue
         if (eventTurnId) {
+          setQuestionTurn(eventTurnId)
+          if (questionTerminal?.turnId === eventTurnId && at && questionTerminal.at !== at
+            && questionTimeOrder(questionTerminal.at, questionTerminal.precision, at, precision) === 'before') {
+            questionTerminal = null
+            for (const [key, entry] of [...asyncQuestionEdges]) {
+              if (entry.at !== at && questionTimeOrder(entry.at, entry.precision || 0, at, precision) === 'before') {
+                asyncQuestionEdges.delete(key)
+              }
+            }
+            settledQuestions.clear()
+            settledIdentityOverflow = false
+            for (const entry of asyncQuestionEdges.values()) {
+              if (entry.state === 'resolved' || entry.state === 'cancelled') {
+                settledQuestions.set(JSON.stringify([entry.turnId, entry.callId, entry.slot]), true)
+              }
+            }
+            asyncQuestionOverflow = false
+            trimSettledQuestions()
+            trimAsyncQuestionEdges()
+          }
           currentTurnId = eventTurnId
           currentStart = start
+          questionTurnLive = true
+          failedTurnId = ''
+          asyncQuestionTurnStarted = at > 0 && precision === 1
         }
         calls.clear()
         waitingSince = 0
@@ -192,17 +357,61 @@ function createCodexRolloutEvidence(dependencies = {}) {
         edge = 'resume'
         continue
       }
-      if (isUserContinuation || isTurnEnd) {
-        // A terminal or continuation of A must not retire B's pending tool.
-        // Missing identity only clears the open undifferentiated stream.
-        if (!(eventTurnId && currentTurnId && eventTurnId !== currentTurnId)) {
-          const target = eventTurnId || currentTurnId
-          if (!target) calls.clear()
-          else clearOwned(target, target === currentTurnId)
-          if (!calls.size) waitingSince = 0
-          known = true
-          edge = isTurnEnd ? 'terminal' : 'resume'
+      const activeTurnId = currentTurnId || knownTurnId
+      if (eventTurnId && activeTurnId && eventTurnId !== activeTurnId) continue
+      if (source.type === 'event_msg' && payload.type === 'error') {
+        const errorInfo = payload.codex_error_info
+        const requestOnly = errorInfo === 'thread_rollback_failed' || errorInfo === 'ThreadRollbackFailed'
+          || Boolean(errorInfo?.active_turn_not_steerable || errorInfo?.ActiveTurnNotSteerable)
+        const at = codexRolloutTimestampMs(source.timestamp, payload.timestamp)
+        if (!requestOnly && payload.will_retry !== true && questionTurnLive && activeTurnId
+          && (!eventTurnId || eventTurnId === activeTurnId) && at > 0
+          && (!currentStart?.turnStartedAt || at >= currentStart.turnStartedAt)) failedTurnId = activeTurnId
+        continue
+      }
+      if (source.type === 'event_msg' && payload.type === 'item_completed' && eventTurnId) {
+        const item = record(payload.item)
+        if ((item.type === 'AgentMessage' || item.type === 'agentMessage')
+          && typeof item.id === 'string' && ASYNC_QUESTION_ID.test(item.id)
+          && !item.external_delivery && !item.externalDelivery && Array.isArray(item.questions)) {
+          setQuestionTurn(eventTurnId)
+          const stamp = codexRolloutTurnStart(codexRolloutTimestampMs, source.timestamp)
+          for (let slot = 0; slot < Math.min(item.questions.length, MAX_ASYNC_QUESTION_SLOTS); slot++) {
+            noteAsyncQuestion(eventTurnId, item.id, slot, 'opened', stamp.at, stamp.precision)
+          }
+          settleOpenEdges()
         }
+      }
+      if (source.type === 'response_item' && isUserContinuation && Array.isArray(payload.content) && payload.content.length === 1
+        && payload.content[0]?.type === 'input_text') {
+        const replies = readCodexAsyncQuestionReplies(payload.content[0].text)
+        const turnId = codexReliableTurnId(payload.internal_chat_message_metadata_passthrough) || eventTurnId
+        if (replies.length && turnId && (!activeTurnId || turnId === activeTurnId)) {
+          setQuestionTurn(turnId)
+          const stamp = codexRolloutTurnStart(codexRolloutTimestampMs, source.timestamp)
+          for (const { callId, slot } of replies) noteAsyncQuestion(turnId, callId, slot, 'resolved', stamp.at, stamp.precision)
+        }
+        if (replies.length) continue
+      }
+      if (source.type === 'event_msg' && payload.type === 'turn_aborted' && eventTurnId) {
+        const stamp = codexRolloutTurnStart(codexRolloutTimestampMs, source.timestamp, payload.timestamp, payload.completed_at)
+        rememberTerminal(eventTurnId, 'aborted', stamp.at, stamp.precision)
+      }
+      if (isUserContinuation || isTurnEnd) {
+        if (isTurnEnd && payload.type === 'task_complete') {
+          const failed = payload.error != null || Boolean(eventTurnId && eventTurnId === failedTurnId)
+          if (failed) {
+            const stamp = codexRolloutTurnStart(codexRolloutTimestampMs, source.timestamp, payload.timestamp, payload.completed_at)
+            rememberTerminal(eventTurnId || activeTurnId, 'failed', stamp.at, stamp.precision)
+          }
+        }
+        if (isTurnEnd) questionTurnLive = false
+        const target = eventTurnId || activeTurnId
+        if (!target) calls.clear()
+        else clearOwned(target, target === activeTurnId)
+        if (!calls.size) waitingSince = 0
+        known = true
+        edge = isTurnEnd ? 'terminal' : 'resume'
         continue
       }
       if (source.type !== 'response_item') continue
@@ -212,7 +421,7 @@ function createCodexRolloutEvidence(dependencies = {}) {
       if (!callId) continue
       if (payload.type === 'function_call' && payload.name === 'request_user_input') {
         const since = codexRolloutTimestampMs(source.timestamp)
-        calls.set(callId, { turnId: eventTurnId || currentTurnId, since })
+        calls.set(callId, { turnId: eventTurnId || activeTurnId, since })
         if (!waitingSince) waitingSince = since
         known = true
         edge = 'waiting'
@@ -227,7 +436,25 @@ function createCodexRolloutEvidence(dependencies = {}) {
         known = true
       }
     }
-    return { known, pending: calls.size > 0, correlations: new Set(calls.keys()), edge, waitingSince }
+    let asyncQuestionUnordered = false
+    if (questionTerminal) {
+      for (const entry of asyncQuestionEdges.values()) {
+        if (entry.state === 'opened' && entry.turnId === questionTerminal.turnId
+          && !settledQuestions.has(JSON.stringify([entry.turnId, entry.callId, entry.slot]))
+          && questionTimeOrder(entry.at, entry.precision || 0, questionTerminal.at, questionTerminal.precision) === 'unknown') {
+          asyncQuestionUnordered = true
+          break
+        }
+      }
+    }
+    return {
+      known, pending: calls.size > 0, correlations: new Set(calls.keys()), edge, waitingSince,
+      turnId: currentTurnId || knownTurnId,
+      asyncQuestionOverflow, asyncQuestionTurnStarted, asyncQuestionUnordered,
+      asyncQuestionIdentityOverflow: settledIdentityOverflow === true,
+      ...(questionTerminal ? { asyncQuestionTerminal: questionTerminal } : {}),
+      ...(asyncQuestionEdges.size ? { asyncQuestionEdges: [...asyncQuestionEdges.values()] } : {})
+    }
   }
 
   function codexRolloutHasPendingUserInputText(text) {
@@ -323,6 +550,7 @@ function createCodexRolloutEvidence(dependencies = {}) {
       if (itemType === 'agentmessage' && turnId && (!currentTurnId || turnId === currentTurnId)) {
         if (item.phase != null && item.phase !== 'final_answer') continue
         finalQuestion = line.includes(QUESTION_CARD_MARKER) && !item.external_delivery && !item.externalDelivery
+          && !(Array.isArray(item.questions) && item.questions.length)
           && typeof item.id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(item.id)
           && Array.isArray(item.content) && hasCodexQuestionCard(item.content
             .filter((part) => part?.type === 'Text' && typeof part.text === 'string')
@@ -364,6 +592,7 @@ function createCodexRolloutEvidence(dependencies = {}) {
       planLifecycleRevision,
       planClearReason,
       planTurnId,
+      ...(currentTurnId ? { latestStartedTurnId: currentTurnId } : {}),
       ...(questionCard ? { questionCard } : {}),
       turnMode
     }
@@ -441,6 +670,7 @@ function createCodexRolloutEvidence(dependencies = {}) {
 
 module.exports = {
   CODEX_ROLLOUT_EVIDENCE_REVISION,
+  readCodexAsyncQuestionReplies,
   MAX_ROLLOUT_LINE_BYTES,
   MAX_CALL_ID_LENGTH,
   codexRolloutTurnStart,

@@ -69,6 +69,7 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
     let sawTurnBoundary = false
     let identifiedItemAt = 0
     let retainedTerminal = null
+    let failedTurnId = ''
     const noteAmbiguous = (turnId) => {
       if (!turnId || !state.turnId || turnId === state.turnId) return
       state.turnOrderUnclear = true
@@ -121,6 +122,7 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
           if (startedRelation === 'unknown') noteAmbiguous(turnId)
           continue
         }
+        failedTurnId = ''
         retainedTerminal = null
         sawTurnBoundary = true
         edgeEnd = lineEnd
@@ -137,6 +139,16 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
         if (startedRelation === 'newer') delete state.turnOrderUnclear
         continue
       }
+      if (source.type === 'event_msg' && payload.type === 'error') {
+        const errorInfo = payload.codex_error_info
+        const requestOnly = errorInfo === 'thread_rollback_failed' || errorInfo === 'ThreadRollbackFailed'
+          || Boolean(errorInfo?.active_turn_not_steerable || errorInfo?.ActiveTurnNotSteerable)
+        if (!requestOnly && payload.will_retry !== true && state.phase === 'active' && state.turnId
+          && (!payload.turn_id || turnId === state.turnId) && observedAt > 0 && observedAt >= state.startedAt) {
+          failedTurnId = state.turnId
+        }
+        continue
+      }
       if (source.type === 'event_msg' && payload.type === 'task_complete') {
         const completeStart = codexRolloutTurnStart(rolloutTimestampMs, payload.started_at)
         const completeRelation = foreignTurnOrder(turnId, completeStart)
@@ -150,10 +162,10 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
         sawTurnBoundary = true
         edgeEnd = lineEnd
         state.known = true
-        state.phase = 'completed'
+        state.phase = payload.error != null || turnId && turnId === failedTurnId ? 'failed' : 'completed'
         state.edge = 'task-complete'
         if (turnId) {
-          if (state.turnId !== turnId) {
+          if (state.turnId !== turnId || !state.startedAt) {
             state.startedAt = completeStart.at
             state.turnStartedAtPrecisionMs = completeStart.precision
           }
@@ -203,7 +215,7 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
       }
       const liveAppend = identifiedItem || (source.type === 'event_msg' && liveEventTypes.has(payload.type))
         || (source.type === 'response_item' && liveResponseTypes.has(payload.type))
-      if (!liveAppend || state.phase === 'completed' || state.phase === 'interrupted'
+      if (!liveAppend || state.phase === 'completed' || state.phase === 'interrupted' || state.phase === 'failed'
         || turnId && state.turnId && turnId !== state.turnId) continue
       if (identifiedItem) {
         itemEnd = lineEnd
@@ -216,6 +228,7 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
       state.edgeAt = observedAt
     }
     if (!sawTurnBoundary && identifiedItemAt > 0) state.turnActivityAt = identifiedItemAt
+    if (state.phase === 'active' && itemAt > 0) state.latestTurnItemAt = itemAt
     if (state.edge === 'turn-aborted' && interruptedAt > 0) state.interruptedAt = interruptedAt
     if (retainedTerminal?.at === state.edgeAt && retainedTerminal?.precision) {
       state.terminalAtPrecisionMs = retainedTerminal.precision
@@ -261,10 +274,16 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
     const sameOwnerTurn = Boolean(ownerTurn?.turnRef) && ownerTurn.turnRef === input.turnRef
     if (sameOwnerTurn && runtime.phase === 'active'
       && ['completed', 'interrupted', 'failed'].includes(ownerTurn.status)) return null
-    const startedAt = sameOwnerTurn ? Number(ownerTurn.startedAt) || 0
-      : input.cachedTurn?.id === runtime.turnId ? Number(input.cachedTurn.startedAt) || 0
-        : input.known?.lastTurnId === runtime.turnId ? Number(input.known.lastTurnStartedAt) || 0 : 0
-    return startedAt > 0 ? { ...runtime, startedAt } : runtime
+    const baseline = sameOwnerTurn ? ownerTurn
+      : input.cachedTurn?.id === runtime.turnId ? input.cachedTurn
+        : sameTurn ? { startedAt: known.lastTurnStartedAt, turnStartedAtPrecisionMs: known.turnStartedAtPrecisionMs } : null
+    const startedAt = Number(baseline?.startedAt) || 0
+    if (!startedAt) return runtime
+    return {
+      ...runtime, startedAt,
+      turnStartedAtPrecisionMs: baseline.turnStartedAtPrecisionMs
+        || (startedAt === runtime.startedAt ? runtime.turnStartedAtPrecisionMs : undefined)
+    }
   }
 
   return {

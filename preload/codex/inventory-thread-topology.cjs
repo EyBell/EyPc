@@ -18,6 +18,17 @@ const { isSubAgentThreadSource } = require('./subagent-discovery.cjs')
 
 const CODEX_INVENTORY_THREAD_TOPOLOGY_REVISION = 'codex-inventory-thread-topology-v1'
 
+function codexRecoverableDesktopRoots(shadows, known, listed, since, isActive) {
+  const roots = []
+  for (const [id, shadow] of shadows || []) {
+    if (known.has(id) || listed.has(id) || !(shadow.statusReceivedAt >= since)
+      || shadow.sideConversation || shadow.ephemeral || shadow.ownerDisconnectedAt || !isActive(shadow)) continue
+    roots.push(id)
+    if (roots.length === 4) break
+  }
+  return roots
+}
+
 function codexAttachedSideParentsForRoots(parents, rootIds) {
   const pending = new Map(parents)
   const admitted = new Set([...rootIds].filter(id => !pending.has(id)))
@@ -184,6 +195,7 @@ function createCodexInventoryThreadTopology(dependencies = {}) {
   return {
     revision: CODEX_INVENTORY_THREAD_TOPOLOGY_REVISION,
     codexAttachedSideParentsForRoots,
+    codexRecoverableDesktopRoots,
     codexInventoryDirectParent,
     codexInventoryThreadTopology,
     codexRecordSideTopologyDecision,

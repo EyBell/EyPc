@@ -19,21 +19,24 @@ async function withMutation(mutate: (source: string) => string, target = 'compan
     for (const entry of readdirSync(join(root, directory))) {
       if (entry !== file) symlinkSync(join(root, directory, entry), join(temporary, directory, entry))
     }
-    writeFileSync(join(temporary, target), mutate(readFileSync(join(root, target), 'utf8')))
+    const source = readFileSync(join(root, target), 'utf8')
+    const mutated = mutate(source)
+    expect(mutated, `mutation must change ${target}`).not.toBe(source)
+    writeFileSync(join(temporary, target), mutated)
     await expect(checkCompanionLifecycles(temporary)).rejects.toThrow(expectedError)
   } finally { rmSync(fixtureRoot, { recursive: true, force: true }) }
 }
 
 describe('Companion unread and Side lifecycle preservation gate', () => {
   it('covers cold activity, project assignment, retirement, nested sides, unread and open races', async () => {
-    expect(await checkCompanionLifecycles(resolve('preload'))).toBe(663)
+    expect(await checkCompanionLifecycles(resolve('preload'))).toBe(829)
   })
   it('rejects stale relation deletion in a newer transport batch', async () => {
     await withMutation(source => {
       const guard = 'if (enabledProviders.has(provider) && topologyGeneration >= topologyCurrent) {'
       expect(source).toContain(guard)
       return source.replace(guard, 'if (enabledProviders.has(provider)) {')
-    })
+    }, undefined, /a newer transport cannot apply a stale topology deletion/)
   })
   it('rejects invalidating admitted relations with an unrelated newer global topology generation', async () => {
     await withMutation(source => {
@@ -118,8 +121,9 @@ describe('Companion unread and Side lifecycle preservation gate', () => {
     'codex/desktop-activity-resolution.cjs', /native main owner completion is accepted/)
   })
   it('rejects trusting an independent interrupted result over the same owner Turn', async () => {
-    await withMutation(source => source.replace("function codexDesktopTerminalConflictsWithOwner(turn, shadow, turnRef = '') {",
-      "function codexDesktopTerminalConflictsWithOwner(turn, shadow, turnRef = '') {\nreturn false;"),
+    await withMutation(source => source.replace(
+      'if (turnRef && turnRef === owner.turnRef) return turn.status !== owner.status',
+      "if (turnRef && turnRef === owner.turnRef) return turn.status !== 'interrupted' && turn.status !== owner.status"),
     'codex/desktop-activity-resolution.cjs', /independent interrupted cannot override/)
   })
   it('rejects pairing a connector outcome with a different canonical epoch', async () => {

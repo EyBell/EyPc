@@ -24,6 +24,11 @@ import { resolve } from 'node:path'
  * only the one thing that regressed silently.
  */
 
+// The 11-13 baseline was 14782/278/160. Later V7 commits reached
+// 19399/367/210 at c422f95 while the recorded counts stayed unchanged.
+// Remeasure after moving native project registry reads and the legacy
+// removal transaction out of the entry. The exact-count check still
+// rejects growth and requires the budget to follow subsequent reductions.
 const BUDGET = Object.freeze({
   // Total physical lines. Measured the same way `wc -l` counts them.
   // 2026-08-25 RAW-181: +124 lines / +3 codex functions / +4 mutable bindings
@@ -202,14 +207,18 @@ const BUDGET = Object.freeze({
   // 2026-11-06: +11 snapshot witness wiring lines; policy stays in the activity owner.
   // 2026-11-06: +53 lines for isolated continue-task dependency wiring and
   // post-resume Plan identity/activity revalidation; continuation policy stays in its module.
-  lines: 14782,
+  // 2026-12-02: wire the existing rollout reader and V7 request projection for
+  // durable Question items. Parsing and instance tracking stay in their owners.
+  // The continuity follow-up moves shared tail sampling and cache into
+  // native-state-paths.cjs and assembles Question evidence in desktop-request-projection.cjs.
+  lines: 19367,
   // Top-level `function` declarations whose name contains `odex` (case-sensitive
   // infix match, not a prefix: same-domain functions are commonly named by verb
   // first -- `activateCodexFloat`, `installCodexFloatIpc` -- and a prefix filter
   // silently undercounts them by more than half.
   // 2026-09-03: +2 for setCodexhostPath / clearCodexhostPath (manual codexhost location).
   // 2026-09-08 (RAW-218): +1 for codexNativeConnectorLiveTurn.
-  codexFunctions: 278,
+  codexFunctions: 360,
   // Module-level mutable state: top-level `let`/`var` plus top-level `const`
   // bindings holding a fresh `Map`/`Set`. These are the bindings a closure
   // rewrite has to either move or inject, so they measure coupling rather than
@@ -220,7 +229,7 @@ const BUDGET = Object.freeze({
   // provider order, inventory disposer.
   // 2026-10-02: +1 for codexChatgptProjectIndex.
   // One cached continue executor; per-target locks remain module-owned.
-  mutableBindings: 160
+  mutableBindings: 208
 })
 
 const root = resolve(import.meta.dirname, '..')

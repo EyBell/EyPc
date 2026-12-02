@@ -12,7 +12,8 @@
  * `codexThreadRolloutCandidate` uses it to reject a thread's claimed
  * rollout path if it has been symlinked outside the sessions root, then
  * confirms the target is a non-empty regular file before handing back a
- * stat the caller can read the tail of.
+ * stat the caller can read the tail of. Tail reads return the covered range
+ * after checking the file signature and share a bounded buffer cache.
  *
  * `process`, `path`, `os` and `fs` are injected rather than reached for:
  * read from the global, `process` resolves to a different object inside a
@@ -20,6 +21,39 @@
  */
 
 const CODEX_NATIVE_STATE_PATHS_REVISION = 'codex-native-state-paths-v1'
+const ROLLOUT_TAIL_CACHE_BYTES = 8 * 1024 * 1024
+
+function rolloutTailText(buffer, fileSize, maximumBytes, sample) {
+  const length = Math.min(fileSize, maximumBytes, buffer.length)
+  let start = buffer.length - length
+  if (fileSize > length) {
+    const newline = buffer.indexOf(0x0a, start)
+    start = newline >= 0 ? newline + 1 : buffer.length
+  }
+  if (sample) {
+    sample.readStart = fileSize - length
+    sample.start = fileSize - buffer.length + start
+  }
+  return buffer.subarray(start).toString('utf8')
+}
+
+function continuousRolloutInput(stat, mtimeMs, turnId, sample, cached) {
+  return turnId && cached?.turnId === turnId && cached.dev === stat.dev && cached.ino === stat.ino
+    && sample.start <= cached.size && (cached.size < stat.size
+      || cached.size === stat.size && cached.mtimeMs === mtimeMs) ? cached : null
+}
+
+function rolloutInputSample(stat, sample, input, turnId, seed) {
+  const sameTurn = !input.turnId || input.turnId === turnId
+  return {
+    readStart: seed?.size === stat.size ? Math.min(sample.readStart, seed.readStart ?? sample.readStart) : sample.readStart,
+    asyncQuestionCovered: sameTurn && !input.asyncQuestionOverflow && !input.asyncQuestionUnordered
+      && (sample.start === 0 || input.asyncQuestionTurnStarted === true || seed?.asyncQuestionCovered === true),
+    asyncQuestionEdges: sameTurn ? input.asyncQuestionEdges : undefined,
+    asyncQuestionTerminal: sameTurn ? input.asyncQuestionTerminal : undefined,
+    asyncQuestionIdentityOverflow: sameTurn && input.asyncQuestionIdentityOverflow === true
+  }
+}
 
 function createCodexNativeStatePaths(dependencies = {}) {
   const process = dependencies.process
@@ -29,6 +63,8 @@ function createCodexNativeStatePaths(dependencies = {}) {
   if (!process || !path || !os || !fs) {
     throw new TypeError('codex native state paths requires process, path, os and fs')
   }
+  const tailSamples = new Map()
+  let tailCacheBytes = 0
 
   function codexNativeStatePaths() {
     const codexHome = typeof process.env.CODEX_HOME === 'string' && process.env.CODEX_HOME.trim()
@@ -66,6 +102,81 @@ function createCodexNativeStatePaths(dependencies = {}) {
     }
   }
 
+  function readRolloutTail(candidate, stat, maximumBytes, sample) {
+    if (!stat || !Number.isFinite(stat.size) || stat.size <= 0 || !Number.isFinite(maximumBytes) || maximumBytes <= 0) return ''
+    const sampleKey = `${candidate}\0${stat.dev}\0${stat.ino}\0${stat.size}\0${stat.mtimeMs}`
+    const needed = Math.min(stat.size, maximumBytes)
+    const cached = tailSamples.get(sampleKey)
+    if (cached?.length >= needed) return rolloutTailText(cached, stat.size, maximumBytes, sample)
+    let descriptor
+    let buffer
+    try {
+      buffer = Buffer.alloc(needed)
+      descriptor = fs.openSync(candidate, 'r')
+      const bytesRead = fs.readSync(descriptor, buffer, 0, needed, stat.size - needed)
+      if (bytesRead !== needed) return ''
+      const after = typeof fs.fstatSync === 'function' ? fs.fstatSync(descriptor) : fs.statSync(candidate)
+      if (after?.dev !== stat.dev || after?.ino !== stat.ino || after?.size !== stat.size || after?.mtimeMs !== stat.mtimeMs) return ''
+    } catch {
+      return ''
+    } finally {
+      try { if (descriptor !== undefined) fs.closeSync(descriptor) } catch {}
+    }
+    if (buffer.length <= ROLLOUT_TAIL_CACHE_BYTES) {
+      if (cached) {
+        tailCacheBytes -= cached.length
+        tailSamples.delete(sampleKey)
+      }
+      while (tailCacheBytes + buffer.length > ROLLOUT_TAIL_CACHE_BYTES && tailSamples.size) {
+        const oldest = tailSamples.keys().next().value
+        tailCacheBytes -= tailSamples.get(oldest).length
+        tailSamples.delete(oldest)
+      }
+      tailSamples.set(sampleKey, buffer)
+      tailCacheBytes += buffer.length
+    }
+    return rolloutTailText(buffer, stat.size, maximumBytes, sample)
+  }
+
+  function clearRolloutTailSamples() {
+    tailSamples.clear()
+    tailCacheBytes = 0
+  }
+
+  function codexThreadWorktreeOrigin(thread) {
+    if (typeof thread?.id !== 'string' || !thread.id
+      || typeof thread.cwd !== 'string' || !path.isAbsolute(thread.cwd)) return ''
+    const worktrees = path.join(codexNativeStatePaths().codexHome, 'worktrees')
+    if (!codexPathInside(worktrees, path.resolve(thread.cwd))) return ''
+    let descriptor
+    try {
+      const worktreeRoot = fs.realpathSync(worktrees)
+      const cwd = fs.realpathSync(thread.cwd)
+      if (cwd === worktreeRoot || !codexPathInside(worktreeRoot, cwd)) return ''
+      const rollout = codexThreadRolloutCandidate(thread)
+      if (!rollout?.candidate.endsWith('.jsonl')) return ''
+      descriptor = fs.openSync(rollout.candidate, 'r')
+      const stat = fs.fstatSync(descriptor)
+      if (stat.dev !== rollout.stat.dev || stat.ino !== rollout.stat.ino || !stat.isFile()) return ''
+      const buffer = Buffer.alloc(Math.min(stat.size, 64 * 1024))
+      const length = fs.readSync(descriptor, buffer, 0, buffer.length, 0)
+      const lineEnd = buffer.subarray(0, length).indexOf(10)
+      if (lineEnd < 0) return ''
+      const header = JSON.parse(buffer.subarray(0, lineEnd).toString('utf8'))
+      const metadata = header?.payload
+      return header?.type === 'session_meta' && metadata?.id === thread.id
+        && (metadata.thread_source ?? thread.threadSource) === 'user'
+        && !metadata.parent_thread_id && !metadata.forked_from_id && !metadata.attached_to_thread_id
+        && typeof metadata.cwd === 'string' && path.isAbsolute(metadata.cwd) ? metadata.cwd : ''
+    } catch {
+      return ''
+    } finally {
+      if (descriptor !== undefined) {
+        try { fs.closeSync(descriptor) } catch {}
+      }
+    }
+  }
+
   function codexCompressedSideHistoryCandidate(thread) {
     const logicalPath = thread?.path
     if (typeof logicalPath !== 'string' || !path.isAbsolute(logicalPath) || !logicalPath.endsWith('.jsonl')) return null
@@ -91,6 +202,12 @@ function createCodexNativeStatePaths(dependencies = {}) {
     codexInventoryMembershipRoots,
     codexPathInside,
     codexThreadRolloutCandidate,
+    readRolloutTail,
+    clearRolloutTailSamples,
+    continuousRolloutInput,
+    rolloutInputSample,
+    rolloutTailCacheBytes: ROLLOUT_TAIL_CACHE_BYTES,
+    codexThreadWorktreeOrigin,
     codexCompressedSideHistoryCandidate
   }
 }

@@ -75,6 +75,7 @@ function createCodexDesktopActivityResolution(dependencies = {}) {
     const activeFlags = new Set()
     const visibleRuntimeFlags = []
     for (const flag of shadow.runtime.activeFlags || []) {
+      if (shadow.unconfirmedRuntimeRequestFlags?.includes(flag)) continue
       if (!waitingEvidenceVisible(waitingState, flag, shadow.runtimeWaitingSequences?.[flag])) continue
       activeFlags.add(flag)
       visibleRuntimeFlags.push(flag)
@@ -486,7 +487,8 @@ function createCodexDesktopActivityResolution(dependencies = {}) {
       && codexCrossTurnOrder(turn, runtime) !== 'older') {
       return null
     }
-    if (turn?.id && runtime?.turnId === turn.id && turn.status === 'completed'
+    const completionStatus = runtime?.phase === 'failed' ? 'failed' : 'completed'
+    if (turn?.id && runtime?.turnId === turn.id && turn.status === completionStatus
       && runtime.edge === 'task-complete' && startedAt > 0 && timestampMs(runtime.edgeAt) >= startedAt) {
       return turn.completedAt || !runtime.terminalAtPrecisionMs
         ? turn : { ...turn, completedAt: timestampMs(runtime.edgeAt), terminalAtPrecisionMs: runtime.terminalAtPrecisionMs }
@@ -498,7 +500,7 @@ function createCodexDesktopActivityResolution(dependencies = {}) {
         if (turn.status === 'inProgress') return null
         return {
           id: runtime.turnId,
-          status: 'completed',
+          status: completionStatus,
           startedAt: abortedStart,
           completedAt: timestampMs(runtime.edgeAt),
           turnStartedAtPrecisionMs: runtime.turnStartedAtPrecisionMs,

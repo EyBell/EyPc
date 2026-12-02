@@ -193,11 +193,16 @@ describe('Native Codex identity-scoped unread gate', () => {
   })
   it.each([
     ['Side pending question after aborted generation', 'const pendingSideTurn = shadow.sideConversation === true', 'const pendingSideTurn = false', 'codex/desktop-shadow.cjs'],
-    ['Desktop-only relation proof', '|| codexDesktopSideRelations.get(row.threadId) === parentThreadId', '|| false'],
+    ['Desktop-only relation proof',
+      '|| codexDesktopSideRelations.get(row.threadId) === parentThreadId,\n      topologyAuthority:',
+      '|| false,\n      topologyAuthority:'],
     ['Side request ownership', 'const taskKey = threadId === parentThreadId ? known.key : `codex-child:${branchRef}`', 'const taskKey = known.key', 'codex/desktop-request-projection.cjs'],
-    ['parent completion cache used for Side', 'if (queryThreadId === threadId\n        && !refresh.verifyStaleActive', 'if (!refresh.verifyStaleActive'],
+    ['parent completion cache used for Side', 'if (queryThreadId === threadId && !refresh.confirmCompletionEvent',
+      'if (!refresh.confirmCompletionEvent'],
     ['activity-only request replay', 'memberInteractions.push(...evidence.interactions)', 'memberInteractions.push()'],
-    ['Side epoch borrowed from parent', '|| (main ? timestampMs(known.lastTurnStartedAt) : 0)', '|| timestampMs(known.lastTurnStartedAt)', 'codex/desktop-activity-resolution.cjs'],
+    ['Side epoch borrowed from parent', ': shadowTurn ? timestampMs(shadowTurn.startedAt) : timestampMs(baseline.turnStartedAt),',
+      ': shadowTurn ? timestampMs(shadowTurn.startedAt) : timestampMs(baseline.turnStartedAt) || timestampMs(known.lastTurnStartedAt),',
+      'codex/desktop-activity-resolution.cjs'],
     ['cold idle Side verification', 'const settledSide = shadow.sideConversation === true', 'const settledSide = false', 'codex/desktop-activity-resolution.cjs'],
     ['inactive member exact terminal readiness', 'settledSide || finalAttempt', 'finalAttempt', 'codex/desktop-activity-resolution.cjs']
   ])('rejects losing %s', (name, before, after, file = 'index.js') => {

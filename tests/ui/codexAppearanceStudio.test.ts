@@ -1,10 +1,12 @@
 // @vitest-environment happy-dom
 import { mount } from '@vue/test-utils'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { nextTick, reactive } from 'vue'
 import CodexAppearanceStudio from '../../src/components/CodexAppearanceStudio.vue'
-import { defaultCodexSettings, emptyCodexQuota } from '../../src/domain/codex'
+import OperationTooltipLayer from '../../src/components/OperationTooltipLayer.vue'
+import { defaultCodexSettings, emptyCodexConfig, emptyCodexEnvironment, emptyCodexModelCatalog, emptyCodexQuota } from '../../src/domain/codex'
 import { emptyClaudeEnvironment, emptyClaudeQuota } from '../../src/domain/claude'
+import { emptyCompanionTaskPackage } from '../../src/domain/companionTaskPackage'
 import type { CodexRuntimeView } from '../../src/runtime/codexController'
 
 function snapshot(): CodexRuntimeView {
@@ -32,12 +34,54 @@ function remoteLimitSnapshot(source = snapshot()): CodexRuntimeView {
 }
 
 const mountedHarnesses: Array<{ unmount: () => void }> = []
-afterEach(() => { for (const wrapper of mountedHarnesses.splice(0)) wrapper.unmount() })
+afterEach(() => {
+  for (const wrapper of mountedHarnesses.splice(0)) wrapper.unmount()
+  vi.useRealTimers()
+})
+
+function configurationSnapshot(): CodexRuntimeView {
+  const initial = snapshot()
+  return {
+    ...initial,
+    environment: emptyCodexEnvironment(),
+    floatHost: {},
+    taskSnapshot: emptyCompanionTaskPackage(initial.settings.providers),
+    config: emptyCodexConfig(),
+    modelCatalog: emptyCodexModelCatalog(),
+    refreshing: false
+  } as CodexRuntimeView
+}
+
+function appearancePreview(source: CodexRuntimeView, mode: 'water' | 'card') {
+  vi.useFakeTimers()
+  const wrapper = mount(CodexAppearanceStudio, { attachTo: document.body, props: { snapshot: source, mode } })
+  const tooltip = mount(OperationTooltipLayer, { attachTo: document.body, props: { scopeSelector: '.appearance-studio' } })
+  mountedHarnesses.push(wrapper, tooltip)
+  return wrapper
+}
+
+function tooltipText() {
+  return document.querySelector('[role="tooltip"]')?.textContent?.trim()
+}
+
+async function pointAtPart(target: { element: Element; trigger: (event: 'pointermove') => Promise<void> }) {
+  const hit = vi.spyOn(document, 'elementFromPoint').mockReturnValue(target.element)
+  try {
+    await target.trigger('pointermove')
+    await vi.advanceTimersByTimeAsync(200)
+  } finally {
+    hit.mockRestore()
+  }
+}
+
+async function leavePreview() {
+  document.dispatchEvent(new Event('pointerleave'))
+  await nextTick()
+}
 
 async function appearancePage() {
   const { default: CodexPage } = await import('../../src/pages/CodexPage.vue')
-  const { emptyCodexEnvironment, emptyCodexConfig, emptyCodexModelCatalog } = await import('../../src/domain/codex')
-  const source = reactive({ ...snapshot(), environment: emptyCodexEnvironment(), floatHost: {}, taskSnapshot: { packageRevision: 0 }, config: emptyCodexConfig(), modelCatalog: emptyCodexModelCatalog(), refreshing: false }) as unknown as CodexRuntimeView
+  const source = reactive(configurationSnapshot())
   const wrapper = mount(CodexPage, { attachTo: document.body, props: {
     snapshot: source,
     onDispatch: (action: string, args?: { settings?: Partial<typeof source.settings> }) => {
@@ -65,16 +109,14 @@ describe('unified appearance editor', () => {
     mountedHarnesses.push(wrapper)
     const ball = wrapper.get('.appearance-complete .codex-water-ball')
     expect(ball.get('.codex-water-ball__value strong').text()).toBe('37%')
-    expect(ball.get('.codex-water-ball__percent-source').text()).toBe('Magpie')
     expect(ball.attributes('style')).toContain('--weekly-ring: 37')
-    expect(ball.attributes('data-operation-tooltip')).toContain('上限 10 USD')
     expect(wrapper.get('.appearance-studio-stage').attributes('aria-label')).toContain('上限 10 USD')
     expect(ball.find('.codex-water-ball__liquid').exists()).toBe(false)
     source.settings.providers.cursor = true
     await nextTick()
-    expect(wrapper.find('.codex-water-ball__percent-source').exists()).toBe(false)
+    expect(ball.get('.codex-water-ball__value').text()).not.toContain('37%')
     expect(wrapper.find('.codex-water-ball__ring').exists()).toBe(false)
-    expect(wrapper.get('.appearance-studio-stage').attributes('aria-label')).not.toContain('Magpie')
+    expect(wrapper.get('.appearance-studio-stage').attributes('aria-label')).not.toContain('上限 10 USD')
   })
 
   it('feeds the remote limit into the configuration page preview and preserves explicit zero agent quota', async () => {
@@ -82,7 +124,7 @@ describe('unified appearance editor', () => {
     remoteLimitSnapshot(source)
     await nextTick()
     expect(wrapper.get('.appearance-complete .codex-water-ball__value strong').text()).toBe('37%')
-    expect(wrapper.get('.appearance-complete .codex-water-ball').attributes('data-operation-tooltip')).toContain('Magpie')
+    expect(wrapper.get('.appearance-studio-stage').attributes('aria-label')).toContain('上限 10 USD')
     const preview = wrapper.get('.codex-water-appearance-preview')
     expect(preview.attributes('role')).toBe('img')
     expect(preview.attributes('aria-label')).toContain('上限 10 USD')
@@ -90,26 +132,26 @@ describe('unified appearance editor', () => {
       provider: 'remote-magpie/grok', windows: [{ name: '7 days', remaining: 0 }]
     })
     await nextTick()
-    expect(wrapper.find('.codex-water-ball__percent-source').exists()).toBe(false)
+    expect(wrapper.get('.appearance-complete .codex-water-ball__value').text()).not.toContain('37%')
     expect(wrapper.find('.codex-water-ball__ring').exists()).toBe(false)
-    expect(preview.attributes('role')).toBeUndefined()
-    expect(preview.attributes('aria-label')).not.toContain('Magpie')
+    expect(preview.attributes('role')).toBe('img')
+    expect(preview.attributes('aria-label')).not.toContain('上限 10 USD')
   })
 
   it('shows only the pointed part name and keeps selection after hover ends', async () => {
-    const wrapper = mount(CodexAppearanceStudio, { props: { snapshot: snapshot(), mode: 'water' } })
+    const wrapper = appearancePreview(snapshot(), 'water')
     const select = wrapper.get('[aria-label="选择配置部件"]')
     expect((select.element as HTMLSelectElement).value).toBe('')
     expect(wrapper.get('.appearance-complete').classes()).toEqual(['appearance-complete'])
     await wrapper.get('.appearance-assembly').trigger('click')
     expect(wrapper.findAll('.appearance-layer.selected')).toHaveLength(0)
-    expect(wrapper.find('.appearance-part-hint').exists()).toBe(false)
-    await wrapper.get('.layer-track .codex-water-ball__ring .track').trigger('pointermove')
-    expect(wrapper.get('.appearance-part-hint').text()).toBe('环形轨道 · 示例')
+    expect(tooltipText()).toBeUndefined()
+    await pointAtPart(wrapper.get('.layer-track .codex-water-ball__ring .track'))
+    expect(tooltipText()).toBe('环形轨道 · 示例')
     expect(wrapper.get('.layer-track .appearance-part-key').attributes('aria-label')).toBe('环形轨道，示例')
     expect((select.element as HTMLSelectElement).value).toBe('')
-    await wrapper.get('.appearance-studio-stage').trigger('pointerleave')
-    expect(wrapper.find('.appearance-part-hint').exists()).toBe(false)
+    await leavePreview()
+    expect(tooltipText()).toBeUndefined()
     await select.setValue('ring')
     expect(wrapper.get('.layer-ring').classes()).toContain('selected')
     expect(wrapper.findAll('.appearance-layer.selected')).toHaveLength(1)
@@ -117,7 +159,6 @@ describe('unified appearance editor', () => {
     expect((select.element as HTMLSelectElement).value).toBe('liquid')
     expect(wrapper.get('.layer-liquid').classes()).toContain('selected')
     expect(wrapper.get('.layer-ring').classes()).not.toContain('selected')
-    wrapper.unmount()
   })
   it('does not select a part after rotating the model', async () => {
     const wrapper = mount(CodexAppearanceStudio, { props: { snapshot: snapshot(), mode: 'water' } })
@@ -130,27 +171,25 @@ describe('unified appearance editor', () => {
     wrapper.unmount()
   })
   it('reveals the focused water part name and keeps its selection after blur', async () => {
-    const wrapper = mount(CodexAppearanceStudio, { props: { snapshot: snapshot(), mode: 'water' } })
-    expect(wrapper.find('.appearance-part-hint').exists()).toBe(false)
+    const wrapper = appearancePreview(snapshot(), 'water')
+    expect(tooltipText()).toBeUndefined()
     const reading = wrapper.get('.appearance-complete .appearance-part-key[data-part="reading"]')
     expect(reading.attributes('aria-label')).toBe('读数文字')
     await reading.trigger('focusin')
-    expect(wrapper.get('.appearance-part-hint').text()).toBe('读数文字')
+    expect(tooltipText()).toBe('读数文字')
     await reading.trigger('click')
     expect((wrapper.get('[aria-label="选择配置部件"]').element as HTMLSelectElement).value).toBe('reading')
     await reading.trigger('focusout')
-    expect(wrapper.find('.appearance-part-hint').exists()).toBe(false)
+    expect(tooltipText()).toBeUndefined()
     expect(wrapper.get('.appearance-complete').classes()).toContain('selected-reading')
-    wrapper.unmount()
   })
   it('shows the pointed name on an assembled model and hides it on leave', async () => {
-    const wrapper = mount(CodexAppearanceStudio, { props: { snapshot: snapshot(), mode: 'water' } })
+    const wrapper = appearancePreview(snapshot(), 'water')
     const surface = wrapper.get('.appearance-complete .codex-water-ball__surface')
-    await surface.trigger('pointermove', { clientX: 80, clientY: 90 })
-    expect(wrapper.get('.appearance-part-hint').text()).toBe('球体底色')
-    await wrapper.get('.appearance-studio-stage').trigger('pointerleave')
-    expect(wrapper.find('.appearance-part-hint').exists()).toBe(false)
-    wrapper.unmount()
+    await pointAtPart(surface)
+    expect(tooltipText()).toBe('球体底色')
+    await leavePreview()
+    expect(tooltipText()).toBeUndefined()
   })
   it('does not replace a real zero reading with a sample when parts are exploded', async () => {
     const source = snapshot()
@@ -158,13 +197,12 @@ describe('unified appearance editor', () => {
     const weekly = { remainingPercent: 0, resetAt: null, windowMinutes: 10080 }
     const quota = emptyCodexQuota('ok')
     source.quota = { ...quota, short, weekly, normal: { ...quota.normal, short, weekly } }
-    const wrapper = mount(CodexAppearanceStudio, { props: { snapshot: source, mode: 'water' } })
+    const wrapper = appearancePreview(source, 'water')
     await wrapper.get('.appearance-assembly').trigger('click')
     expect(wrapper.get('.layer-liquid .codex-water-ball').attributes('style')).toContain('--water-level: 0%')
     expect(wrapper.get('.layer-ring .codex-water-ball').attributes('style')).toContain('--weekly-ring: 0')
-    await wrapper.get('.layer-ring .codex-water-ball__ring .track').trigger('pointermove')
-    expect(wrapper.get('.appearance-part-hint').text()).toBe('额度环')
-    wrapper.unmount()
+    await pointAtPart(wrapper.get('.layer-ring .codex-water-ball__ring .track'))
+    expect(tooltipText()).toBe('额度环')
   })
   it('marks a real badge and reports parts missing from the current model', async () => {
     const wrapper = mount(CodexAppearanceStudio, { props: { snapshot: snapshot(), mode: 'water' } })
@@ -178,13 +216,17 @@ describe('unified appearance editor', () => {
     wrapper.unmount()
   })
   it('keeps card hover and dropdown selection on the matching part', async () => {
-    const wrapper = mount(CodexAppearanceStudio, { props: { snapshot: snapshot(), mode: 'card' } })
+    const source = snapshot()
+    const quota = emptyCodexQuota('ok')
+    const weekly = { remainingPercent: 65, resetAt: Date.now() + 60_000, windowMinutes: 10080 }
+    source.quota = { ...quota, weekly, normal: { ...quota.normal, weekly } }
+    const wrapper = appearancePreview(source, 'card')
     const select = wrapper.get('[aria-label="选择配置部件"]')
     expect(wrapper.findAll('.appearance-card .selected')).toHaveLength(0)
-    await wrapper.get('.appearance-card-search').trigger('pointermove')
-    expect(wrapper.get('.appearance-part-hint').text()).toBe('次文字')
-    await wrapper.get('.appearance-studio-stage').trigger('pointerleave')
-    expect(wrapper.find('.appearance-part-hint').exists()).toBe(false)
+    await pointAtPart(wrapper.get('.appearance-card-search'))
+    expect(tooltipText()).toBe('次文字')
+    await leavePreview()
+    expect(tooltipText()).toBeUndefined()
     await select.setValue('codexQuota')
     expect(wrapper.get('.appearance-card-quota').classes()).toContain('selected')
     expect(wrapper.findAll('.appearance-card .selected')).toHaveLength(1)
@@ -204,7 +246,6 @@ describe('unified appearance editor', () => {
     await select.setValue('')
     expect(wrapper.find('.appearance-unrepresented').exists()).toBe(false)
     expect(wrapper.findAll('.appearance-card .selected')).toHaveLength(0)
-    wrapper.unmount()
   })
   it('uses the actual water component and edits a selected color through the settings action', async () => {
     const source = snapshot(), wrapper = mount(CodexAppearanceStudio, { props: { snapshot: source, mode: 'water' } })
@@ -288,8 +329,7 @@ describe('appearance theme persistence in configuration', () => {
 
 it('moves display style controls into appearance and keeps shortcuts readable', async () => {
   const { default: CodexPage } = await import('../../src/pages/CodexPage.vue')
-  const { emptyCodexEnvironment, emptyCodexConfig, emptyCodexModelCatalog } = await import('../../src/domain/codex')
-  const source = { ...snapshot(), environment: emptyCodexEnvironment(), floatHost: {}, taskSnapshot: { packageRevision: 0 }, config: emptyCodexConfig(), modelCatalog: emptyCodexModelCatalog(), refreshing: false } as unknown as CodexRuntimeView
+  const source = configurationSnapshot()
   const wrapper = mount(CodexPage, { props: { snapshot: source } })
   expect(wrapper.find('.codex-hero-actions .codex-style-switch').exists()).toBe(false)
   expect(wrapper.find('.codex-shortcut-stack').exists()).toBe(true)
@@ -306,10 +346,8 @@ it('moves display style controls into appearance and keeps shortcuts readable', 
 })
 
 it('saves and renames a theme while retaining existing backup data', async () => {
-  const { reactive, nextTick } = await import('vue')
   const { default: CodexPage } = await import('../../src/pages/CodexPage.vue')
-  const { emptyCodexEnvironment, emptyCodexConfig, emptyCodexModelCatalog } = await import('../../src/domain/codex')
-  const source = reactive({ ...snapshot(), environment: emptyCodexEnvironment(), floatHost: {}, taskSnapshot: { packageRevision: 0 }, config: emptyCodexConfig(), modelCatalog: emptyCodexModelCatalog(), refreshing: false }) as unknown as CodexRuntimeView
+  const source = reactive(configurationSnapshot())
   const oldBackup = { id: 'legacy-backup', name: '旧备选', colors: { ...source.settings.colors, water: '#010203' }, waterAppearance: source.settings.waterAppearance, expandedCardAppearance: source.settings.expandedCardAppearance, alternate: true, createdAt: 1, updatedAt: 1 }
   source.settings.savedThemePresets = [oldBackup]
   const wrapper = mount(CodexPage, { props: { snapshot: source } })
@@ -341,9 +379,8 @@ it('saves and renames a theme while retaining existing backup data', async () =>
 
 it('remembers more-selection open state across remounts', async () => {
   const { default: CodexPage } = await import('../../src/pages/CodexPage.vue')
-  const { emptyCodexEnvironment, emptyCodexConfig, emptyCodexModelCatalog } = await import('../../src/domain/codex')
   localStorage.removeItem('eypc.codex.appearance-advanced-open')
-  const source = { ...snapshot(), environment: emptyCodexEnvironment(), floatHost: {}, taskSnapshot: { packageRevision: 0 }, config: emptyCodexConfig(), modelCatalog: emptyCodexModelCatalog(), refreshing: false } as unknown as CodexRuntimeView
+  const source = configurationSnapshot()
   const first = mount(CodexPage, { props: { snapshot: source } })
   await first.get('#codex-config-tab-water').trigger('click')
   expect(first.get('.codex-appearance-advanced').attributes('open')).toBeUndefined()
@@ -376,7 +413,7 @@ describe('appearance toolbar and edit-session behavior', () => {
     await nextTick()
     const select = wrapper.get('[aria-label="选择主题"]')
     await select.setValue('saved:long-theme')
-    expect(select.attributes('title')).toBe(name)
+    expect(select.attributes('data-operation-tooltip')).toBe(name)
     expect(selectedText(select.element as HTMLSelectElement)).toBe(name)
   })
 

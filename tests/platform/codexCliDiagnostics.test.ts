@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import { createRequire } from 'node:module'
 import os from 'node:os'
@@ -127,7 +128,7 @@ describe('Codex CLI module load evidence', () => {
       loader.load('launch-path-preference.cjs', 'createCodexLaunchPathPreference', {})
       const diagnostics = vm.runInNewContext(`${diagnosticsLoadSource}\ncodexRuntimeDiagnostics`, {
         codexCliModules: loader, runtimeDiagnostics: sink, startCodexServer: vi.fn(), sendCodexRpc: vi.fn(),
-        process: { platform: 'win32' }
+        process: { platform: 'win32' }, crypto, setTimeout, clearTimeout
       })
       expect(diagnostics).toBeNull()
       await sink.flush()
@@ -137,7 +138,8 @@ describe('Codex CLI module load evidence', () => {
         level: 'error', details: { modules: [
           { module: 'launch-plan.cjs', state: 'load-failed', nativeCode: 'EACCES' },
           { module: 'launch-path-preference.cjs', state: 'load-failed', nativeCode: 'EACCES' },
-          { module: 'runtime-diagnostics.cjs', state: 'load-failed', nativeCode: 'EACCES' }
+          { module: 'runtime-diagnostics.cjs', state: 'load-failed', nativeCode: 'EACCES' },
+          { module: 'desktop-task-turn.cjs', state: 'load-failed', nativeCode: 'EACCES' }
         ] }
       })
       expect(persisted).not.toContain('private')
@@ -348,7 +350,11 @@ describe('Codex CLI startup uses the failed attempt evidence', () => {
       resolveCodexProxyEnvironment: async () => ({}), codexSpawnEnvironment: () => ({}),
       os: { homedir: () => 'C:\\private-home' }, closeCodexServer: vi.fn(),
       handleCodexStdout: vi.fn(), inspectCodexStderr: vi.fn(), onCodexProcessEnd: vi.fn(),
-      notifyCodexRpc: vi.fn(), sendCodexRpc: async () => { if (initializationFailure) throw initializationFailure }
+      notifyCodexRpc: vi.fn(), requestCodexPinReconciliation: vi.fn(), codexPinStateWatcher: null,
+      sendCodexRpc: async () => {
+        if (initializationFailure) throw initializationFailure
+        return {}
+      }
     })
     vm.runInContext(`${startupSource}\nthis.start = startCodexServer`, context)
     return { start: context.start, context, diagnostics, events }

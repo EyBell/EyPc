@@ -174,6 +174,7 @@
         "tests/platform/orcaUnreadBridge.test.ts",
         "tests/platform/providerStateRepair.test.ts",
         "tests/platform/codexAsyncQuestions.test.ts",
+        "tests/platform/codexRolloutDecisionCache.test.ts",
         "tests/platform/providerEvidenceAdapterV7.test.ts",
         "tests/platform/codexSubagentDiscovery.test.ts",
         "tests/scripts/providerContractDrift.test.ts"
@@ -414,6 +415,23 @@
         "working-mirrors"
       ],
       "boundary": "用户点击继续的目标身份、状态重检、原生Goal优先与超时不重发；合成RPC不代表真实任务已恢复。"
+    },
+    {
+      "id": "task-state-readback",
+      "sources": [
+        "SPEC-260824-EYPC-V7-GLOBAL-REFACTOR::RAW-179#2"
+      ],
+      "paths": [
+        "preload/companion/task-kernel.cjs",
+        "preload/companion/task-state-bridge.cjs",
+        "public/companion/task-state-bridge.cjs",
+        "scripts/read-eypc-task-state.mjs",
+        "tests/scripts/readEypcTaskState.test.ts"
+      ],
+      "checks": [
+        "task-state-readback"
+      ],
+      "boundary": "只读 CLI 对匿名任务包、来源健康和回放判据的离线核对；不证明真实宿主时延、像素或已加载插件。"
     }
   ],
   "checks": [
@@ -573,6 +591,7 @@
       "files": [
         "tests/platform/codexAsyncQuestions.test.ts",
         "tests/platform/providerStateRepair.test.ts",
+        "tests/platform/codexRolloutDecisionCache.test.ts",
         "tests/platform/orcaUnreadBridge.test.ts",
         "tests/platform/providerEvidenceAdapterV7.test.ts",
         "tests/platform/codexSubagentDiscovery.test.ts"
@@ -590,6 +609,8 @@
         "uses the owner Goal after a cached no-Goal read with plan artifact=true",
         "subscribes the inventory owner when the independent connector is notLoaded and interrupted",
         "reconciles a stale async wait through an exact owner snapshot before updating Kernel",
+        "tracks GPT async questions through desktop snapshots, partial answers and terminal patches",
+        "preserves a question across partial history and publishes an exact same-Turn swap once",
         "uses persisted evidence after the owner times out for 'a completed ordinary Side'",
         "uses persisted evidence after the owner times out for 'an active ordinary Side'",
         "uses persisted evidence after the owner times out for 'a Side with an active Goal'",
@@ -602,6 +623,11 @@
         "keeps recovery hints for persistent, unknown-capability and incomplete ephemeral members",
         "persists Desktop Side relation hints and recovers the running child after a preload reload",
         "does not fabricate running from a restored side relation hint alone",
+        "holds an unbound early resolution through a stale snapshot and accepts a proven new opening",
+        "keeps a reused request id independent after a turn change",
+        "keeps a reused request id independent after a owner change",
+        "keeps a reused request id independent after a both change",
+        "keeps an unregistered live shadow across one missed exact read until inventory catches up",
         "waits for the newest canonical island to be complete before accepting an ephemeral terminal"
       ]
     },
@@ -795,8 +821,24 @@
         "tests/ui/codexCompanion.test.ts"
       ],
       "testNames": [
-        "local opening shortcut repeat regression",
-        "water collapse callback regression"
+        "opens once for 'codex.task.openFocused' at 'root' while a key is held",
+        "opens once for 'codex.task.openFocused' at 'window' while a key is held",
+        "opens once for 'codex.task.openFocused' at 'search' while a key is held",
+        "opens once for 'codex.task.openIndex.1' at 'root' while a key is held",
+        "opens once for 'codex.task.openIndex.1' at 'window' while a key is held",
+        "opens once for 'codex.task.openIndex.1' at 'search' while a key is held",
+        "opens once for 'codex.quick.open.1' at 'root' while a key is held",
+        "opens once for 'codex.quick.open.1' at 'window' while a key is held",
+        "opens once for 'codex.quick.open.1' at 'search' while a key is held",
+        "still moves focus on repeated arrow navigation",
+        "requests collapse once and acknowledges it after two frames",
+        "drops a collapse replaced before the next render",
+        "ignores the first collapse frame after restart",
+        "ignores the second collapse frame after restart",
+        "ignores the first collapse frame after reopen",
+        "ignores the second collapse frame after reopen",
+        "ignores the first collapse frame after unmount",
+        "ignores the second collapse frame after unmount"
       ]
     },
     {
@@ -828,6 +870,13 @@
       "kind": "vitest",
       "files": [
         "tests/platform/codexContinueTask.test.ts"
+      ]
+    },
+    {
+      "id": "task-state-readback",
+      "kind": "vitest",
+      "files": [
+        "tests/scripts/readEypcTaskState.test.ts"
       ]
     }
   ]

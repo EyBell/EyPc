@@ -123,7 +123,6 @@ describe('Codex pending owner snapshot recovery', () => {
 
   it('queues inventory subscriptions behind eight in-flight lookups and skips a removed queued target', () => {
     const h = pendingOwnerHarness()
-    h.known.connectorStatus = 'notLoaded'
     for (let index = 0; index < 10; index++) {
       const id = `fixture-${index}`
       h.bridge.inventory.add(id)
@@ -143,10 +142,10 @@ describe('Codex pending owner snapshot recovery', () => {
   it('subscribes a verified Side without a shadow while the independent connector is notLoaded', () => {
     const h = pendingOwnerHarness()
     h.known.connectorStatus = 'notLoaded'
-    expect(h.projection.codexDesktopRefreshInventoryOwner(h.bridge, 'fixture-side', h.known, 'fixture-thread')).toBe(true)
+    expect(h.projection.codexDesktopRefreshInventoryOwner(h.bridge, 'fixture-side', h.known, 'fixture-thread', true)).toBe(true)
     h.response()
     expect(h.follows).toEqual([['fixture-side', true, ['fixture-owner']]])
-    expect(h.projection.codexDesktopRefreshInventoryOwner(h.bridge, 'unrelated-side', h.known, 'absent-parent')).toBe(false)
+    expect(h.projection.codexDesktopRefreshInventoryOwner(h.bridge, 'unrelated-side', h.known, 'absent-parent', true)).toBe(false)
   })
 
   it('discovers the exact owner and requests a snapshot without clearing the pending question', () => {
@@ -157,15 +156,21 @@ describe('Codex pending owner snapshot recovery', () => {
     expect(h.response()).toBe(true)
     expect(h.follows).toEqual([['fixture-thread', true, ['fixture-owner']]])
     expect(h.shadow.requests).toHaveLength(1)
-    expect(h.timers.size).toBe(0)
+    expect(h.timers.size).toBe(1)
     expect(JSON.stringify(h.records)).not.toContain('fixture-owner')
   })
 
-  it('waits for the grace window and performs one lookup per unchanged question and native turn', () => {
+  it('waits for the grace window, allows one retry, and starts again on a new native turn', () => {
     const h = pendingOwnerHarness()
     h.setClock(20_999)
     expect(h.refresh()).toBe(false)
     h.setClock(21_000)
+    expect(h.refresh()).toBe(true)
+    expect(h.refresh()).toBe(false)
+    h.response()
+    h.setClock(50_999)
+    expect(h.refresh()).toBe(false)
+    h.setClock(51_000)
     expect(h.refresh()).toBe(true)
     expect(h.refresh()).toBe(false)
     h.response()
@@ -180,7 +185,10 @@ describe('Codex pending owner snapshot recovery', () => {
     const h = pendingOwnerHarness()
     h.refresh()
     if (mode === 'error') h.response({ resultType: 'error', error: 'no-client-found' })
-    else for (const callback of h.timers.values()) callback()
+    else {
+      // Timeout handlers can schedule future work. Fire only the timers already pending.
+      for (const callback of [...h.timers.values()]) callback()
+    }
     expect(h.follows).toEqual([])
     expect(h.shadow.requests).toHaveLength(1)
     expect(h.refresh()).toBe(false)
@@ -211,7 +219,7 @@ describe('Codex pending owner snapshot recovery', () => {
       h.bridge.shadows.set(id, { ...h.shadow })
       expect(h.projection.codexDesktopRefreshPendingOwner(h.bridge, id, h.known)).toBe(true)
     }
-    expect(h.refresh()).toBe(false)
+    expect(h.refresh()).toBe(true)
     expect(h.writes).toHaveLength(8)
     h.projection.codexDesktopClearOwnerRefreshes(h.bridge)
     expect(h.timers.size).toBe(0)
@@ -268,7 +276,7 @@ describe('provider state repair through production evidence and Kernel', () => {
     const now = 1_790_000_000_000
     const old = now - 40 * 24 * 60 * 60 * 1_000
     const kernel = createCompanionTaskKernel({ now: () => now,
-      initialConfiguration: { enabled: true, providers: { cursor: true }, dynamicTaskWindowHours: 48 } })
+      initialConfiguration: { enabled: true, providers: { codex: false, cursor: true }, dynamicTaskWindowHours: 48 } })
     const session = { composerId: 'root', lastUpdatedAt: old, diskStatus: 'completed',
       subagents: [{ composerId: 'child', lastUpdatedAt: old }, { composerId: 'clockless' }] }
     for (let scan = 1; scan <= 2; scan += 1) {
@@ -304,9 +312,9 @@ describe('provider state repair through production evidence and Kernel', () => {
     const leafId = '22222222-2222-4222-8222-222222222222'
     const collect = (toolName: string) => inventory.collectSessions([{ repo: 'fixture', agents: [{
       paneKey: `${tabId}:${leafId}`, agentType: 'grok', state: 'waiting', toolName, stateStartedAt: 100, updatedAt: 150
-    }] }], [{ tabId, leafId, connected: true, title: 'fixture', agentIdentity: 'grok' }]).sessions[0]
+    }] }], [{ tabId, leafId, connected: true, title: 'fixture', agentIdentity: 'grok', handle: 'term_33333333-3333-4333-8333-333333333333' }]).sessions[0]
     const kernel = createCompanionTaskKernel({ now: () => 1_000,
-      initialConfiguration: { enabled: true, providers: { orca: true } } })
+      initialConfiguration: { enabled: true, providers: { codex: false, orca: true } } })
     const waiting = collect('exit_plan_mode')
     const first = h.companionOrcaEvidenceV7(waiting, { persisted: persisted(), acceptedAt: 800 })
     expect(publish(kernel, 'orca', first, 1, 800).tasks[0].phase).toBe('waiting-input')
@@ -332,9 +340,9 @@ describe('provider state repair through production evidence and Kernel', () => {
     const leafId = '22222222-2222-4222-8222-222222222222'
     const collect = (stateValue: string, at: number, interrupted = false) => inventory.collectSessions([{ repo: 'fixture', agents: [{
       paneKey: `${tabId}:${leafId}`, agentType: 'claude', state: stateValue, toolName, stateStartedAt: at, updatedAt: at, interrupted
-    }] }], [{ tabId, leafId, connected: true, title: 'fixture', agentIdentity: 'claude' }]).sessions[0]
+    }] }], [{ tabId, leafId, connected: true, title: 'fixture', agentIdentity: 'claude', handle: 'term_33333333-3333-4333-8333-333333333333' }]).sessions[0]
     const kernel = createCompanionTaskKernel({ now: () => 1_000,
-      initialConfiguration: { enabled: true, providers: { orca: true } } })
+      initialConfiguration: { enabled: true, providers: { codex: false, orca: true } } })
     const session = collect(state, 100)
     expect(session.interactionKind).toBe(kind)
     const evidence = h.companionOrcaEvidenceV7(session, { persisted: persisted(), acceptedAt: 800 })

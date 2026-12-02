@@ -183,12 +183,12 @@ function transitionSnapshot<Task extends { taskRef: string }>(
   }
 }
 
-function visibleReceipts(taskRef = refOf(1)) {
+function visibleReceipts(taskRef = refOf(1), observedAt = origin + 100) {
   return [
-    { surface: 'main', kind: 'delivery', packageRevision: 4, windowGeneration: 1, outcome: 'applied', observedAt: origin },
-    { surface: 'main', kind: 'presentation', packageRevision: 4, windowGeneration: 1, outcome: 'visible', counts: { active: 20, input: 0, unread: 0 }, observedAt: origin },
-    { surface: 'float', kind: 'delivery', packageRevision: 4, windowGeneration: 3, outcome: 'applied', observedAt: origin },
-    { surface: 'float', kind: 'row', packageRevision: 4, windowGeneration: 3, taskRef, outcome: 'visible', phase: 'running', group: 'active', pinSource: 'native', pinned: true, observedAt: origin }
+    { surface: 'main', kind: 'delivery', packageRevision: 4, windowGeneration: 1, outcome: 'applied', observedAt },
+    { surface: 'main', kind: 'presentation', packageRevision: 4, windowGeneration: 1, outcome: 'visible', counts: { active: 20, input: 0, unread: 0 }, observedAt },
+    { surface: 'float', kind: 'delivery', packageRevision: 4, windowGeneration: 3, outcome: 'applied', observedAt },
+    { surface: 'float', kind: 'row', packageRevision: 4, windowGeneration: 3, taskRef, outcome: 'visible', phase: 'running', group: 'active', pinSource: 'native', pinned: true, observedAt }
   ]
 }
 
@@ -240,7 +240,7 @@ it('fails when two of twenty-two transitions are missing even if the observed ou
   const partials = Array.from({ length: 20 }, (_, index) => transitionSnapshot(index + 1, hostA, origin + (index + 1) * 10, [transitionTask(index + 1, index + 1)]))
   const present = Array.from({ length: 20 }, (_, index) => transitionTask(index + 1, index + 1))
   const finalTasks = [...present, transitionTask(21, 1, 'stopped', 'turn-interrupted')]
-  const final = transitionSnapshot(21, hostA, origin + 50_000, finalTasks, visibleReceipts())
+  const final = transitionSnapshot(21, hostA, origin + 50_000, finalTasks, visibleReceipts(refOf(1), origin + 50_010))
   final.package.views = { counts: { active: 20, input: 0, unread: 0 }, groups: { active: present.map((task) => task.taskRef) }, cycleKeys: [] }
   const foreign = transitionSnapshot(1, hostB, origin + 10, Array.from({ length: 22 }, (_, index) => transitionTask(index + 1, index === 20 ? 2 : index + 1)), visibleReceipts())
   const wrongWindow = [
@@ -474,7 +474,225 @@ function measurementManifest(transitions: object[], extra: Record<string, unknow
   }
 }
 
-it('uses captured publish time and keeps an old publishedAt replay', async () => {
+it('finds missing and extra roots and members when the same-package active count agrees', async () => {
+  const expected = measurementManifest([], { roster: {
+    packageRevision: 4, providers: ['codex', 'cursor', 'orca'], groups: ['active', 'input'], activeBadgeRefs: [refOf(1), refOf(2)], roots: [
+      { taskRef: refOf(1), provider: 'codex', groups: ['active'], memberRefs: [refOf(10), refOf(11)] },
+      { taskRef: refOf(2), provider: 'cursor', groups: ['active'] }
+    ]
+  }, presentation: { packageRevision: 4, main: { windowGeneration: 1, counts: { active: 2, input: 0, unread: 0 } } } })
+  const codex = { ...transitionTask(1, 1), codexMemberTotal: 2,
+    codexMembers: [{ memberRef: refOf(10), root: true }, { memberRef: refOf(12), root: false }] }
+  const orca = { ...transitionTask(3, 1), provider: 'orca' }
+  const snapshot = transitionSnapshot(1, hostA, origin + 20, [codex, orca], [
+    { surface: 'main', kind: 'presentation', packageRevision: 4, windowGeneration: 1, outcome: 'visible',
+      counts: { active: 2, input: 0, unread: 0 }, observedAt: origin + 30 }
+  ])
+  snapshot.package.views.counts.active = 2
+  snapshot.package.views.groups.input = []
+  const exactCoverage = { ...snapshot, package: { ...snapshot.package, complete: true,
+    views: { ...snapshot.package.views, badgeMembers: { active: [refOf(1), refOf(3)] } } } }
+  const mismatch = await checkTransitions(expected, [exactCoverage])
+  expect(mismatch.body).toMatchObject({ verdict: 'mismatch', reason: 'roster-mismatch', display: { main: { status: 'pass' } }, roster: {
+    missingRoots: [refOf(2)], extraRoots: [refOf(3)], missingMembers: [{ taskRef: refOf(1), memberRef: refOf(11) }],
+    extraMembers: [{ taskRef: refOf(1), memberRef: refOf(12) }],
+    activeBadge: { status: 'mismatch', missing: [refOf(2)], extra: [refOf(3)], countMismatch: false }
+  } })
+  const wrongGroup = structuredClone(exactCoverage)
+  wrongGroup.package.views.groups.active = [refOf(3)]
+  wrongGroup.package.views.groups.input = [refOf(1), refOf(1)]
+  const duplicate = await checkTransitions(expected, [wrongGroup])
+  expect(duplicate.body.roster).toMatchObject({ duplicateRoots: [refOf(1)],
+    wrongGroups: [{ taskRef: refOf(1), expected: ['active'], actual: ['input'] }] })
+  const partial = await checkTransitions(expected, [snapshot])
+  expect(partial.body).toMatchObject({ verdict: 'pending', reason: 'roster-coverage-unverified' })
+}, 10_000)
+
+it('uses each native request window when successive requests share a Turn', async () => {
+  const q1 = '1'.repeat(32)
+  const q2 = '2'.repeat(32)
+  const scope = { taskRef: refOf(1), memberRef: refOf(2), turnRef: refOf(3) }
+  const native = { ...scope, phase: 'waiting-input', memberPhase: 'waiting-input', connectionMode: 'normal' }
+  const manifest = measurementManifest([
+    { ...native, id: 'first', expectAt: origin, requestRef: q1, requestClosedAt: origin + 40 },
+    { ...native, id: 'second', expectAt: origin + 250, requestRef: q2 }
+  ], { hotUpdate: true })
+  const snapshot = (sequence: number, at: number, requestRefs: string[]) => {
+    const phase = requestRefs.length ? 'waiting-input' : 'running'
+    const task = { ...transitionTask(1, 1, phase), codexMemberTotal: 1,
+      codexMembers: [{ ...scope, root: true, turn: 'turn-running', phase, openRequestRefs: requestRefs }] }
+    return transitionSnapshot(sequence, hostA, origin + at, [task])
+  }
+  const baseline = snapshot(1, -10, [])
+  const next = snapshot(4, 260, [q2])
+  const update = { schema: transitionSchema, hostGeneration: hostA, sequence: 3, type: 'inventory', inventory: { hotUpdateEvidence: {
+    segment: 'targeted', reason: 'stream-evidence', emittedAt: origin + 255, members: [{
+      ...scope, connectionMode: 'normal', requestRef: q2, requestEdge: 'opened'
+    }]
+  } } }
+  const result = await checkTransitions(manifest, [baseline, update, next])
+  expect(result.body).toMatchObject({ observed: 1, timely: 1, closedBeforePublication: 1, duplicates: 0, items: [
+    { id: 'first', status: 'closed-before-publication', latencyMs: null }, { id: 'second', status: 'timely', latencyMs: 10 }
+  ] })
+  const opportunity = await checkTransitions(manifest, [baseline, snapshot(2, 20, []), update, next])
+  expect(opportunity.body).toMatchObject({ verdict: 'fail', timely: 1, missing: 1, items: [
+    { id: 'first', status: 'missing', reason: 'request-missing-in-window' }, { id: 'second', status: 'timely' }
+  ] })
+  const stale = await checkTransitions(manifest, [baseline, update, next, snapshot(5, 280, [q1, q2])])
+  expect(stale.body.items[0]).toMatchObject({ status: 'mismatch', reason: 'request-reopened' })
+}, 10_000)
+
+it('checks one request across host revisions, delayed close, and reopening', async () => {
+  const q = 'a'.repeat(32)
+  const scope = { taskRef: refOf(1), memberRef: refOf(2), turnRef: refOf(3) }
+  const manifest = measurementManifest([{
+    ...scope, id: 'open', phase: 'waiting-input', memberPhase: 'waiting-input', expectAt: origin + 100,
+    requestRef: q, requestClosedAt: origin + 140
+  }])
+  const task = (refs: string[] | null) => {
+    const phase = refs?.length ? 'waiting-input' : 'running'
+    return { ...transitionTask(1, 1, phase), codexMemberTotal: 1, codexMembers: [{
+      ...scope, root: true, turn: 'turn-running', phase, ...(refs ? { openRequestRefs: refs } : {})
+    }] }
+  }
+  const packaged = (sequence: number, at: number, revision: number, refs: string[] | null, receipts: object[] = []) => {
+    const event = transitionSnapshot(sequence, hostA, origin + at, [task(refs)], receipts)
+    event.package.packageRevision = revision
+    return event
+  }
+  const applied = (sequence: number, at: number) => ({
+    schema: transitionSchema, hostGeneration: hostA, sequence, type: 'receipt',
+    receipt: { surface: 'main', kind: 'delivery', packageRevision: 11, windowGeneration: 1, outcome: 'applied', observedAt: origin + at }
+  })
+  const before = packaged(1, 50, 10, [])
+  const after = packaged(2, 200, 12, [])
+  const bare = await checkTransitions(manifest, [before, after])
+  expect(bare.body.items[0]).toMatchObject({ status: 'pending', reason: 'request-window-unverified', missingRevision: 11 })
+  expect(bare.body.items[0].receiptBoundAt).toBeUndefined()
+  expect(bare.body.closedBeforePublication).toBeUndefined()
+  const receipt = await checkTransitions(manifest, [before, after, applied(3, 125)])
+  expect(receipt.body.items[0]).toMatchObject({ status: 'pending', reason: 'request-window-unverified', missingRevision: 11, receiptBoundAt: origin + 125 })
+  const embedded = packaged(2, 200, 12, [], [
+    { surface: 'float', kind: 'delivery', packageRevision: 11, windowGeneration: 1, outcome: 'applied', observedAt: origin + 125 }
+  ])
+  const inside = await checkTransitions(manifest, [before, embedded])
+  expect(inside.body.items[0]).toMatchObject(receipt.body.items[0])
+  const foreignReceipt = await checkTransitions(manifest, [before, after, { ...applied(3, 125), hostGeneration: hostB }])
+  expect(foreignReceipt.body.items[0]).toMatchObject({ status: 'pending', reason: 'request-window-unverified', missingRevision: 11 })
+  expect(foreignReceipt.body.items[0].receiptBoundAt).toBeUndefined()
+  const foreignBody = packaged(3, 120, 11, [q])
+  foreignBody.hostGeneration = hostB
+  const foreignPackage = await checkTransitions(manifest, [before, foreignBody, after])
+  expect(foreignPackage.body.items[0]).toMatchObject({ status: 'pending', reason: 'request-window-unverified', missingRevision: 11 })
+  const earlyReceipt = await checkTransitions(manifest, [before, after, applied(3, 80)])
+  expect(earlyReceipt.body.items[0]).toMatchObject({ status: 'closed-before-publication', reason: 'request-closed-before-publication', latencyMs: null })
+  const inconsistentReceipt = await checkTransitions(manifest, [before, after, applied(3, 40)])
+  expect(inconsistentReceipt.body.items[0]).toMatchObject({ status: 'pending', missingRevision: 11 })
+  expect(inconsistentReceipt.body.items[0].receiptBoundAt).toBeUndefined()
+  const wideGap = await checkTransitions(manifest, [before, packaged(2, 200, 1_000_002, []), applied(3, 80)])
+  expect(wideGap.body.items[0]).toMatchObject({ status: 'pending', missingRevision: 12 })
+  const adjacent = await checkTransitions(manifest, [before, packaged(2, 200, 11, [])])
+  expect(adjacent.body.items[0]).toMatchObject({ status: 'closed-before-publication', reason: 'request-closed-before-publication' })
+  const missed = await checkTransitions(manifest, [before, packaged(3, 120, 11, []), packaged(4, 200, 12, [])])
+  expect(missed.body).toMatchObject({ verdict: 'fail', reason: 'missing', items: [
+    { status: 'missing', reason: 'request-missing-in-window', packageRevision: 11 }
+  ] })
+  const otherRequest = await checkTransitions(manifest, [before, packaged(3, 120, 11, ['b'.repeat(32)]), packaged(4, 200, 12, [])])
+  expect(otherRequest.body.items[0]).toMatchObject({ status: 'missing', reason: 'request-missing-in-window', packageRevision: 11 })
+  const otherTurn = packaged(3, 120, 11, [q])
+  otherTurn.package.tasks[0].codexMembers[0].turnRef = refOf(9)
+  const unidentified = await checkTransitions(manifest, [before, otherTurn, packaged(4, 200, 12, [])])
+  expect(unidentified.body.items[0]).toMatchObject({ status: 'pending', reason: 'request-window-unverified' })
+  const seen = await checkTransitions(manifest, [before, packaged(3, 120, 11, [q]), packaged(4, 200, 12, [])])
+  expect(seen.body).toMatchObject({ verdict: 'pass', items: [
+    { status: 'timely', reason: 'ok', latencyMs: 20, packageRevision: 11, closeLatencyMs: 60, closePackageRevision: 12 }
+  ] })
+  expect(seen.body.items[0].closeDelayed).toBeUndefined()
+  const dropped = await checkTransitions(manifest, [before, packaged(3, 110, 11, [q]), packaged(4, 125, 12, []), packaged(5, 200, 13, [])])
+  expect(dropped.body.items[0]).toMatchObject({ status: 'missing', reason: 'request-missing-in-window', packageRevision: 12 })
+  const blind = await checkTransitions(manifest, [before, packaged(3, 110, 11, [q]), packaged(4, 125, 12, null), packaged(5, 200, 13, [])])
+  expect(blind.body.items[0]).toMatchObject({ status: 'pending', reason: 'request-window-unverified' })
+  const truncated = await checkTransitions(manifest, [before, packaged(3, 110, 11, [q]), {
+    schema: transitionSchema, hostGeneration: hostA, sequence: 4, type: 'unavailable', reason: 'watch-behind'
+  }])
+  expect(truncated.body.items[0]).toMatchObject({ status: 'pending', reason: 'request-window-unverified' })
+  const delayed = await checkTransitions(manifest, [before, packaged(3, 120, 11, [q]), packaged(4, 160, 12, [q])])
+  expect(delayed.body.items[0]).toMatchObject({ status: 'pending', reason: 'request-close-delayed', latencyMs: 20, packageRevision: 12 })
+  const closedLate = await checkTransitions(manifest, [before, packaged(3, 120, 11, [q]), packaged(4, 160, 12, [q]), packaged(5, 180, 13, [])])
+  expect(closedLate.body.items[0]).toMatchObject({ status: 'timely', reason: 'ok', latencyMs: 20, packageRevision: 11, closeLatencyMs: 40, closePackageRevision: 13, closeDelayed: true })
+  const reopened = await checkTransitions(manifest, [before, packaged(3, 120, 11, [q]), packaged(4, 160, 12, []), packaged(5, 200, 13, [q])])
+  expect(reopened.body).toMatchObject({ verdict: 'mismatch', reason: 'field-mismatch', items: [
+    { status: 'mismatch', reason: 'request-reopened', packageRevision: 13, closeLatencyMs: 20, closePackageRevision: 12 }
+  ] })
+}, 30_000)
+
+it('ties a constant-badge request swap to the two native lifetimes in the same package sequence', async () => {
+  const q1 = '1'.repeat(32)
+  const q2 = '2'.repeat(32)
+  const scope = { taskRef: refOf(1), memberRef: refOf(2), turnRef: refOf(3) }
+  const request = { ...scope, phase: 'waiting-input', memberPhase: 'waiting-input' }
+  const manifest = measurementManifest([
+    { ...request, id: 'first', expectAt: origin + 100, requestRef: q1, requestClosedAt: origin + 140 },
+    { ...request, id: 'second', expectAt: origin + 140, requestRef: q2, requestClosedAt: origin + 200 }
+  ])
+  const snapshot = (revision: number, offset: number, refs: string[]) => {
+    const phase = refs.length ? 'waiting-input' : 'running'
+    const task = { ...transitionTask(1, 1, phase), codexMemberTotal: 1,
+      codexMembers: [{ ...scope, root: true, phase, turn: 'turn-running', openRequestRefs: refs }] }
+    const event = transitionSnapshot(revision, hostA, origin + offset, [task])
+    event.package.packageRevision = revision
+    event.package.views.counts.input = refs.length
+    return event
+  }
+  const before = snapshot(10, 50, [])
+  const opened = snapshot(11, 120, [q1])
+  const swapped = snapshot(12, 160, [q2])
+  const closed = snapshot(13, 230, [])
+  const exact = await checkTransitions(manifest, [before, opened, swapped, closed])
+  expect(exact.body).toMatchObject({ verdict: 'pass', timely: 2, items: [
+    { id: 'first', packageRevision: 11, latencyMs: 20, closePackageRevision: 12, closeLatencyMs: 20 },
+    { id: 'second', packageRevision: 12, latencyMs: 20, closePackageRevision: 13, closeLatencyMs: 30 }
+  ] })
+  const skipped = await checkTransitions(manifest, [before, opened, closed])
+  expect(skipped.body).toMatchObject({ verdict: 'pending', items: [
+    { id: 'first', reason: 'request-window-unverified', missingRevision: 12 },
+    { id: 'second', reason: 'request-window-unverified', missingRevision: 12 }
+  ] })
+}, 10_000)
+
+it('checks the continue button and the current Turn dispatch gate separately', async () => {
+  const row = { taskRef: refOf(1), group: 'stopped', phase: 'stopped', pinSource: 'native', continueTask: true, turnRef: refOf(3) }
+  const expected = measurementManifest([], { presentation: { packageRevision: 4, float: { windowGeneration: 3, rows: [row] } } })
+  const snapshot = (gate?: boolean, turnRef = row.turnRef) => {
+    const task = { ...transitionTask(1, 1, 'stopped', 'turn-interrupted'), continueTask: true,
+      continueDispatchAllowed: gate, codexMembers: [{ root: true, memberRef: refOf(2), turnRef }] }
+    const event = transitionSnapshot(1, hostA, origin + 10, [task], [
+      { ...row, surface: 'float', kind: 'row', packageRevision: 4, windowGeneration: 3, outcome: 'visible', observedAt: origin + 20 }
+    ])
+    event.package.views.groups.stopped = [row.taskRef]
+    return event
+  }
+  const unknown = await checkTransitions(expected, [snapshot()])
+  expect(unknown.body).toMatchObject({ verdict: 'pending', reason: 'dispatch-unverified', display: { float: { visible: true,
+    dispatch: [{ taskRef: row.taskRef, turnRef: row.turnRef, status: 'pending' }] } } })
+  const denied = await checkTransitions(expected, [snapshot(false)])
+  expect(denied.body).toMatchObject({ verdict: 'mismatch', reason: 'dispatch-mismatch' })
+  const otherTurn = await checkTransitions(expected, [snapshot(true, refOf(4))])
+  expect(otherTurn.body).toMatchObject({ verdict: 'mismatch', reason: 'dispatch-turn-mismatch' })
+  const allowed = await checkTransitions(expected, [snapshot(true)])
+  expect(allowed.body).toMatchObject({ verdict: 'pass', display: { float: { dispatch: [{ status: 'pass', allowed: true }] } } })
+}, 10_000)
+
+it('marks a visible receipt predating its publication as unverified', async () => {
+  const manifest = measurementManifest([], { presentation: {
+    packageRevision: 4, main: { windowGeneration: 1, counts: { active: 20, input: 0, unread: 0 } }
+  } })
+  const result = await checkTransitions(manifest, [transitionSnapshot(1, hostA, origin + 5_000, [transitionTask(1, 1)],
+    visibleReceipts(refOf(1), origin + 20))])
+  expect(result.body).toMatchObject({ verdict: 'pending', reason: 'time-order', display: { main: { visibleMs: null } } })
+}, 10_000)
+
+it('rejects capture before publication and keeps an old publishedAt replay', async () => {
   const manifest = measurementManifest([{
     id: 'tr-1', taskRef: refOf(1), member: 'main', phase: 'running', turn: 'turn-running', turnStartedAt: 1, expectAt: origin
   }])
@@ -482,7 +700,7 @@ it('uses captured publish time and keeps an old publishedAt replay', async () =>
   const captured = transitionSnapshot(1, hostA, origin + 5_000, [task])
   Object.assign(captured.package, { capturedAt: origin + 15 })
   const withCapture = await checkTransitions(manifest, [captured])
-  expect(withCapture.body).toMatchObject({ verdict: 'pass', p95Ms: 15, capture: { deadlineMs: 1_000, exceeded: 0 } })
+  expect(withCapture.body).toMatchObject({ verdict: 'pending', reason: 'time-order', observed: 0, p95Ms: null })
   const legacy = await checkTransitions(manifest, [transitionSnapshot(1, hostA, origin + 15, [task])])
   expect(legacy.body).toMatchObject({ verdict: 'pass', p95Ms: 15, timeout: 0 })
 }, 10_000)
@@ -702,13 +920,14 @@ it('retains the first callback time and the first readback without echoing unsaf
     })
     let current = packageFor(1)
     const members = [{ memberRef: 'h:0000000000000002', turnRef: 'h:0000000000000003', root: true,
-      phase: 'running', turn: 'turn-running', turnStartedAt: 4, terminalAt: 0, unread: false }]
+      phase: 'running', turn: 'turn-running', turnStartedAt: 4, terminalAt: 0, unread: false, openRequestRefs: ['a'.repeat(32)] }]
     members.totalCount = 3
     let listener = () => {}
     const bridge = startCompanionTaskStateBridge({
       kernel: {
         getLatest: () => current,
         getCodexDiagnosticMembers: () => new Map([['root', members]]),
+        getActiveBadgeKeys: () => ['root'],
         onPackage: (fn) => { listener = fn; fn(current); return () => {} }
       },
       directory, taskRef: () => 'h:0000000000000001', report: () => {}
@@ -774,7 +993,8 @@ it('retains the first callback time and the first readback without echoing unsaf
         details: { reason: 'stream-evidence', segment: 'targeted', segmentIndex: 0, segmentCount: 1,
           readCount: 1, totalCount: 1, truncated: false, coverage: 'complete', emittedAt: 15000,
           taskRef: 'h:0000000000000004',
-          members: [{ memberRef: 'h:0000000000000002', turnRef: 'h:0000000000000003', taskRef: 'h:0000000000000004', connectionMode: 'normal' }] } })
+          members: [{ memberRef: 'h:0000000000000002', turnRef: 'h:0000000000000003', taskRef: 'h:0000000000000004', connectionMode: 'normal',
+            requestRef: 'a'.repeat(32), requestEdge: 'opened', requestData: 'private-request-payload' }] } })
       const hotFrame = await take()
       watch.destroy()
       const readback = await read()
@@ -807,6 +1027,9 @@ it('retains the first callback time and the first readback without echoing unsaf
     expect(body.notice).toMatchObject({ type: 'inventory' })
     expect(body.notice.package).toBeUndefined()
     expect(body.hotFrame).toMatchObject({ type: 'inventory', inventory: { hotUpdateEvidence: { reason: 'stream-evidence', emittedAt: 15000, segment: 'targeted' } } })
+    expect(body.hotFrame.inventory.hotUpdateEvidence.members[0]).toMatchObject({ requestRef: 'a'.repeat(32), requestEdge: 'opened' })
+    expect(body.watchedPackage.package.tasks[0].codexMembers[0].openRequestRefs).toEqual(['a'.repeat(32)])
+    expect(body.watchedPackage.package.views.badgeMembers.active).toEqual([refOf(1)])
     expect(body.hotFrame.inventory.firstReadbackAt).toBe(body.notice.inventory.firstReadbackAt)
     expect(body.hotFrame.inventory.latest).toEqual(body.notice.inventory.latest)
     expect(body.hotFrame.inventory.segments).toEqual(body.notice.inventory.segments)
@@ -837,6 +1060,7 @@ it('retains the first callback time and the first readback without echoing unsaf
     expect(stdout).not.toContain('rm -rf')
     expect(stdout).not.toContain('thread-secret')
     expect(stdout).not.toContain('do-not-copy')
+    expect(stdout).not.toContain('private-request-payload')
     expect(body.button.consumerReceipts[0]).toMatchObject({ continueTask: false, kind: 'row', taskRef: 'h:0000000000000001' })
   } finally {
     clearTimeout(timer)
@@ -1080,11 +1304,11 @@ it('times the first correct package from publishedAt without replacing captured 
     { surface: 'main', kind: 'delivery', packageRevision: 4, windowGeneration: 1, outcome: 'applied', observedAt: origin + 55 },
     { surface: 'main', kind: 'presentation', packageRevision: 4, windowGeneration: 1, outcome: 'visible', counts: { active: 20, input: 0, unread: 0 }, observedAt: origin + 55 }
   ])
-  correct.package.capturedAt = origin + 15
+  correct.package.capturedAt = origin + 45
   const result = await checkTransitions(manifest, [wrong, { ...correct, consumerWindowGenerations: { main: 1 } }])
   expect(result.code).toBe(0)
-  expect(result.body).toMatchObject({ verdict: 'pass', p95Ms: 15, timeout: 0 })
-  expect(result.body.items[0]).toMatchObject({ status: 'timely', intermediate: true, latencyMs: 15 })
+  expect(result.body).toMatchObject({ verdict: 'pass', p95Ms: 45, timeout: 0 })
+  expect(result.body.items[0]).toMatchObject({ status: 'timely', intermediate: true, latencyMs: 45 })
   expect(result.body.display.main).toMatchObject({ status: 'pass', visibleMs: 15, intermediate: true })
 }, 10_000)
 

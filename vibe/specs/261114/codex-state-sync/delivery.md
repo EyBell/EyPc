@@ -1,20 +1,111 @@
 # Codex 状态改造分批计划与执行进度
 
+<a id="async-question-continuity-261202"></a>
+
+## 12 月 2 日待输入连续性与 V7 换包续修
+
+1. 用户确认开工。以 `main` 的 `1de6c80` 和本次检出输入为基线，已固定 15 个拟写入文件并保留其中的并行改动。按方案分别推进 CLI、V7 发布、Desktop、落盘解析及 Host 接入。[执行单元与验收](architecture-review-261201.md#execution-breakdown)
+2. 开工时统一脚本确认 uTools 实载、当前制品和最近成功构建均为 12 月 2 日 15:17 的 V7。续修候选待构建，后续按相应阶段回执更新本节。[既有实载记录](#codex-async-question-recheck-live-261202)
+3. CLI、V7 发布、Desktop 和落盘解析已绑定各自执行单元。Host 接入由主聊天统一写入。CLI 首次准备回执超限，核实原尝试没有启动后重新准备并绑定。[独占写集与合入顺序](architecture-review-261201.md#execution-breakdown)
+4. Host 的读尾、缓存及覆盖计算已归入原生状态路径模块。首次未读成功时，同签名仍可重读。读失败、短读和文件变更保留重读机会。关闭证据落在 4 MiB 尾部之外时，常规读取报告覆盖不足，定向读取可恢复闭卡或冷态开卡。迁移后的生命周期 825 个检查点、原生未读 66 个检查点、缓存 7 项均通过。快照与补丁的合验、制品仍在推进。[L-原生状态读取](../../../../preload/codex/native-state-paths.cjs) · [L-读取回归](../../../../scripts/check-companion-lifecycles.mjs)
+5. Host 接收回放已核对 Q1 打开、部分历史省略 Q1，以及同轮答复 Q1 并打开 Q2。第二步继续显示待输入，诊断保留覆盖不足。换卡时角标保持原值，包修订推进一次，已捕获旧包仍对应 Q1。CLI 37 项通过，开放窗缺第一个可疑修订时报告待核，独立应用回执只收窄发包时间上界。高跨度跳号直接定位首个缺版。[L-Host 贯通回放](../../../../tests/platform/codexAppServerBridge.test.ts) · [L-CLI 回放](../../../../tests/scripts/readEypcTaskState.test.ts)
+6. 合验发现任务资料时间可能挡住同成员的较新覆盖证据。V7 现按请求覆盖自己的接纳序列和当前 Turn 裁定，覆盖变化可单独换包。Desktop 按成员、Turn 和匿名问题槽关联答复。同号复用和冲突成员的回归已通过。落盘解析已核正反中断、明确失败、普通生成完成、粗时钟重叠和溢出后的暖续读。当前生命周期 841 个检查点、原生未读 66 个检查点通过。[L-请求投影](../../../../preload/codex/desktop-request-projection.cjs) · [L-V7 发布与诊断](../../../../preload/companion/task-kernel.cjs) · [L-落盘回归](../../../../scripts/check-companion-lifecycles.mjs)
+7. 北京时间 17:55:28.212 的第一份候选成包，首次核心选测为 33/36。随后修复原生阻塞请求解除后残留的 Side 等待。原生 `requests[]` 覆盖可结算该成员的粗粒度等待，整成员覆盖继续按派生历史核定。运行时等待标志的显式解除生成同实例终结。Float 迟到回执夹具按原实例和原 Turn 重放，守卫同步已验证的检查点数量。两个 Host 场景、Float 迟到回执、49 项守卫和三个投影场景定向通过，重新进入构建与选测。[L-Side 与 Host 回放](../../../../tests/platform/codexAppServerBridge.test.ts) · [L-Float 回执回归](../../../../tests/platform/codexFloatWindowBridge.test.ts)
+8. 北京时间 18:01:57.940 的 V7 候选通过共享 `closeout`。成功缓存与制品身份匹配，108 组镜像一致，产品构建真值已同步。入口预算为 19,414 行、361 个 Codex 顶层函数和 208 个可变绑定。[L-候选状态](../../PROJECT_STATUS.md#async-question-continuity-status-261202) · [L-产品构建真值](../../PRODUCT_REQUIREMENTS.md)
+9. 成包后的统一脚本回读仍实载 15:17 版。18:02:26.442 发布的第 908 包未完整。包内进行中 6、待输入 0、未读 2，Main 收包时隐藏，Float 应用后折叠。新版的原生名单对账、首个完整包、两窗同包可见、开闭和两组时延待现场取证。[L-现场口径](../../../rules/project-runtime.md#companion-incremental-sync-acceptance)
+10. 续修候选的核心选测 **36/36**，结果未过期。包括 44 个独立共用场景、841 个生命周期检查点、66 个原生未读检查点、37 项 CLI 回放和 49 项守卫。CLI、V7、Desktop 与落盘四个执行单元已按当前文件指纹登记本地验收。Host 的现场阶段待候选实载和双窗证据。[L-验证映射](../../../knowledge/core-verification-map.json) · [L-实施状态](architecture-review-261201.md#implementation-checkpoint-261202)
+
+<a id="async-question-continuity-commit-261202"></a>
+
+### 提交树与实载分开
+
+1. 20:18 实载、第 50 包 9/9、Main 隐藏和 Float 折叠属于上一候选 `host-4e36750ecd7b4116e4e9`。部分覆盖、`firstComplete` 为空。真实待输入开闭、两窗可见、首个完整包和两组 P95 待核。两条关系、三条轮次证据不足，不记通过。
+2. 本提交排除完成通知接收和完成已读回执，包含已核的轨道原生读回锚点。隔离生命周期 829，原生未读 54。2026-12-02 21:08:32 `closeout` 身份为 `V7` / `host-8d5bd1bb60dc2c1707cf` / `renderer-95f7cc63ad234deacc4a`。该包尚未实载。
+
+<a id="async-question-continuity-live-261202"></a>
+
+### 20:18 重载后的现场核对
+
+1. 2026-12-02 20:18:31.012，北京时间。uTools 握手成功。`--check-version` 确认实载、磁盘制品与最近成功回执均为 18:01:57.940 的 V7 `host-4e36750ecd7b4116e4e9`。共享收尾复用同输入制品。[L-实载身份核验](../../../rules/project-runtime.md#loaded-core-version-check)
+2. 第 50 包于 20:21:12.541 发布。20:21:21.265 和 20:22:19.134 的两次 Codex 原生名单均有同一组 9 条进行中根。逐条回读最新轮，按源时间精度唯一配对第 50 包的根成员。包内进行中角标及分组均为 9，待输入为 0，取样轮次的原生等待标志均为空。[L-名单核验口径](../../../rules/project-runtime.md#companion-task-count-acceptance)
+3. 第 50 包发布后，Main 第 1 代于 26 毫秒收包，83 毫秒收到隐藏回执。Float 第 3 代于 105 毫秒收包，107 毫秒应用，回执为折叠。包仍标为部分覆盖，`firstComplete` 为空，Orca 不可用。此次取样未捕获待输入开闭和两窗可见回执。首个完整包、开放窗和两组 P95 待核。[L-增量验收](../../../rules/project-runtime.md#companion-incremental-sync-acceptance)
+
+<a id="v7-evidence-admission-261202"></a>
+
+## 12 月 2 日统一 V7 证据准入和对账
+
+1. 实时未登记根先定向读取原生线程和当前项目登记，再核实流 owner、代次和 Turn 后发布。登记落在 SQLite 或 WAL 时走同一入口。首读漏过的活动影子保留在有限的补读范围内。已核根可增量发布，机器索引在途或读取失败时，全量名单继续标记为不完整。[批准方案](architecture-review-261201.md#implementation) · [Host 入口](../../../../preload/index.js)
+2. 候选请求在 Host 按来源、owner 代次、成员、Turn、种类和原生 ID 类型绑定匿名实例。先到解除有足够绑定时归入终结记录，证据不足时触发目标补读。旧解除无法结算另一 owner 或 Turn 的请求。V7 只读快照给出各 Codex 成员的开放请求引用。[请求投影](../../../../preload/codex/desktop-request-projection.cjs) · [只读出口](../../../../preload/companion/task-state-bridge.cjs)
+3. 验收 CLI 核对活动角标对应的根名单、分组和成员。结果区分遗漏、意外出现、重复及错归组。同一 Turn 的两个请求按各自开闭区间核验。Float 分别核可见按钮、包内资格和当前 Turn 的只读派发门。采样或可见回执排在发包前时，时效待核。[清单字段与示例入口](../../../rules/project-runtime.md#companion-incremental-sync-acceptance)
+4. 四来源样本另复现了不可用快照带节点时改写已核相位。V7 现接受该快照的来源健康状态，保留已核节点及证据代次。正常来源的增量和恢复继续归并。家族归属相互冲突的子成员由既有拓扑准入拒收，实际归属依独立原生对账验证。[共用场景](../../../../scripts/check-companion-core-invariants.mjs) · [归约入口](../../../../preload/companion/task-kernel.cjs)
+5. 冷 SQLite-only 和只更新 WAL 的回放均补齐第三条根。读取期间换代的旧 Turn 被拒收，原目标继续走补读。生命周期 792 个检查点和独立核心 44 个场景通过。普通关系已核而机器索引缺证的回放保留部分覆盖。[生命周期与来源样本](../../../../scripts/check-companion-lifecycles.mjs) · [共用核心检查](../../../../scripts/check-companion-core-invariants.mjs)
+6. 北京时间 12:03:23.728 的 V7 候选完成构建，108 组源码、`public` 和 `dist` 镜像一致。构建后首次只读核对时，第 2490 包来自 11 月 30 日 18:38 版。12:03 版随后完成宿主握手，按下方现场记录核验。[构建与实载身份](../../PROJECT_STATUS.md#v7-evidence-admission-build-261202)
+
+<a id="v7-evidence-admission-live-261202"></a>
+
+### 12 月 2 日现场核验
+
+1. 北京时间 14:35:34.894，uTools 已握手，统一脚本确认实载 12:03:23.728 的 V7，Host、Renderer 和构建时间均匹配。监听自 14:36:59.861 开始。[实载核对](../../../rules/project-runtime.md#loaded-core-version-check)
+2. 第 61 包于 14:41:24.382 发布。14:41:27.867 至 14:41:35.320 的两次独立原生名单为同一组 9 条进行中根。9 条原生最新轮次均按原始时间精度唯一配到该包的根成员。进行中角标成员与分组各含这 9 条，无遗漏、额外项或重复。原生取样后的下一个发布是第 62 包。[同包名单与角标](../../../rules/project-runtime.md#companion-task-count-acceptance)
+3. Main 第 1 代在发布后 37 毫秒收包，回执为隐藏。Float 第 3 代在 78 毫秒收包、154 毫秒应用，回执为折叠。两窗保持原状态。统一脚本因缺可见回执将双窗展示标为待验，因全包仍不完整将名单完整验收标为待验。活动及归档覆盖已完整，关系及轮次仍部分覆盖，Orca 不可用。[统一脚本回放](../../../rules/project-runtime.md#companion-incremental-sync-acceptance)
+4. 本聊天原生在 14:37:29.148 记录含异步问题的消息条目，在 14:37:29.512 确认投递。14:39:47.421 的原生答复包含同一请求及编号。期间第 39、40 包的本聊天仍为进行中，请求引用为空，待输入角标均为 0。该请求持续跨越多个发包机会，现场判为漏报。用户观察到输入时卡片消失，落盘只能确认答复时点。当前版缺正确入包，待输入开闭及可见时延无可用配对，正常及断线两组 P95 待验。[待输入验收标准](../../../rules/project-runtime.md#companion-incremental-sync-acceptance)
+5. 监听于 14:51:59.876 到达 15 分钟上限并退出。末包为第 147 包，仍无完整首包。活动及归档覆盖分别为 1525/1525 和 75/75，关系为 1360/1362，轮次为 2715/2718。末包 Main 隐藏、Float 折叠。
+
+<a id="codex-async-question-rollout-261202"></a>
+
+### 异步 Question 落盘补证
+
+1. 原生桌面流与落盘读取共用答复解析。落盘收到带 `questions` 的原生消息条目时，按成员、Turn、消息 ID 和问题序号生成匿名实例，桌面流和落盘回读同一实例共用身份。投递确认和生成结束保留待答，匹配答复只解除对应问题。明确的轮次中断和确认的后继轮沿原有交互归约。阻塞式问答保留自己的开闭证据。[落盘读取](../../../../preload/codex/rollout-evidence.cjs) · [交互投影](../../../../preload/codex/desktop-request-projection.cjs)
+2. 回放本次原生样本，问题打开后生成待输入，投递确认后保持，匹配答复后解除。同一问题的迟到打开未复活已解除的实例。新增回归核到独立阻塞请求、同轮多个题目、错误轮次、短尾答复和 V7 角标转换。冷启动复用既有有界日志读取，已完成轮可以恢复仍待答的问题。[生命周期回归](../../../../scripts/check-companion-lifecycles.mjs) · [冷态分支回归](../../../../scripts/check-companion-native-unread.mjs)
+3. 北京时间 14:58:50.765 的 V7 候选通过 `closeout`。源码镜像、产物身份和构建输入一致。统一脚本复查时 uTools 仍实载 12:03 版。新候选的现场开闭与两窗同包可见时延待加载后验证。[新候选及实载对照](../../PROJECT_STATUS.md#codex-async-question-rollout-build-261202)
+
+<a id="codex-async-question-recheck-261202"></a>
+
+### 异步 Question 复核与优化
+
+1. 同一日志追加时，输入读取保留已确认的同轮请求身份。开卡记录移出有界尾部后，同轮明确的中断记录仍能关闭该请求。较早的中断、换轮、文件截短及文件换代分别有回归覆盖。[日志读取与身份约束](../../../../preload/codex/rollout-evidence.cjs)
+2. 冷启动与实时回读共用输入缓存。先读到 Plan 且尚未覆盖当前轮时，输入读取继续查有界尾部。模拟冷态从 256 KiB 扩到 4 MiB 后恢复了已完成轮的待答请求，重复读取直接复用缓存。冷态只查过异步问题时，后续仍可读取同轮的阻塞式请求。[冷态回归](../../../../scripts/check-companion-native-unread.mjs)
+3. 库存预读取得的请求变化会保留到正式发布入口。同一个日志样本回放时只解析一次、记录一次请求事件、发布一次任务更新。请求时延回执在发布之前采集。[发布回归](../../../../scripts/check-companion-lifecycles.mjs)
+4. 北京时间 15:17:04.557 的 V7 优化版通过 `closeout`，构建输入和 108 组镜像已核。15:17:23 复查仍实载 12:03 版。第 340 包未完整，Main 隐藏，Float 应用后折叠。优化版的真实开闭、同包可见和端到端时延待实载核验。[构建记录](../../PROJECT_STATUS.md#codex-async-question-recheck-build-261202)
+
+<a id="codex-async-question-recheck-live-261202"></a>
+
+### 优化版重载后现场复验
+
+1. 北京时间 15:31:24.746 完成新宿主握手。统一脚本核到实载与 15:17:04.557 的 V7 制品及成功回执完全匹配。15:32:22.433 至 15:32:29.397 的原生名单前后稳定。第 38 包的 8 条进行中按最新轮次逐条配对，角标名单和进行中分组一致。[构建与实载](../../PROJECT_STATUS.md#codex-async-question-recheck-build-261202)
+2. 真实异步 Question 于 15:33:22.330 打开，139 毫秒后进入第 41 包。本聊天转为待输入，包内角标由 0 到 1。同一成员、轮次和请求于 15:33:46.245 收到答复，178 毫秒后在第 51 包解除。本聊天恢复进行中，包内角标回到 0。监听至第 61 包，未见该请求再次打开。[开闭对账入口](../../../rules/project-runtime.md#companion-incremental-sync-acceptance)
+3. Main 第 1 代在第 41、51 包发布后分别于 32、35 毫秒收包。Float 第 3 代分别于 163、102 毫秒应用同包。脚本回执显示 Main 隐藏、Float 折叠。同包可见回执尚缺。用户现场确认插件展示正常。[同包展示口径](../../../rules/project-runtime.md#companion-task-count-acceptance)
+4. 统一回放确认开闭两个事件均按时，断线模式取得 2 条匹配样本，正常模式取得 0 条。两组样本量均未达到 20 条。监听结束时首个完整包仍待核，Codex 活动及归档名单覆盖完整，父子关系及轮次部分覆盖，Orca 不可用。
+
+<a id="native-registry-entry-diagnostics-261201"></a>
+
+## 12 月 1 日项目登记、任务状态与核心回归
+
+1. 项目登记的 SQLite 优先读取、旧版 JSON 回退和原子移除归入现有登记模块。此前预算最后匹配于 `ab439b5`，到 `c422f95` 已漂移。主检出入口由 19,523 行收至 19,386 行。预算按现行入口记录为 19,386 行、364 个 Codex 顶层函数和 210 个可变绑定，保留增长与缩减检查。[登记模块](../../../../preload/codex/native-registry.cjs#L261) · [入口预算](../../../../scripts/validate-preload-entry-budget.mjs#L32)
+2. 项目指纹测试在实际库存扫描起点更换登记，验证一次重试及第二次变化时拒收。登记读取、指纹校验、并发写前保护和旧版事务回滚共 12 项通过。CLI 诊断 31 项、Side 恢复 18 项及快捷入口 3 项通过。[登记回归](../../../../tests/platform/codexAppServerBridge.test.ts#L11780)
+3. Codex 子任务的来源字段缺失、结构不完整或未知时，保留所属会话已核实的来源身份。内部评审继续按精确 `guardian_review` 排除。手动标记仅参与根卡展示，底层归约保留原生相位。已完成未读角标仍要求当前轮次具有完成和未读证据。[来源裁定](../../../../preload/codex/subagent-discovery.cjs#L65) · [相位投影](../../../../preload/companion/task-kernel.cjs#L907)
+4. 导航和来源测试对齐当前宿主协议。过期拓扑删除与同 owner 中断两项守卫确认会拦截各自坏实现。已核验冷态读态共用查询及不同绑定的拒收，更新静态基线。Rollout 决策缓存回归纳入来源修复选测。此前 20/27 的巡检保留为修复前的结果。[未读冷查询](../../261105/codex-unread-linkage/task-card.md#cold-sqlite-unread-read-261201) · [验证映射](../../../knowledge/core-verification-map.json#L572)
+5. 15:08 同期只读样本中，Codex 近期名单有 2 条活动聊天，EyPc #138 的进行中计数为 2。uTools 实载仍对应 11 月 30 日 18:38 版。Main 隐藏、Float 折叠，当时任务包未完整，候选实载、双窗同包可见和待输入转出仍待现场核验。[候选及实载状态](../../PROJECT_STATUS.md#native-registry-entry-diagnostics-build-261201)
+6. 浮窗回归对照现行握手和四角锚点。贴边条拖动松手后保存原生回读得到的锚点，重开复用同一坐标。Windows 展开准备调用异常时记录请求编号和错误类型。浮窗和任务内核定向测试共 311 项通过。[原生锚点](../../../../preload/codex/float-bridge.cjs#L240) · [展开诊断](../../../../preload/codex/float-bridge.cjs#L1773)
+7. 任务恢复检查按实际用例名选取快捷键长按与浮窗收起共 18 项。收起覆盖双帧确认、窗口换代、重开及卸载后的旧回执，18 项均通过。[恢复检查映射](../../../knowledge/core-verification-map.json#L794)
+8. 主窗外观测试复用完整任务包夹具。部件提示由实际 Tooltip 渲染，用例核对悬浮、聚焦与离开后的变化。额度提示通过当前可访问文本验证。外观及编辑状态 33 项通过。[外观测试](../../../../tests/ui/codexAppearanceStudio.test.ts#L55)
+
 <a id="codex-native-project-registry-261130"></a>
 
 ## 11 月 30 日进行中任务漏计
 
 1. 北京时间 18:32:39，Codex 原生有三个独立运行根。EyPc #73 计入本聊天和「261130-CN_PMR-贵金属雷达全链迁移」，漏计「261130-PMR-WT-贵金属双域融合」。后者所属项目 `precious-metal-radar` 已登记在 `.codex-global-state.sqlite` 的 `settings.local-projects` 中。旧版只读 JSON 登记，发布任务包前将该运行根筛掉。
-2. 完整扫描与定向回读优先从原生 SQLite 只读查询登记字段，按数据库及 WAL 文件状态复用结果。旧版登记沿用 JSON，主文件缺失或无效时回退到 `.bak`。归档沿用项目指纹校验。SQLite 管理的项目改在 Codex 中移除。[登记读取](../../../../preload/codex/native-registry.cjs#L183) · [扫描接入](../../../../preload/index.js#L10966)
-3. 同组三条运行根回放时，旧登记入组两条，修复后入组三条。生命周期源码与随包均为 663 个检查点。本提交保持 107 组预加载镜像，不包含未纳入的完成通知模块。[回归](../../../../scripts/check-companion-lifecycles.mjs#L2889)
-4. 北京时间 18:38:09.712 的主检出整包为 `host-466015c89166113adaa4` / `renderer-007c7b14b36ac643242c`。18:41:27.494 用户重载后，V7 握手的 `--check-version` 为 match，四元组与该整包一致。该整包不是本提交树。18:43:46 新宿主 #27 的 active 为 2，Codex 近期名单 active 同为 2，即本聊天与「261130-CN_PMR-贵金属雷达全链迁移」。此前漏计的双域融合当时 idle，Main 隐藏。完整首包仍待证。这次抽查没有新的三条同时运行证据。本提交隔离 closeout 为 V7 / `host-60457523d106249d294e` / `renderer-3f204345d4482d2c3b77`，builtAt `2026-11-30T10:58:42.205Z`。[产物身份](../../PROJECT_STATUS.md#codex-native-project-registry-build-261130)
+2. 完整扫描与定向回读优先从原生 SQLite 只读查询登记字段，按数据库及 WAL 文件状态复用结果。旧版登记沿用 JSON，主文件缺失或无效时回退到 `.bak`。归档沿用项目指纹校验，SQLite 管理的项目在 Codex 中移除。[登记读取](../../../../preload/codex/native-registry.cjs#L180) · [扫描接入](../../../../preload/index.js#L12602)
+3. 用同组三条运行根回放生产归组逻辑，旧登记入组两条，修复后入组三条，分别归入 EyPc、CodeNote 和 precious-metal-radar。源码与随包生命周期校验通过，108 组预加载镜像一致。北京时间 18:38:09.712 的 V7 候选完成构建。[回归](../../../../scripts/check-companion-lifecycles.mjs#L3143) · [产物身份](../../PROJECT_STATUS.md#codex-native-project-registry-build-261130)
+4. 18:39:22 的只读回执仍对应 17:49 版。#88 的 Main 隐藏、Float 折叠，完整首包待核。加载候选后，以同一时点的原生运行根和 Main、Float 实际回执复核数量与分组。[同包验收](../../../rules/project-runtime.md#companion-task-count-acceptance)
 
 <a id="native-option-picker-261130"></a>
 
 ## 11 月 30 日原生选项请求识别
 
-1. Codex Desktop `26.1120.50957` 将 `item/tool/requestOptionPicker` 归为用户输入。EyPc 旧映射漏了原生方法名，导致含该请求的 v11 全量快照和增量被拒收。现由既有请求映射发布同一请求的待输入证据，沿用 V7 裁决、请求解除和未知请求恢复。[请求映射](../../../../preload/codex/desktop-request-projection.cjs#L803)
-2. 修复前回放复现拒收，修复后两种状态帧均可接收并投影为待输入。源码与随包的原生门禁各通过 54 个检查点。读态和完成通知改动未纳入本提交。北京时间 17:49:45.243 的候选曾完成构建并在 18:03:16.854 实载匹配。真实待输入出现和解除仍无匹配样本。[回归](../../../../scripts/check-companion-native-unread.mjs#L138) · [构建记录](../../PROJECT_STATUS.md#native-option-picker-build-261130)
+1. Codex Desktop `26.1120.50957` 将 `item/tool/requestOptionPicker` 归为用户输入。EyPc 旧映射漏了原生方法名，导致含该请求的 v11 全量快照和增量被拒收。现由既有请求映射发布同一请求的待输入证据，沿用 V7 裁决、请求解除和未知请求恢复。[请求映射](../../../../preload/codex/desktop-request-projection.cjs#L797)
+2. 修复前回放复现拒收，修复后两种状态帧均可接收并投影为待输入。源码与随包的原生门禁各通过 60 个检查点，状态模块与镜像一致。北京时间 17:49:45.243 的 V7 构建通过。[回归](../../../../scripts/check-companion-native-unread.mjs#L125) · [构建记录](../../PROJECT_STATUS.md#native-option-picker-build-261130)
+3. 首次构建后，uTools 实载回读为 11 月 28 日 17:13:22.688 版。原截图显示「Needs input」，该轮在首次回读前结束，历史回读里缺该请求的类型和解除原因。桌面同实例实时通道仍沿既有验收项取证。[实时通道](#shared-app-server-desktop-owner-261128)
 
 <a id="native-option-picker-live-261130"></a>
 
@@ -24,6 +115,118 @@
 2. #28 的两条进行中样本与原生轮次对应。其一于 18:08:00 完成，#35 的状态为完成未读，原生同轮读执一致。扩充抽样的 14 条完成轮有 13 条按时间配对。12 条同轮已读或未读回执均一致。一个子轮完成、一个子轮中断，均保留当前主轮进行中。110 条停态根中，93 条同时具备继续资格与派发许可。
 3. 持续监听仍未取得完整首包。活动名单 1502/1502，归档名单 75/75，父子关系 1288/1290，轮次 2618/2621。另有一个原生进行中根未按轮次配对。当前 Codex 为降级，Orca 原生未运行，Claude 和 Cursor 未启用。无活动原生待输入或审批样本，短请求出现和解除仍待实测。
 
+<a id="disconnected-machine-turn-rollover-261127"></a>
+
+## 11 月 27 日断线后机器子轮换轮
+
+1. **慢样本。** 北京时间 20:13:38.528，旧机器子轮真实中断。后继轮于 20:13:38.634 开始，定向请求于 20:13:38.926 发出，同轮结构化活动于 20:13:38.931 落盘。定向回读认出后继 Turn，返回的 `interrupted` 缺结束时间。文件回调可能在回读前消费新增字节。既有换轮复核只检查回读为 `inProgress` 的子轮，#114 保留旧轮中断，直到 #118 才纳入后继轮运行，开轮至发布约 51.6 秒。
+2. **修复。** 文件回调记住确实新增且带精确 Turn ID 的同轮活动。定向回读确认同一成员、父关系和 Turn 后，按原活动时间重判，结果可并入这次增量包。如果监听在活动写入后才建立，热态定向回读也可配对请求发出后落盘的同轮活动。已确认中断、失败、待答和当前原生状态仍有原裁决依据。异轮、换父、文件替换、过期和只有历史活动的样本均有回放。[换轮复核](../../../../preload/index.js#L12022) · [生命周期回放](../../../../scripts/check-companion-lifecycles.mjs#L3534)
+3. **实时订阅。** 本机 ChatGPT Desktop `26.1120.50957` 的 App Server 未开放可供 EyPc 接入的本地监听。旧 Desktop IPC socket 在握手前返回 `ECONNREFUSED`。管理型 App Server 的 Unix WebSocket 能连接并初始化，`thread/loaded/list` 为 0，本聊天为 `notLoaded`。官方推送针对同实例的已加载线程。现有管理型实例可用于历史回读，当前缺可代替旧 IPC 的桌面同实例推送。生命周期 Hooks 可作为特定事件的唤醒依据，覆盖范围仍需按事件核对。[官方 App Server 协议](https://learn.chatgpt.com/docs/app-server#track-thread-status-changes) · [官方 Hooks 事件](https://learn.chatgpt.com/docs/hooks)
+4. **构建。** 22:08:10.430，`closeout` 通过。源码、随包生命周期各通过 757 个检查点，决策缓存和统一脚本定向用例共 37 项通过。`public`、`dist` 和成功构建缓存一致，107 组预加载镜像逐字节一致。首次构建回执的结构化 Host 字段与磁盘标识不同，身份取磁盘和成功缓存的匹配回读。[候选身份](../../PROJECT_STATUS.md#disconnected-machine-turn-rollover-build-261127)
+5. **热态基线。** 统一脚本仍确认实载 19:21:56.621 版。65 秒监听覆盖 #228 至 #231，未新增可配对的正常或断线事件。#231 的 Main 第 1 代收到包后隐藏，Float 第 3 代在发布后 88 毫秒应用同包且仍折叠。统一脚本的两窗可见对照均待证。实载候选后按同一规则采集每组至少 20 条独立事件，核正常 P95 ≤ 2 秒、断线 P95 ≤ 5 秒及同包可见。冷启动延期。[统一脚本验收](../../../rules/project-runtime.md#companion-incremental-sync-acceptance)
+
+<a id="disconnected-machine-turn-rollover-live-261128"></a>
+
+### 11 月 28 日重载复验
+
+1. 北京时间 10:32:27.847，uTools 握手确认实载 11 月 27 日 22:08:10.430 构建的 V7，核心、Host、Renderer 和构建时间均 `match`。旧 Desktop IPC 端点仍在握手前返回 `ECONNREFUSED`。
+2. 同一个验收机器子成员受控中断于 10:39:18.257，后继轮于 10:39:18.274 开始，精确同轮活动于 18.583 落盘。定向请求和回包分别在 18.425、18.469，同一后继 Turn 的原生回读仍为缺结束时刻的 `interrupted`。#41 于 18.910 首次发布后继轮进行中，距开轮 636 毫秒。旧轮原生实有中断，17 毫秒后已有后继轮，未取得只呈现该旧轮中断的独立任务包。另以两条原生委派已关闭的机器子轮核对同轮起止，#47 的中断相位均通过静态对照。
+3. 统一脚本按精确成员和 Turn 配对，断线组匹配 #29、#32、#36、#41、#42 的五个开轮或结束事件，分别耗时 585、365、535、636、206 毫秒，无中间错包。断线组 5/20，样本 P95 为 636 毫秒，正式验收仍缺样本。正常组 0/20，缺可信实时订阅。冷启动未测。
+4. #47 的 Main 第 1 代发布后 34 毫秒收包，仍隐藏。Float 第 3 代在 105 毫秒应用同包，仍折叠。两窗缺同包可见回执。
+
+<a id="desktop-subscription-and-disconnected-p95-261128"></a>
+
+### 11 月 28 日断线热更新与桌面订阅复核
+
+1. **断线组达标。** 统一脚本复读 11 月 27 日 22:08:10.430 的 V7，实载 `match`。先监听同一宿主，再由现有机器子成员进行 11 轮无业务副作用的探针。北京时间 10:55:51.260 至 11:06:55.115 共取得 22 个原生开轮或完成事件。统一回放按成员、Turn、事件时连接模式和首个正确包匹配 21 条，P50 为 499 毫秒，P95 为 676 毫秒，最大 685 毫秒，低于 5 秒目标。有效样本无错包、回滚或超时。冷启动延期。[统一脚本验收](../../../rules/project-runtime.md#companion-incremental-sync-acceptance)
+2. **一条事件缺连接模式回执。** #83 在原生完成后 236 毫秒投出同轮完成。对应的两次断线模式回读分别在事件前 53 毫秒和事件后 440 毫秒，首个正确包前缺这次完成的模式回执，统一脚本留为待核。21 条有效样本中有 11 条开轮和 10 条完成，覆盖 #71 至 #111。
+3. **已定位当前桌面推送缺口。** 本机桌面版 `26.1120.50957` 自带 App Server 的标准输入、输出和错误输出均由桌面宿主通过私有 socket 对持有，未见可供 EyPc 接入的命名监听。旧 Desktop IPC 在握手前拒连，按当前安装包定位的临时目录候选也不存在。独立管理型 App Server 的 Unix WebSocket 握手成功，已加载会话为 0，主聊与验收子成员均为 `notLoaded`，在探针期间监听 55 秒收到 0 条目标推送。桌面连接器同时间可读取本主聊的 `active`。[官方传输与线程订阅](https://learn.chatgpt.com/docs/app-server#track-thread-status-changes)
+4. **候选为桌面与插件共享本地 App Server。** 当前安装包含启动时接入同一管理型控制 socket 的分支，受 `CODEX_APP_SERVER_USE_LOCAL_DAEMON` 等启动条件控制。当前桌面实际使用私有连接。共享实例须核桌面所属进程、目标加载状态以及同成员和 Turn 的实收推送。官方 App Server 可为运行中的线程接入新订阅，`thread/read` 提供当次快照。Hooks 可作为指定生命周期事件的补充唤醒。正常组保持 0/20，P95 待可用订阅。[管理型 App Server](https://github.com/openai/codex/blob/main/codex-rs/app-server-daemon/README.md) · [运行中线程订阅](https://github.com/openai/codex/blob/main/codex-rs/app-server/src/thread_state.rs) · [Hooks 事件](https://learn.chatgpt.com/docs/hooks)
+5. **双窗分开回执。** #106 的 Float 第 3 代有 17 行通过同包核对，覆盖相位、分组、图钉与可见继续资格，末行可见回执在发布后 192 毫秒。#115 的 Main 第 1 代通过三角标对照，进行中 1、待输入 0、完成未读 7，当包 Float 第 5 代缺可见行。两端可见包号不同，双窗同包可见待核。用户定为仅用统一脚本，窗口当前状态直接按回执登记。[窗口回执过程](../../../knowledge/computer-use/sessions/2026-11-28-v7-hot-update-visibility.md) · [展示验收](../../../rules/project-runtime.md#companion-task-count-acceptance)
+
+<a id="shared-app-server-desktop-owner-261128"></a>
+
+### 共享 App Server 同实例续查
+
+1. 本机 Desktop `26.1120.50957`（build `30866`）的内置 App Server 通过标准输入、输出和错误输出与桌面宿主通信，主聊和验收子轮的写锁文件均由该进程打开。管理型 App Server `0.169.0` 另持 Unix 控制端点。安装包的共享启动分支要求 `CODEX_APP_SERVER_USE_LOCAL_DAEMON=1` 且启动配置覆盖列表为空，当前桌面子进程带 `codex_app` 覆盖。同构建的上游报告于 11 月 26 日复现了启用该变量并完整重启后仍选择私有实例。[上游同版本复现](https://github.com/openai/codex/issues/41014) · [App Server 传输](https://learn.chatgpt.com/docs/app-server#protocol)
+2. 北京时间 11:19:57.885 至 11:20:57.887，同时监听管理型 socket 和统一实时脚本。原生子轮于 11:20:04.652 开始、11:20:20.019 完成。管理端点握手成功，`thread/loaded/list` 为 0，两个目标均为 `notLoaded`，目标推送为 0。统一脚本看见 #131 至 #135，目标成员有 6 条断线证据回执。两个已安装二进制生成的实验协议均无仅读订阅现有线程的 `thread/subscribe`，`thread/read` 仅回读数据。[App Server 订阅语义](https://learn.chatgpt.com/docs/app-server#threads)
+3. 正常组 0/20，P95 待同实例推送接入。EyPc 当前独立启动 stdio App Server，统一验收的正常模式还须有可信成员订阅回执。#137 的 Main 第 1 代收包后隐藏，Float 第 5 代应用后折叠，双窗同包可见待核。实载 V7 构建身份 `match`，冷启动延期。[正常模式判据](../../../../preload/index.js#L8971) · [EyPc App Server 入口](../../../../preload/index.js#L10028)
+
+<a id="codex-app-override-and-native-wait-261128"></a>
+
+### `codex_app` 启动覆盖与原生等待复查
+
+1. 11 月 28 日复查，官方 macOS arm64 稳定版更新源的最高版本 `26.1120.50957`（build `30866`）与本机实载一致。该版仍要求配置覆盖列表为空才接入共享 Daemon，实载桌面私有 stdio 实例带 `codex_app` 覆盖并持有两个目标会话的写锁。#41014 仍开放。11 月 24 日合入的 `6aaf2a86` 为已授权的 `codex_app` MCP 请求增加 Unix socket 路由和换 socket 后的连接重建。[官方更新源](https://persistent.oaistatic.com/codex-app-prod/appcast-26.1120.50957.xml) · [同构建复现](https://github.com/openai/codex/issues/41014) · [上游变更](https://github.com/openai/codex/pull/63497)
+2. 旧 Desktop IPC 再次拒连。托管 App Server `0.169.0` 的 Unix WebSocket 握手成功，已加载线程为 0，主聊和机器子成员均为 `notLoaded`，18 秒内收到 0 条目标推送。桌面内的 `wait_threads` 回读到验收子成员同轮完成。已安装的 `codex_app` 桥仅声明 MCP 工具能力，通过受信任的桌面管道返回调用结果，未发现 EyPc 可接入的持续订阅。`CODEX_APP_SERVER_WS_URL` 是启动时选路，已有上游报告切换后桌面工具连接失败。现有实例未切换。[App Server 线程接口](https://learn.chatgpt.com/docs/app-server#threads) · [WebSocket 启动路线复现](https://github.com/openai/codex/issues/47425)
+3. 北京时间 15:11 的统一脚本监听覆盖 #197 至 #198。#197 已核到验收子成员同轮完成。本段收到 26 条断线模式回执和 0 条正常模式回执，正常组仍为 0/20，P95 待证。15:16 的 `--check-transitions` 复核 #211，Main 第 1 代在发布后 17 毫秒收包且隐藏，Float 第 5 代在 91 毫秒应用且折叠。双窗同包可见待核。实载仍匹配 11 月 27 日 22:08:10.430 构建的 V7，冷启动延期。[统一脚本验收](../../../rules/project-runtime.md#companion-incremental-sync-acceptance)
+
+<a id="desktop-native-notify-probe-261128"></a>
+
+### 11 月 28 日同实例完成通知实测
+
+1. 先开原生事件监听与 EyPc 统一脚本，再复用已有验收机器子成员执行一轮无业务修改的探针。北京时间 17:00:34.991 原生完成，17:00:35.003 观察到持有该会话写锁的桌面 App Server 启动现有 `notify` 回调。`agent-turn-complete` 的 `thread-id` 和 `turn-id` 与原生完成事件精确匹配，观测相差 12 毫秒。预先持有游标的桌面 `wait_threads` 也因同一 Turn 完成返回。[官方完成通知](https://learn.chatgpt.com/docs/config-file/config-advanced#notifications)
+2. 已配置的通知链于 17:00:35.117 更新本机 `notify.signal`，文件监听于 35.179 收到变化。该文件只写入时间，可作为完成唤醒。可靠接入需在回调入口保留成员、Turn 与事件类型，并验证同实例来源。`notify` 的官方事件限于完成，开轮、待答、请求关闭和读态仍缺全状态推送覆盖。[官方全状态事件](https://learn.chatgpt.com/docs/app-server#events)
+3. 同一 V7 宿主的统一脚本在 #281 发布该轮运行，距开轮 558 毫秒。#282 发布同轮完成，距原生完成 257 毫秒。该样本的 EyPc 连接标记仍为断线，正常组 0/20，P95 待证。#282 的 Main 第 1 代 41 毫秒收包后隐藏，Float 第 5 代 152 毫秒应用后折叠，双窗同包可见待核。未改动 Codex 通知配置，冷启动延期。[统一脚本验收](../../../rules/project-runtime.md#companion-incremental-sync-acceptance)
+
+<a id="codex-completion-wake-261128"></a>
+
+### 11 月 28 日完成通知接入
+
+1. EyPc 从 `agent-turn-complete` 提取原生成员和 Turn ID，通过同一 Codex home 的本机鉴权端点合并重复回调并唤醒该成员的定向回读。V7 继续用原生证据裁决终态和读态。发送给宿主的载荷只含两个 ID 和环境摘要，统一脚本发布匿名引用。[完成转发器](../../../../preload/codex/completion-notify.cjs#L1) · [Host 接线](../../../../preload/index.js#L17089)
+2. 用户级 `notify` 已插入 EyPc 转发器。回读确认原 SkyComputerUse 外层和 TokenTracker 参数完整，其余 TOML 值与文件权限一致。隔离回放确认随包接收端收到原成员及 Turn，原回调在转发程序失败时仍收到原参数并返回原退出码。上游 `0.171.0-alpha.13` 源码的用户配置热重载保留原会话的 `notify` 配置。现场先选读取新配置后初始化的桌面会话，核同成员、同 Turn 的唤醒回执。[上游热重载](https://github.com/openai/codex/blob/rust-v0.171.0-alpha.13/codex-rs/core/src/session/mod.rs#L2490) · [统一脚本验收](../../../rules/project-runtime.md#codex-completion-notify-check)
+3. 本机桌面内置 CLI `0.171.0-alpha.13.2` 的实验协议包含 `turn/started`、`item/tool/requestUserInput`、`serverRequest/resolved` 和 `thread/readState/changed`。关闭 Question 时按 `requestId` 配对。读态变更可向同实例上已启用实验能力的客户端广播，清读时 `firstUnread` 为空，仍要对照已确认的完成轮与读执版本。当前桌面 App Server 使用私有 stdio，未开放 TCP 或命名 Unix 监听。生成的协议也没有只读 `thread/subscribe`。`UserPromptSubmit` 带会话和 Turn ID，可唤醒补读，开轮仍需原生轮次确认。Question 和读态的外部直推仍待同实例接入。[App Server 事件](https://learn.chatgpt.com/docs/app-server#events) · [Hooks 字段](https://learn.chatgpt.com/docs/hooks#userpromptsubmit) · [读态协议](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md#thread-read-state-experimental)
+4. 北京时间 17:13:22.688 的 V7 候选通过 `closeout`，108 组预加载文件与 `public`、`dist` 逐字节一致。统一脚本仍读到 11 月 27 日 22:08 版。35 秒监听覆盖 #345 至 #346，完成唤醒回执为 0。#346 的 Main 第 1 代收到后隐藏，Float 第 5 代应用后折叠。当前正常组仍为 0/20，P95 与双窗同包可见待核。本轮未测旧 IPC 和冷启动。[候选身份](../../PROJECT_STATUS.md#codex-completion-wake-build-261128)
+
+<a id="codex-completion-wake-reload-261128"></a>
+
+### 11 月 28 日 17:40 重载与接收端修复
+
+1. 北京时间 17:40:45.139，统一脚本确认 uTools 实载 17:13:22.688 版，构建身份 `match`。监听 170 秒覆盖 #18 至 #22，完成唤醒与正常订阅回执均为 0。原生会话索引尚无 17:22 通知配置变更后新建的记录；已加载会话的完成回调仍需按其加载时配置判断。[上游会话重载行为](https://github.com/openai/codex/blob/rust-v0.171.0-alpha.13/codex-rs/core/src/session/mod.rs#L2490)
+2. 向新宿主回放已完成的验收子轮，完成请求连接重置。对照探针收到未鉴权 `403`、空请求体 `400`，带 JSON 请求体的调用却在读入前卡住。浏览器式计时器回放复现了直接调用 `unref()` 的异常。收发超时改用 `node:timers`，原生命周期门禁覆盖浏览器式全局计时器。17:48:24.369 版通过构建，108 组镜像一致。等待实载后再验原生回调、同成员同 Turn 的定向回读和首个正确完成包。[接收端](../../../../preload/codex/completion-notify.cjs#L8) · [回归检查](../../../../scripts/check-companion-lifecycles.mjs#L52) · [修复候选](../../PROJECT_STATUS.md#codex-completion-wake-receiver-build-261128)
+3. #32 的 Main 第 1 代在发包后 21 毫秒收包，57 毫秒回报隐藏。Float 第 3 代在 75 毫秒应用同包且折叠。双窗可见仍待核。当前桌面 App Server 仍使用私有 stdio，同实例监听缺失。官方 IDE 同步和远程控制资料未提供 EyPc 可加入当前 App Server 的端点。正常组 0/20，P95 待可信订阅接通。[官方 IDE 同步](https://learn.chatgpt.com/docs/developer-settings#ide-extension-sync) · [同实例接入上游问题](https://github.com/openai/codex/issues/40134) · [统一脚本验收](../../../rules/project-runtime.md#companion-incremental-sync-acceptance)
+
+<a id="desktop-read-parity-and-warm-latency-261127"></a>
+
+## 11 月 27 日原生读态与稳定运行时延
+
+1. 以状态准确性和稳定运行时延作为当前验收重点。冷启动耗时单列。18:53 重载后的少量根卡随后恢复，工作树项目漏收及读态翻转各自追到来源。
+2. ADE 样本的 App Server 读执将主轮最新完成标成未读，当前账户绑定的本机 Desktop 未读集合无该成员。两路初始证据不同，定向路径先用 App Server，完整投影随后采用 Desktop 已读。定向入组现在先复用可信 Desktop 读态。初始读取共用一次在途查询，热态走已有缓存和监听。Desktop 读态不可用时，可用同成员、同完成 Turn、同来源和同绑定的 App Server 读执。库存替换活动记录时会沿用符合条件的读执。[定向准入](../../../../preload/index.js#L12680) · [读态读取](../../../../preload/codex/desktop-unread-evidence.cjs#L53)
+3. `task_complete` 是 Codex 的轮次结束事件。ADE 机器子轮的同轮结束事件含 `error`，原生委派仍开放。主轮完成、该子轮失败和继续按钮禁用各有依据。断线回退保留结束事件明确的失败，以及同轮之前已确认的终态错误。普通完成、重试、无关请求错误和异轮错误各有回放。[轮次回退](../../../../preload/codex/rollout-runtime-state.cjs#L165)
+4. 北京时间 19:12:42 至 19:21:42，实载 18:39:32.286 的同一宿主给出 438 次定向补读实发，99 次超过 1 秒，P95 为 1.158 秒，最大 2.021 秒。抽样分段里的唤醒到索引开始 P95 为 1.050 秒，配对超限样本从索引回执到实发 P95 为 26 毫秒。新版包含 80 毫秒 Node 定时合并，仍需实载复验。Desktop IPC 继续拒连，本段取得 7 条断线模式事件回执，端到端独立样本数量与正常组覆盖仍缺。[统一验收标准](../../../rules/project-runtime.md#companion-incremental-sync-acceptance)
+5. #124 的 Main 第 1 代收包后隐藏，Float 第 3 代应用后折叠。19:21:56.621 版通过前置 `closeout`，源码、`public` 与 `dist` 的 107 组预加载镜像相同。新版实载、具体样本的正确首包以及两窗同包可见继续使用统一实时脚本核对。[构建身份](../../PROJECT_STATUS.md#desktop-read-parity-build-261127)
+
+<a id="worktree-reload-parity-261127"></a>
+
+## 11 月 27 日重载后的工作树归属与热更新
+
+1. 北京时间 18:53:05.956，uTools 握手实载 18:39:32.286 版。两次库存投影遇到父子关系变化，#18 只有 17 个根。18:55:12.961 的 #24 恢复到 1,322 个根，仍有两条关系、两条轮次待核。活动与归档名单均复用此前读取。此前在库存读取途中跳过的一次补查占用了 120 秒间隔。现在只有实际启动补查才计算间隔。
+2. #24 的微信迁移在进行中，文档总览已完成且未读。两者与原生轮次及读执一致。数据库命令行优化仍然漏收，主轮于 18:58:55.967 完成后，#34 依然找不到该轮。原生根和四个子成员都在，根的当前目录是 Codex 工作树，启动时的项目目录仍在该会话的 `session_meta`。缺少当前项目归属时，定向和完整投影核对会话 ID 与根角色，从其活跃 rollout 首行恢复原项目。当前原生项目归属优先。原生样本回放恢复了一个根和四个子成员。[原生工作树归属](../../../../preload/codex/native-state-paths.cjs#L69)
+3. 18:55:13 至 19:00:23，稳定宿主的 141 次定向补读有 30 次实发等待超过 1 秒，P95 为 1.114 秒。30 次都来自 WAL 索引唤醒。唤醒到 SQL 开始的 P95 为 1.023 秒，索引返回至实发的 P95 为 27 毫秒。用 Node 定时器执行原 80 毫秒合并窗口，时间从首次唤醒起算。读取中又有变化时追加同代补读。[索引唤醒](../../../../preload/index.js#L8883)
+4. Desktop IPC 仍拒连。微信迁移新子轮于 18:57:25.825 开始，#28 于 18:57:26.396 接纳，相差 571 毫秒。有一个配对时延样本。定向实发统计独立于端到端两组 P95。#34 的 Main 收到同包后隐藏，Float 应用同包后折叠。重载后的准确性和稳定运行的时效性优先，冷启动速度延期评估。[统一验收标准](../../../rules/project-runtime.md#companion-incremental-sync-acceptance)
+5. 19:02:23.930 的候选通过 `closeout`，107 组预加载镜像一致。生命周期 695 个检查点和原生未读 54 个检查点通过。新版实载、数据库任务的真实入组与终态、双窗可见及热更新 P95 待脚本复验。[构建身份](../../PROJECT_STATUS.md#worktree-reload-parity-build-261127)
+
+<a id="worktree-side-admission-261127"></a>
+
+## 11 月 27 日切换工作目录后的子轮入组
+
+1. 北京时间 18:20:54.014，合同报价样本的机器子轮开轮。宿主已收到文件和 SQLite 索引唤醒，定向补读多次未准入。后台库存重投影于 18:22:40.096 才把该子轮交给 V7，距开轮 106.082 秒。活动与归档名单都复用了在途结果。主轮 18:22:54.799 完成，#82 在 751 毫秒后发布主轮完成、整组进行中。18:24 的 Float 第 3 代可见行与 #86、#87 一致。最后一条子轮于 18:26:03.274 完成，#106 在 165 毫秒后发布整组完成未读。
+2. 原生元数据确认主轮开始时切换到登记项目根之外的工作目录，子轮继承该目录。回读仍能拿到正确的机器子轮父 ID。把这组成员元数据交给旧版项目准入时，主轮的新目录无法识别项目，已有根卡的归属未参与裁决，子轮因此进不了该组。以原工作目录回放可通过。
+3. 定向补读和库存重投影复用同一来源内已核实的根项目，子轮沿核实后的父链继承。当前原生归属优先，来源切换、未核实的新根、父子关系和归档仍经原有检查。以本次原生元数据回放，新代码能把子轮归入原根。已有门禁补验定向首包、显式归属和来源换代。[项目准入](../../../../preload/index.js#L12198)
+4. 待输入的日志回退改为按当前 Turn 核对，缓存随 Turn 换代。迟到的旧提问、答复及终态无法改变当前轮的待输入状态。生命周期 680 个检查点、原生未读 54 个检查点及待输入缓存 6 个用例通过。[待输入回退](../../../../preload/codex/rollout-evidence.cjs)
+5. 旧宿主后来于 18:36:26.476 开新主轮，#162 在 415 毫秒后发布进行中，已完成的旧子轮保留终态。#172 的 Main 收到同包后隐藏，Float 应用同包。18:39:32.286 的 V7 候选通过前置构建。新版实载、新子轮首次入组、Question 转态和双端同包可见仍需现场回执。正常及断线热更新仍按每组至少 20 条独立事件核 P95。[构建身份](../../PROJECT_STATUS.md#worktree-side-admission-build-261127) · [实时验收](../../../rules/project-runtime.md#companion-incremental-sync-acceptance)
+
+<a id="targeted-completion-unread-261127"></a>
+
+## 11 月 27 日完成未读与终态延迟
+
+1. 北京时间 15:11:25.154，uTools 握手加载 10:40:56.797 生成的 V7。统一脚本返回 `same-content`，Host 和 Renderer 与 11 月 26 日 20:12:37.439 候选一致。原候选的完整产物摘要经复核可复用。
+2. 批量开票样本主轮于 15:09:04.367 完成，15:12 原生侧栏有未读。V7 在 15:11:26.305 发布 #2，主轮完成、读态未核。Float 第 3 代曾在 #16 显示该完成行。15:13:30.807 的 #25 已取得未读但根相位短暂为未知，#26 于 15:13:31.247 首次同时发布完成与未读，比 #2 晚 124.942 秒。#65 的任务包和两份原生持久读态在同一完成轮上一致。
+3. 定向读取已拿到主轮终态，旧入口仍把空读态交给首个任务包。本轮在同一批定向请求内并行窄查未归档人工根的原生读执。只采纳归属当前来源与同一完成 Turn 的读执，Desktop 已有可信读态继续优先。
+4. 同一任务于 15:25:45.789 收到全局快捷键派发，#83 于 836 毫秒后将原完成轮投影为已读，972 毫秒收到该轮的原生清读确认。新轮于 15:25:55.080 开始，15:33:02.915 完成。57 毫秒后取到终态，裁决仍保留进行中。15:39:21 的 #119 仍显示该轮进行中。日志回退使用库存的秒级起点并沿用了日志的毫秒精度。按原时间回放，旧版拒收同一 Turn 的完成。新版随时间携带来源精度，保留较精确的起点并接纳终态。真实的旧轮仍受轮次和来源代次约束。
+5. CT 的原生 20 个成员中，5 条符合已关闭且超过 48 小时的历史过滤。#110 的其余 15 个成员均与原生轮次配对，含人工 Side、两条此前关注的机器终态和已完成主轮。目标模型路由与旧 Plan 的原生完成轮对上，当前主轮完成且 `planReady=false`。Question 的原生后继轮已确认，当前无待输入样本。
+6. #112 有 0 条未知根和 114 条待继续。92 条开放按钮且可派发，22 条禁用，两种资格逐条一致。13 条无暂停 Goal 的已完成主轮仍归入待继续，其中一条由三条早于主轮的旧中断 Side 造成。Main 第 1 代收到 #112 后隐藏，Float 第 3 代应用同包后折叠。
+7. Desktop IPC 拒连。两段监听未取得可用于 P95 的独立样本，正常和断线热更新仍待取样。第二段记录 140 次定向实发回执，34 次超过 1 秒，实发等待 P95 为 1.124 秒。冷启动按本轮范围延期。
+8. 15:39:07.159 版通过 `closeout`，107 组预加载资源与源码一致。生命周期 665 个检查点、原生未读 54 项和定向 SQLite 用例通过。实载仍为 10:40:56 版。[新版身份](../../PROJECT_STATUS.md#targeted-completion-unread-build-261127)
 
 <a id="v7-hot-sync-architecture-261126"></a>
 
@@ -276,7 +479,7 @@
 
 ## 当前进度
 
-2026-11-30 的进行中任务漏计修复已通过实样回放。18:38 整包已于 18:41 实载匹配，完整首包仍待证。本提交树的构建身份另记。[漏计修复](#codex-native-project-registry-261130)
+2026-11-30 的进行中任务漏计修复已通过实样回放与构建，新包实载及同包可见待核。[漏计修复](#codex-native-project-registry-261130)
 
 2026-11-23 续接状态架构重构。范围包括 Codex 原生证据、主子状态裁决、多来源故障隔离，以及消费同包状态的快捷缓存、通用循环和专用轮次。按下列批次记录源码、构建、实载和手测结果。[状态与导航实施约定](v7-state-redesign-plan.md#state-navigation-refactor-261123)
 

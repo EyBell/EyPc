@@ -95,16 +95,13 @@ describe('Desktop planImplementation Item lifecycle', () => {
         if (!states.has(member)) states.set(member, { resolvedRequestSequences: new Map(), requestHistory: [] })
         return states.get(member)
       },
-      recordInteractionTerminalOnShadow(current: any, value: any, interactionState: string, resolutionSequence: number) {
-        Object.assign(value, { interactionState, resolutionSequence })
-        current.interactionTerminals = [...(current.interactionTerminals || []).filter((old: any) => old.interactionRef !== value.interactionRef), { ...value }]
-      },
       recordWaitingResolutionOnShadow() {},
       resolveWaitingRequestObservations(member: string, values: any[], sequence: number, current: any) {
         return projection.codexDesktopResolveWaitingRequestObservations(bridge, member, values, sequence, current, 400, codexWaitingEvidenceVisible)
       }
     }
     function accept(member: string, current: any, previous: any) {
+      projection.codexDesktopBindRequestScope(bridge, member, current, previous, profile.ownerClientId)
       projection.codexDesktopRetainCausallyOpenRequests(current, previous, false, bridge, member)
       const removed = projection.codexDesktopRemovedWaitingRequests(previous?.requests, current.requests)
       bridge.resolveWaitingRequestObservations(member, removed, 0, current)
@@ -144,8 +141,8 @@ describe('Desktop planImplementation Item lifecycle', () => {
     const first = snapshot(fields([], [input, approval]))
     patch([{ op: 'add', path: [...prefix, 'items', 0], value: item() }])
     const opened = evidence().find((value: any) => value.kind === 'plan-implementation')
-    expect(opened).toMatchObject({ state: 'opened', exact: true, turnEpoch: 100,
-      interactionRef: projection.codexDesktopRequestCorrelation(request()) })
+    expect(opened).toMatchObject({ state: 'opened', exact: true, turnEpoch: 100, interactionRef: expect.stringMatching(/^[a-f0-9]{32}$/) })
+    expect(opened.interactionRef).not.toBe(projection.codexDesktopRequestCorrelation(request()))
     const [itemOnly] = projection.codexDesktopOpenPlanItemRequests(first, bridge)
     expect(itemOnly).toMatchObject({ planTurnRef: projection.codexDesktopRequestCorrelation({ id: turnId }), observedSequence: opened.sequence })
     itemOnly.interactionState = 'cancelled'
@@ -306,7 +303,9 @@ describe('Desktop planImplementation Item lifecycle', () => {
       request(turnId, 'another-member'), { ...request(), params: { threadId: thread, turnId: 'different' } }]) {
       const { snapshot, evidence, bridge, projection } = replay()
       const state = snapshot({ turns: [turn([item(true)])], requests: [other] })
-      expect(evidence()).toEqual([expect.objectContaining({ state: 'opened' })])
+      const wrongMember = 'params' in other && other.params?.threadId !== thread
+      expect(evidence()).toEqual(wrongMember ? [] : [expect.objectContaining({ state: 'opened' })])
+      if (wrongMember) expect(state.requests[0].resolutionUnconfirmed).toBe(true)
       expect(state.requests[0].interactionState).toBeUndefined()
       expect(projection.codexDesktopOpenPlanItemRequests(state, bridge)).toEqual([])
     }
@@ -717,13 +716,13 @@ describe('Desktop finite thread source evidence', () => {
     const review = sourceSnapshot(shadow, 'guardian_review')
     review.ownerClientId = 'previous-owner'
     expect(review.threadSourceKind).toBe('guardian_review')
-    expect(sourceSnapshot(shadow, 'vscode', review).threadSourceKind).toBe('other')
+    expect(sourceSnapshot(shadow, 'vscode', review).threadSourceKind).toBe('human')
     expect(sourceSnapshot(shadow, undefined, review).threadSourceKind).toBe('unknown')
     expect(sourceSnapshot(shadow, {}, review).threadSourceKind).toBe('unknown')
-    const ordinary = sourceSnapshot(shadow, { subAgent: { other: 'private-fixture-source' } }, review)
-    expect(ordinary.threadSourceKind).toBe('other')
-    expect(ordinary).not.toHaveProperty('threadSource')
-    expect(JSON.stringify(ordinary)).not.toContain('private-fixture-source')
+    const machine = sourceSnapshot(shadow, { subAgent: { other: 'private-fixture-source' } }, review)
+    expect(machine.threadSourceKind).toBe('machine')
+    expect(machine).not.toHaveProperty('threadSource')
+    expect(JSON.stringify(machine)).not.toContain('private-fixture-source')
   })
 
   it('accepts late exact source patches and clears the shadow classification on replacement or removal', () => {
@@ -732,7 +731,7 @@ describe('Desktop finite thread source evidence', () => {
     expect(shadow.codexApplyDesktopShadowPatch(state, { op: 'add', path: ['threadSource'], value: 'guardian_review' })).toBe(true)
     expect(state.threadSourceKind).toBe('guardian_review')
     expect(shadow.codexApplyDesktopShadowPatch(state, { op: 'replace', path: ['threadSource'], value: 'subagent' })).toBe(true)
-    expect(state.threadSourceKind).toBe('other')
+    expect(state.threadSourceKind).toBe('machine')
     expect(shadow.codexApplyDesktopShadowPatch(state, { op: 'replace', path: ['threadSource'], value: 'guardian_review' })).toBe(true)
     expect(shadow.codexApplyDesktopShadowPatch(state, { op: 'remove', path: ['threadSource'] })).toBe(true)
     expect(state.threadSourceKind).toBe('unknown')
@@ -986,11 +985,185 @@ describe('GPT async question evidence', () => {
   })
 
   it('does not retain answered async questions under the completed Plan exception', () => {
-    const { question, snapshot, projection } = harness()
+    const { question, reply, snapshot, projection } = harness()
     const previous = snapshot([question])
-    const current = snapshot([], previous)
+    const current = snapshot([reply], previous)
     expect(projection.codexDesktopRetainCausallyOpenRequests(current, previous, true)).toBe(false)
     expect(current.requests).toEqual([])
+  })
+
+  it('keeps a partial omission open and withholds the whole-member complete set', () => {
+    const { question, shadow, projection } = harness()
+    const opened = shadow.codexDesktopShadowFromSnapshot({ revision: 1, conversationState: {
+      threadRuntimeStatus: { type: 'active', activeFlags: [] }, requests: [],
+      turns: [{ turnId: 'turn', status: 'inProgress', items: [question] }]
+    } })
+    const native = projection.codexDesktopProjectedRequest({ method: 'item/tool/requestUserInput', id: 'native-block' }, 40)
+    const partial = shadow.codexDesktopShadowFromSnapshot({ revision: 2, conversationState: {
+      threadRuntimeStatus: { type: 'active', activeFlags: [] }, requests: [],
+      turns: [{ turnId: 'turn', status: 'inProgress', items: [], itemsView: 'partial' }]
+    } }, opened)
+    expect(opened.asyncQuestionCoverage).toBe('unverified')
+    expect(partial.asyncQuestionCoverage).toBe('partial')
+    expect(partial.requests.map((request: any) => request.observedSequence)).toEqual([opened.requests[0].observedSequence])
+    const unverified = shadow.codexDesktopShadowFromSnapshot({ revision: 3, conversationState: {
+      threadRuntimeStatus: { type: 'active', activeFlags: [] }, requests: []
+    } }, partial)
+    expect(unverified.asyncQuestionCoverage).toBe('unverified')
+    expect(unverified.requests.map((request: any) => request.observedSequence)).toEqual([opened.requests[0].observedSequence])
+    expect(projection.codexDesktopRemovedWaitingRequests(
+      [native, { ...opened.requests[0], asyncSettlement: undefined }], partial.requests)).toEqual([native])
+    const bridge = { shadows: new Map([['thread-1', partial]]), sideShadows: new Map() }
+    const evidence = projection.codexDesktopCompanionInteractionsForParent(
+      bridge, 'thread-1', { key: 'codex-fixture' }, () => 'side-ref', () => true)
+    expect(evidence.interactionSets).toEqual([])
+    expect(evidence.nativeRequestSets).toEqual([expect.objectContaining({ taskKey: 'codex-fixture', complete: true })])
+    expect(evidence.interactions).toEqual([expect.objectContaining({ state: 'opened', exact: true })])
+    expect(JSON.stringify(partial)).not.toContain('secret')
+  })
+
+  it('publishes an exact runtime flag closure while async history is partial', () => {
+    const { shadow, projection } = harness()
+    const waitingState = { runtimeWaitingSequences: {}, inputClearSequence: 0 }
+    const current = shadow.codexDesktopShadowFromSnapshot({ revision: 1, conversationState: {
+      threadRuntimeStatus: { type: 'active', activeFlags: ['waitingOnUserInput'] }, requests: [],
+      turns: [{ turnId: 'turn', status: 'inProgress', items: [], itemsView: 'partial' }]
+    } }, null, waitingState)
+    const bridge = { shadows: new Map([['thread-1', current]]), sideShadows: new Map() }
+    const evidence = () => projection.codexDesktopCompanionInteractionsForParent(
+      bridge, 'thread-1', { key: 'codex-fixture' }, () => 'side-ref', () => true)
+    const opened = evidence().interactions[0]
+    expect(opened).toMatchObject({ state: 'opened', kind: 'user-input' })
+    current.runtime.activeFlags = []
+    current.runtimeWaitingSequences = {}
+    waitingState.inputClearSequence = opened.sequence + 1
+    const closed = evidence()
+    expect(closed.interactionSets).toEqual([])
+    expect(closed.interactions).toEqual([expect.objectContaining({
+      interactionRef: opened.interactionRef, state: 'resolved', exact: true, sequence: waitingState.inputClearSequence
+    })])
+  })
+
+  it('answers a reused question ID only in its Turn and withholds conflicting member evidence', () => {
+    const { question, reply, shadow, projection } = harness()
+    const threadId = 'native-member'
+    const turn = (turnId: string, status: string, items: any[], member = threadId) => ({
+      turnId, status, items, itemsView: 'full', params: { threadId: member }
+    })
+    const sync = (revision: number, turns: any[], previous?: any) => shadow.codexDesktopShadowFromSnapshot({
+      revision, conversationState: { id: threadId, sideConversation: true,
+        threadRuntimeStatus: { type: 'idle', activeFlags: [] }, requests: [], turns }
+    }, previous, null, threadId)
+    const first = turn('first', 'inProgress', [question])
+    const second = turn('second', 'completed', [question])
+    const opened = sync(1, [first, second])
+    expect(opened.requests).toHaveLength(2)
+    const sequences = opened.requests.map((request: any) => request.observedSequence)
+    const replied = sync(2, [{ ...first, items: [question, reply] }, second], opened)
+    expect(replied.requests.map((request: any) => request.observedSequence)).toEqual([sequences[1]])
+    expect(projection.codexDesktopRemovedWaitingRequests(opened.requests, replied.requests, replied)
+      .map((request: any) => request.observedSequence)).toEqual([sequences[0]])
+    const conflicting = sync(3, [turn('second', 'completed', [reply], 'other-member')], replied)
+    expect(conflicting.asyncQuestionCoverage).toBe('partial')
+    expect(conflicting.asyncQuestionAnswers).toEqual([])
+    expect(conflicting.requests.map((request: any) => request.observedSequence)).toEqual([sequences[1]])
+  })
+
+  it('keeps an answer closure across a later turn and native patch without using the requests array', () => {
+    const { question, reply, shadow, projection } = harness()
+    const state = shadow.codexDesktopShadowFromSnapshot({ revision: 1, conversationState: {
+      threadRuntimeStatus: { type: 'active', activeFlags: [] }, requests: [],
+      turns: [{ turnId: 'turn', status: 'inProgress', items: [question] }]
+    } })
+    const detached = state.requests.map((request: any) => ({ ...request }))
+    expect(shadow.codexApplyDesktopShadowPatch(state, { op: 'add', path: ['turns', 0, 'items', 1], value: reply })).toBe(true)
+    expect(state.requests).toHaveLength(0)
+    expect(state.asyncQuestionClosures).toEqual([detached[0].observedSequence])
+    expect(shadow.codexApplyDesktopShadowPatch(state, { op: 'replace', path: ['turns', 0, 'status'], value: 'completed' })).toBe(true)
+    expect(shadow.codexApplyDesktopShadowPatch(state, { op: 'add', path: ['requests', 0], value: {
+      method: 'item/fileChange/requestApproval', id: 'native-approval' } })).toBe(true)
+    expect(state.requests.map((request: any) => projection.codexDesktopRequestKind(request))).toEqual(['approval'])
+    expect(state.asyncQuestionClosures).toEqual([detached[0].observedSequence])
+    expect(Object.hasOwn(state.requests, 'asyncQuestionClosures')).toBe(false)
+    expect(projection.codexDesktopRemovedWaitingRequests(detached, state.requests, state)).toEqual(detached)
+    expect(state.asyncQuestionClosures).toEqual([])
+  })
+
+  it('merges a shorter live answer and new question by anonymous item identity', () => {
+    const { question, reply, shadow, projection } = harness()
+    const newer = { type: 'agentMessage', id: 'second-question', questions: [{}] }
+    const history = { kind: 'canonical', history: {
+      islands: [{ newerBoundary: { status: 'exhausted' }, entries: [{ value: 'turn:turn' }] }],
+      entitiesByKey: { 'turn:turn': { turnId: 'turn', status: 'inProgress', items: [
+        question, { type: 'agentMessage', id: 'filler-a' }, { type: 'agentMessage', id: 'filler-b' }] } } } }
+    const opened = shadow.codexDesktopShadowFromSnapshot({ revision: 1, conversationState: {
+      threadRuntimeStatus: { type: 'active', activeFlags: [] }, requests: [], turns: [], turnHistory: history } })
+    const merged = shadow.codexDesktopShadowFromSnapshot({ revision: 2, conversationState: {
+      threadRuntimeStatus: { type: 'active', activeFlags: [] }, requests: [],
+      turns: [{ turnId: 'turn', status: 'inProgress', items: [reply, newer] }], turnHistory: history } }, opened)
+    expect(merged.asyncQuestionCoverage).toBe('unverified')
+    expect(merged.requests).toHaveLength(1)
+    expect(merged.requests[0].observedSequence).not.toBe(opened.requests[0].observedSequence)
+    expect(merged.asyncQuestionClosures).toEqual([opened.requests[0].observedSequence])
+    expect(projection.codexDesktopRemovedWaitingRequests(
+      opened.requests.map((request: any) => ({ ...request })), merged.requests, merged)).toHaveLength(1)
+    const bridge = { shadows: new Map([['thread-1', merged]]), sideShadows: new Map() }
+    expect(projection.codexDesktopCompanionInteractionsForParent(
+      bridge, 'thread-1', { key: 'codex-fixture' }, () => 'side-ref', () => true).interactionSets).toEqual([])
+  })
+
+  it('publishes a complete interaction set only for a full async view', () => {
+    const { question, shadow, projection } = harness()
+    const full = shadow.codexDesktopShadowFromSnapshot({ revision: 1, conversationState: {
+      threadRuntimeStatus: { type: 'active', activeFlags: [] }, requests: [ {
+        method: 'item/tool/requestUserInput', id: 'native-block' }],
+      turns: [{ turnId: 'turn', status: 'inProgress', items: [question], itemsView: 'full' }] } })
+    expect(full.asyncQuestionCoverage).toBe('complete')
+    const bridge = { shadows: new Map([['thread-1', full]]), sideShadows: new Map() }
+    const evidence = projection.codexDesktopCompanionInteractionsForParent(
+      bridge, 'thread-1', { key: 'codex-fixture' }, () => 'side-ref', () => true)
+    expect(evidence.interactionSets).toEqual([expect.objectContaining({ taskKey: 'codex-fixture', complete: true })])
+    expect(evidence.interactions.map((value: any) => value.kind).sort()).toEqual(['user-input', 'user-input'])
+  })
+
+  it('resolves only a rollout question that is already open when the desktop answer matches', () => {
+    const { reply, shadow, projection } = harness()
+    const threadId = 'member-1'
+    const answered = shadow.codexDesktopShadowFromSnapshot({ revision: 1, conversationState: {
+      threadRuntimeStatus: { type: 'idle', activeFlags: [] }, requests: [],
+      turns: [{ turnId: 'turn', status: 'completed', items: [reply] }] } })
+    const turnRef = projection.codexDesktopRequestCorrelation({ id: 'turn' })
+    const edges = projection.codexDesktopRolloutQuestionEvidence(threadId, [
+      { turnId: 'turn', callId: 'secret-id', slot: 0, state: 'opened' },
+      { turnId: 'turn', callId: 'second-question', slot: 0, state: 'opened' }
+    ], turnRef)
+    const answers = projection.codexDesktopAsyncQuestionAnswers(threadId, answered)
+    expect(answers).toEqual([expect.objectContaining({ turnRef, requestRef: edges[0].requestRef })])
+    const member = { taskKey: 'codex-a', branchRef: 'root', turnRef, turnEpoch: 100 }
+    const project = (fields: any) => projection.codexDesktopProjectFallbackInteractions({
+      parentTaskKey: 'codex-a', members: [{ ...member, ...fields }] }).interactions
+    expect(project({ desktopQuestionAnswers: answers })).toEqual([])
+    const openedOnly = harness().projection
+    const openedEdges = openedOnly.codexDesktopRolloutQuestionEvidence(threadId, [
+      { turnId: 'turn', callId: 'secret-id', slot: 0, state: 'opened' }
+    ], openedOnly.codexDesktopRequestCorrelation({ id: 'turn' }))
+    expect(openedOnly.codexDesktopProjectFallbackInteractions({
+      parentTaskKey: 'codex-a', members: [{ ...member, turnRef: openedEdges[0].turnRef, rolloutQuestionEdges: openedEdges }]
+    }).interactions).toEqual([expect.objectContaining({ state: 'opened', exact: true, interactionRef: openedEdges[0].requestRef })])
+    const resolved = project({ rolloutQuestionEdges: edges, desktopQuestionAnswers: answers })
+    expect(resolved).toEqual([
+      expect.objectContaining({ state: 'resolved', exact: true, authority: 'provider-live', interactionRef: edges[0].requestRef }),
+      expect.objectContaining({ state: 'opened', exact: true, interactionRef: edges[1].requestRef })
+    ])
+    const conflicted = harness().projection
+    const conflictEdges = conflicted.codexDesktopRolloutQuestionEvidence(threadId, [
+      { turnId: 'turn', callId: 'secret-id', slot: 0, state: 'opened' }
+    ], conflicted.codexDesktopRequestCorrelation({ id: 'turn' }))
+    expect(conflicted.codexDesktopProjectFallbackInteractions({
+      parentTaskKey: 'codex-a', members: [{ ...member, turnRef: conflictEdges[0].turnRef, rolloutQuestionEdges: conflictEdges,
+        desktopQuestionAnswers: [{ requestRef: conflictEdges[0].requestRef, turnRef: 'different-turn' }] }]
+    }).interactions).toEqual([expect.objectContaining({ state: 'opened', interactionRef: conflictEdges[0].requestRef })])
+    expect(JSON.stringify(answered)).not.toContain('secret')
   })
 })
 
@@ -1170,12 +1343,12 @@ describe('native ephemeral Side evidence', () => {
 
   it.each(['completed', 'interrupted', 'failed'])('admits owner canonical %s with a complete latest boundary', (status) => {
     expect(decision(terminalShadow({ currentCanonicalTurn: { turnRef: 'turn-ref', status, startedAt: 100 } }))).toEqual({
-      turn: { status, startedAt: 100 }, duplicate: false, reason: 'owner-canonical-terminal'
+      turn: { turnRef: 'turn-ref', status, startedAt: 100 }, duplicate: false, reason: 'owner-canonical-terminal'
     })
   })
 
   it.each([
-    { ephemeral: undefined }, { ephemeral: false }, { sideConversation: false },
+    { ephemeral: undefined }, { sideConversation: false },
     { ownerClientId: '' }, { ownerDisconnectedAt: 110 }, { revision: -1 },
     { canonicalLatestComplete: false }, { currentCanonicalTurn: { turnRef: 'x', status: 'completed', startedAt: 0 } },
     { runtime: { type: 'active', activeFlags: [] } }, { requests: [{ type: 'approval' }] },
@@ -1183,6 +1356,13 @@ describe('native ephemeral Side evidence', () => {
     { asyncTurns: [{ turnRef: 'newer', status: 'completed', startedAt: 110 }] }
   ])('does not settle incomplete or active evidence %j', (extra) => {
     expect(decision(terminalShadow(extra)).turn).toBeUndefined()
+  })
+
+  it('admits an ordinary completed side when ephemeral is explicitly false', () => {
+    expect(decision(terminalShadow({ ephemeral: false }))).toEqual({
+      turn: { turnRef: 'turn-ref', status: 'completed', startedAt: 100 },
+      duplicate: false, reason: 'owner-canonical-terminal'
+    })
   })
 
   it('rejects older canonical, branch and terminal epochs and exact same-turn activity', () => {
@@ -1204,7 +1384,7 @@ describe('native ephemeral Side evidence', () => {
   })
 
   it('marks repeated terminal snapshots duplicate and refuses newer active evidence', () => {
-    const terminal = { lastTurnStatus: 'completed', turnStartedAt: 100, terminalEvidenceSequence: 20 }
+    const terminal = { turnRef: 'turn-ref', lastTurnStatus: 'completed', turnStartedAt: 100, terminalEvidenceSequence: 20 }
     expect(decision(terminalShadow(), { terminal, branchLiveSequence: 10 }).duplicate).toBe(true)
     expect(decision(terminalShadow(), { terminal, branchLiveSequence: 21 }).reason).toBe('newer-active-evidence')
   })

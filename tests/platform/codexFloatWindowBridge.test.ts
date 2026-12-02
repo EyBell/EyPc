@@ -19,6 +19,35 @@ interface Rect {
   height: number
 }
 
+const floatBridgeSentByIpc = new WeakMap<Map<string, (...args: unknown[]) => void>, Array<{ channel: string; payload: any }>>()
+
+interface FloatProtocolState {
+  presentationId?: number
+  windowGeneration?: number
+  transition?: { id?: number; phase?: string }
+}
+
+function latestFloatProtocolState(ipcHandlers: Map<string, (...args: unknown[]) => void>) {
+  return floatBridgeSentByIpc.get(ipcHandlers)?.filter((item) => item.channel === 'eypc-float:state').at(-1)?.payload as FloatProtocolState | undefined
+}
+
+function acknowledgeFloatPresentation(ipcHandlers: Map<string, (...args: unknown[]) => void>) {
+  const state = latestFloatProtocolState(ipcHandlers)
+  const presentationId = state?.presentationId
+  const windowGeneration = state?.windowGeneration
+  if (!Number.isInteger(presentationId) || !Number.isInteger(windowGeneration)) return
+  ipcHandlers.get('eypc-float:presentation-ready')?.({}, { id: presentationId, windowGeneration })
+}
+
+function acknowledgeFloatTransition(ipcHandlers: Map<string, (...args: unknown[]) => void>) {
+  const state = latestFloatProtocolState(ipcHandlers)
+  const transition = state?.transition
+  const windowGeneration = state?.windowGeneration
+  if (!transition || (transition.phase !== 'expanding' && transition.phase !== 'collapsing')) return
+  if (!Number.isInteger(transition.id) || !Number.isInteger(windowGeneration)) return
+  ipcHandlers.get('eypc-float:transition-ready')?.({}, { id: transition.id, windowGeneration })
+}
+
 const TEST_RUNTIME_IDENTITY = {
   revision: 'runtime-identity-v2',
   artifactState: 'artifact-ready',
@@ -290,6 +319,7 @@ function loadPreloadHarness(options: { minimumY?: number; leftoverWindows?: Arra
   const preload = readFileSync(resolve(process.cwd(), 'preload/index.js'), 'utf8')
   const ipcHandlers = new Map<string, (...args: unknown[]) => void>()
   const sent: Array<{ channel: string; payload: unknown }> = []
+  floatBridgeSentByIpc.set(ipcHandlers, sent)
   const windowLoadedCallbacks: Array<() => void> = []
   const pluginOutListeners: Array<(isKill: boolean) => void> = []
   const pluginEnterListeners: Array<(action: { code?: string } | null) => void> = []
@@ -490,8 +520,9 @@ function loadFloatRendererPreloadHarness(platform = 'darwin', renderOptions: { x
   }
 }
 
-function setExpansion(ipcHandlers: Map<string, (...args: unknown[]) => void>, expanded: boolean, pinned = false) {
+function setExpansion(ipcHandlers: Map<string, (...args: unknown[]) => void>, expanded: boolean, pinned = false, acknowledge = true) {
   ipcHandlers.get('eypc-float:expansion')?.({}, { expanded, pinned: expanded && pinned })
+  if (acknowledge) acknowledgeFloatTransition(ipcHandlers)
 }
 
 describe('Codex float preload sizing', () => {
@@ -519,17 +550,24 @@ describe('Codex float preload sizing', () => {
     expect(sent.at(-2)?.payload).not.toHaveProperty('taskSnapshot')
     expect(sent.filter((item) => item.channel === 'eypc-float:task-package')).toHaveLength(taskSendsBeforeQuota)
 
-    taskKernel.publishEvidence(companionDraft(2, { phase: 'waiting-input' }))
+    const waiting = companionDraft(2, { phase: 'waiting-input' })
+    taskKernel.publishEvidence(waiting)
     const taskFrames = () => sent.filter((item) => item.channel === 'eypc-float:task-package')
     expect(taskFrames()).toHaveLength(1)
     expect(taskFrames()[0].payload).toMatchObject({ sentRevision: 2, taskSnapshot: { packageRevision: 2 } })
 
-    taskKernel.publishEvidence(companionDraft(3, {
+    const repeated = companionDraft(3, {
       phase: 'waiting-input',
       revisionAt: 10_002,
       statusEnteredAt: 10_002,
       lastQuestionAt: 10_002
-    }))
+    })
+    const original = waiting.evidenceBatches.codex
+    const repeatedBatch = repeated.evidenceBatches.codex
+    repeatedBatch.nodes[0].activity = original.nodes[0].activity
+    repeatedBatch.interactions = original.interactions
+    repeatedBatch.interactionSets = original.interactionSets
+    taskKernel.publishEvidence(repeated)
     expect(taskFrames()).toHaveLength(1)
 
     ipcHandlers.get('eypc-float:heartbeat')?.({}, { sequence: 1 })
@@ -617,7 +655,7 @@ describe('Codex float preload sizing', () => {
     }
     const collapsed = latestState()
     host.ipcHandlers.get('eypc-float:presentation-ready')?.({}, { id: collapsed.presentationId, windowGeneration: collapsed.windowGeneration })
-    setExpansion(host.ipcHandlers, true)
+    setExpansion(host.ipcHandlers, true, false, false)
     const expanding = latestState()
     host.ipcHandlers.get('eypc-float:transition-ready')?.({}, { id: expanding.transition.id, windowGeneration: expanding.windowGeneration })
     expect(latestState()).toMatchObject({ expanded: true, nativeVisible: true })
@@ -757,7 +795,7 @@ describe('Codex float preload sizing', () => {
     expect(bounds()).toEqual({ x: 3199, y: 120, width: 166, height: 92 })
 
     setExpansion(ipcHandlers, true, false)
-    expect(bounds()).toEqual({ x: 2988, y: 120, width: 360, height: 370 })
+    expect(bounds()).toEqual({ x: 3000, y: 125, width: 360, height: 370 })
 
     const crowded = snapshot({
       style: 'card',
@@ -772,19 +810,22 @@ describe('Codex float preload sizing', () => {
     taskKernel.publishEvidence(companionDraftWithTaskCount(2, 12))
     expect(taskKernel.getLatest().tasks).toHaveLength(12)
     expect(bridge.sync({ visible: true, snapshot: crowded, position })).toBe(true)
-    expect(bounds()).toEqual({ x: 2988, y: 120, width: 360, height: 460 })
+    expect(bounds()).toEqual({ x: 3000, y: 125, width: 360, height: 460 })
 
     expect(bridge.sync({ visible: true, snapshot: snapshot({ style: 'card', expandedFields: [] }), position })).toBe(true)
-    expect(bounds()).toEqual({ x: 2988, y: 120, width: 360, height: 280 })
+    expect(bounds()).toEqual({ x: 3000, y: 125, width: 360, height: 280 })
   })
 
   it('expands, shows, focuses and notifies the child when globally activated', () => {
-    const { bridge, bounds, floatWindow, sent } = loadPreloadHarness()
+    const { bridge, bounds, floatWindow, sent, ipcHandlers, windowLoadedCallbacks } = loadPreloadHarness()
     const position = { displayId: 'right', x: 3244, y: 120, edge: 'right' }
     bridge.sync({ visible: true, snapshot: snapshot(), position })
+    windowLoadedCallbacks[0]?.()
+    acknowledgeFloatPresentation(ipcHandlers)
 
     expect(bridge.activate()).toBe(true)
-    expect(bounds()).toEqual({ x: 2988, y: 125, width: 360, height: 370 })
+    acknowledgeFloatTransition(ipcHandlers)
+    expect(bounds()).toEqual({ x: 3000, y: 125, width: 360, height: 370 })
     expect(floatWindow.show).toHaveBeenCalledTimes(1)
     expect(floatWindow.focus).toHaveBeenCalledTimes(1)
     expect(sent.some((item) => item.channel === 'eypc-float:activate')).toBe(true)
@@ -868,13 +909,13 @@ describe('Codex float preload sizing', () => {
     const expandedSizes = [{ displayId: 'removed-display', width: 5000, height: 5000, updatedAt: 200 }]
     bridge.sync({ visible: true, snapshot: snapshot(), position, expandedSizes })
     setExpansion(ipcHandlers, true, true)
-    expect(bounds()).toEqual({ x: 1932, y: -88, width: 1416, height: 876 })
+    expect(bounds()).toEqual({ x: 1944, y: -76, width: 1416, height: 876 })
 
     expect(bridge.resetGeometry({ position: { ...position, displayId: 'right' }, expandedSizes: [{ displayId: 'left', width: 700, height: 600, updatedAt: 100 }] })).toBe(true)
-    expect(bounds()).toEqual({ x: 2988, y: 125, width: 360, height: 370 })
+    expect(bounds()).toEqual({ x: 3000, y: 125, width: 360, height: 370 })
   })
 
-  it('retains the persisted edge at corners where nearest-edge inference is ambiguous', () => {
+  it('restores the saved bottom anchor after inward corner expansion', () => {
     const { bridge, bounds, ipcHandlers } = loadPreloadHarness()
     const position = { displayId: 'right', x: 3000, y: 684, edge: 'bottom' }
 
@@ -885,7 +926,9 @@ describe('Codex float preload sizing', () => {
     expect(bounds()).toEqual({ x: 3000, y: 713, width: 166, height: 92 })
 
     setExpansion(ipcHandlers, true, true)
-    expect(bounds()).toEqual({ x: 2988, y: 418, width: 360, height: 370 })
+    expect(bounds()).toEqual({ x: 2801, y: 430, width: 360, height: 370 })
+    setExpansion(ipcHandlers, false, false)
+    expect(bounds()).toEqual({ x: 3000, y: 713, width: 166, height: 92 })
   })
 
   it('keeps a visible float across remount close and non-kill pluginOut', () => {
@@ -974,7 +1017,7 @@ describe('Codex float preload sizing', () => {
 
   it('ignores a retired window load callback after recreation and after close', () => {
     vi.useFakeTimers()
-    const { bridge, triggerPluginEnter, floatWindow, windowLoadedCallbacks } = loadPreloadHarness()
+    const { bridge, triggerPluginEnter, floatWindow, windowLoadedCallbacks, ipcHandlers } = loadPreloadHarness()
     bridge.sync({ visible: true, snapshot: snapshot() })
     triggerPluginEnter({ code: 'eypc-main' })
     expect(windowLoadedCallbacks).toHaveLength(2)
@@ -984,6 +1027,7 @@ describe('Codex float preload sizing', () => {
     expect(floatWindow.showInactive).not.toHaveBeenCalled()
     expect(floatWindow.webContents.send).not.toHaveBeenCalled()
     windowLoadedCallbacks[1]!()
+    acknowledgeFloatPresentation(ipcHandlers)
     expect(floatWindow.showInactive).toHaveBeenCalledOnce()
     bridge.close()
     floatWindow.showInactive.mockClear()
@@ -1309,15 +1353,17 @@ it.each(['water', 'card', 'edge'] as const)('reaches pixel capture through the W
   for (let requestId = 1; requestId <= 4; requestId += 1) {
     const expanded = requestId % 2 === 1
     h.ipcHandlers.get('eypc-float:expansion')?.({}, { expanded, requestId })
+    acknowledgeFloatTransition(h.ipcHandlers)
     await vi.advanceTimersByTimeAsync(200)
   }
   expect(h.capturePage).toHaveBeenCalledTimes(4)
   expect(h.captureDisplay).toHaveBeenCalledTimes(8)
+  const initialSequence = style === 'edge' ? 0 : 1
   expect(h.diagnosticEvents.filter((entry) => entry.scope === 'float-paint' && entry.event === 'capture')).toMatchObject([
-    { outcome: 'observed', details: { requestId: 1, sequence: 1, expanded: true } },
-    { outcome: 'observed', details: { requestId: 2, sequence: 2, expanded: false } },
-    { outcome: 'observed', details: { requestId: 3, sequence: 3, expanded: true } },
-    { outcome: 'observed', details: { requestId: 4, sequence: 4, expanded: false } }
+    { outcome: 'observed', details: { requestId: 1, sequence: initialSequence + 1, expanded: true } },
+    { outcome: 'observed', details: { requestId: 2, sequence: initialSequence + 2, expanded: false } },
+    { outcome: 'observed', details: { requestId: 3, sequence: initialSequence + 3, expanded: true } },
+    { outcome: 'observed', details: { requestId: 4, sequence: initialSequence + 4, expanded: false } }
   ])
   h.bridge.close()
 })
@@ -1330,13 +1376,14 @@ it('captures the latest Windows IPC geometry after an older capture becomes stal
   h.bridge.sync({ visible: true, snapshot: snapshot(), position: {} })
   for (let requestId = 1; requestId <= 3; requestId += 1) {
     h.ipcHandlers.get('eypc-float:expansion')?.({}, { expanded: requestId % 2 === 1, requestId })
+    acknowledgeFloatTransition(h.ipcHandlers)
     await vi.advanceTimersByTimeAsync(150)
   }
   finish?.([])
   await vi.advanceTimersByTimeAsync(0)
   expect(h.diagnosticEvents.filter((entry) => entry.scope === 'float-paint' && entry.event === 'capture')).toMatchObject([
-    { outcome: 'stale', details: { requestId: 1, sequence: 1 } },
-    { outcome: 'observed', details: { requestId: 3, sequence: 3, expanded: true } }
+    { outcome: 'stale', details: { requestId: 1, sequence: 2 } },
+    { outcome: 'observed', details: { requestId: 3, sequence: 4, expanded: true } }
   ])
   expect(h.capturePage).toHaveBeenCalledTimes(1)
   h.bridge.close()
@@ -1380,10 +1427,10 @@ it('records Windows expansion bounds, settled bounds and renderer visibility wit
   const position = { version: 2, displayId: 'right', x: 3266, y: -100, edge: 'right', placed: 'free' }
   h.bridge.sync({ visible: true, snapshot: snapshot(), position })
   setExpansion(h.ipcHandlers, true, false)
-  const expansion = h.diagnosticEvents.find((entry) => entry.event === 'expansion')
+  const expansion = h.diagnosticEvents.find((entry) => entry.event === 'expansion' && entry.details?.expanded === true)
   expect(expansion).toMatchObject({
     scope: 'float-geometry', outcome: 'applied',
-    details: { sequence: 1, expanded: true, free: true, before: { x: 3266, y: -100 }, target: h.bounds(), actual: h.bounds() }
+    details: { sequence: 2, expanded: true, free: true, before: { x: 3266, y: -100 }, target: h.bounds(), actual: h.bounds() }
   })
   h.ipcHandlers.get('eypc-float:render-observed')?.({}, {
     expanded: true, panelPresent: true, panelVisible: true, viewportWidth: 360, viewportHeight: 400, content: 'private'
@@ -1393,8 +1440,8 @@ it('records Windows expansion bounds, settled bounds and renderer visibility wit
   })
   expect(JSON.stringify(h.diagnosticEvents)).not.toContain('private')
   await new Promise((resolve) => setTimeout(resolve, 180))
-  expect(h.diagnosticEvents.find((entry) => entry.event === 'expansion-settled')).toMatchObject({
-    outcome: 'matched', details: { sequence: 1, actual: h.bounds() }
+  expect(h.diagnosticEvents.find((entry) => entry.event === 'expansion-settled' && entry.details?.sequence === 2)).toMatchObject({
+    outcome: 'matched', details: { sequence: 2, actual: h.bounds() }
   })
   h.bridge.close()
 })

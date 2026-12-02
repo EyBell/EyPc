@@ -237,16 +237,22 @@ function createCodexFloatBridge(dependencies = {}) {
     codexFloatPositionDisplayId = String(display.id)
     return display
   }
-  function applyRailGeometry(expanded, force = false) {
+  function applyRailGeometry(expanded, commitAnchor = false) {
     if (!codexFloatAnchor || !codexFloatAlive()) return false
     const display = currentFloatDisplay()
     const size = expanded ? codexFloatDesiredSize(codexFloatSnapshot, true, display) : null
     const layout = placement.railLayout(codexFloatAnchor, display, codexFloatEdge, size)
     try {
       const current = codexFloatWindow.getBounds()
-      if (force || ['x', 'y', 'width', 'height'].some((key) => current[key] !== layout.bounds[key])) codexFloatWindow.setBounds(layout.bounds)
+      if (commitAnchor || !boundsMatch(current, layout.bounds)) codexFloatWindow.setBounds(layout.bounds)
       const actual = codexFloatWindow.getBounds()
-      const adjust = (item) => item ? { ...item, x: item.x + layout.bounds.x - actual.x, y: item.y + layout.bounds.y - actual.y } : null
+      if (!actual || !['x', 'y', 'width', 'height'].every((key) => Number.isFinite(actual[key]))) return false
+      if (commitAnchor) {
+        if (actual.width !== layout.bounds.width || actual.height !== layout.bounds.height) return false
+        codexFloatAnchor = { ...codexFloatAnchor, x: actual.x + layout.rail.x, y: actual.y + layout.rail.y }
+      }
+      const adjust = (item) => item && !commitAnchor
+        ? { ...item, x: item.x + layout.bounds.x - actual.x, y: item.y + layout.bounds.y - actual.y } : item
       codexFloatRailLayout = { ...layout, bounds: actual, rail: adjust(layout.rail), slot: adjust(layout.slot), panel: adjust(layout.panel) }
       const wasExpanded = codexFloatExpanded
       codexFloatExpanded = expanded
@@ -1662,8 +1668,9 @@ function createCodexFloatBridge(dependencies = {}) {
       }
       codexFloatTransitionTimer = setTimeout(() => cancelCodexFloatTransition(), CODEX_FLOAT_TRANSITION_TIMEOUT_MS)
       codexFloatTransitionTimer?.unref?.()
-    } catch {
+    } catch (error) {
       cancelCodexFloatTransition()
+      throw error
     }
   }
 
@@ -1763,7 +1770,17 @@ function createCodexFloatBridge(dependencies = {}) {
         })
       }
       if (codexFloatResize || codexFloatDrag) return
-      beginCodexFloatTransition(expanded, source.pinned === true)
+      try {
+        beginCodexFloatTransition(expanded, source.pinned === true)
+      } catch (error) {
+        if (process.platform === 'win32') runtimeDiagnostics.record({
+          level: 'error', scope: 'float-geometry', event: 'expansion', outcome: 'failed', code: 'native-call-failed',
+          details: {
+            requestId: codexFloatExpansionRequestId, windowGeneration: codexFloatWindowGeneration,
+            expanded, errorName: ['Error', 'TypeError', 'RangeError'].includes(error?.name) ? error.name : 'Error'
+          }
+        })
+      }
     })
     ipc.on(CODEX_FLOAT_CHANNELS.mousePassthrough, (_event, payload) => {
       if (!usesParkedFloat()) return

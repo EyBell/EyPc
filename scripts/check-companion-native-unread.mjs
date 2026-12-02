@@ -258,6 +258,7 @@ export function checkCompanionNativeUnread(assetRoot) {
     codexSubagentDiscovery: discovery, codexRuntimeDiagnostics: null,
     codexActivityInventory: new Map([[main, known]]), codexThreadTurnStatusCache: new Map(),
     codexRolloutDecisionTrackers: new Map(), codexThreadPendingPlanCache: new Map(),
+    codexThreadPendingInputCache: new Map(), codexDesktopRequestProjection: null,
     codexSourceIdentityPublishes: new Map(),
     codexDesktopActivityResolution: resolution, codexDesktopRequestCorrelation: projector.codexDesktopRequestCorrelation,
     validCodexThreadId: value => [main, side].includes(value),

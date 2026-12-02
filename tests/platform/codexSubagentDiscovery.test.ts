@@ -21,7 +21,7 @@ const discoveryModule = require('../../preload/codex/subagent-discovery.cjs') as
   CODEX_SUBAGENT_DISCOVERY_MAX_AGE_MS: number
   CODEX_SUBAGENT_DISCOVERY_LIMIT: number
   isInternalReviewThreadSource(value: unknown): boolean
-  codexThreadSourceKind(value: unknown): 'guardian_review' | 'other' | 'unknown'
+  codexThreadSourceKind(value: unknown): 'guardian_review' | 'machine' | 'human' | 'unknown'
   createCodexSubagentDiscovery(dependencies?: Record<string, unknown>): {
     codexRecentRolloutThreadCandidates(input?: Record<string, unknown>): Array<{ threadId: string; mtimeMs: number }>
     codexDiscoverSubagentThreadRows(input?: Record<string, unknown>): Promise<Array<Record<string, unknown>>>
@@ -393,18 +393,20 @@ describe('codex subagent rollout discovery', () => {
     expect(await factory.codexDiscoverSubagentThreadRows({ root, rows: [], nowMs: now })).toEqual([])
   })
 
-  it('survives a cache reset during another candidate read without losing the verified graph', async () => {
+  it('discards a scan invalidated mid-read and rebuilds the graph in the new scope', async () => {
     const root = sessionsRoot()
     const now = 1_788_180_000_000
     const [rootId, childId, nestedId] = ['a', 'b', 'c'].map(prefix => `${prefix}8345678-1234-4234-8234-123456789abc`)
     writeRollout(root, '2026/08/31', `rollout-2026-08-31T15-38-40-${childId}.jsonl`, now - 1_000)
     let machineDuringRead = false
+    let reset = false
     const factory = discoveryModule.createCodexSubagentDiscovery({
       fs: require('node:fs'), path: require('node:path'),
       validThreadId: (value: unknown) => typeof value === 'string' && VALID_THREAD_ID.test(value),
       readThread: async (id: string) => {
-        if (id === nestedId) {
+        if (id === nestedId && !reset) {
           machineDuringRead = factory.codexIsMachineRunThread(childId)
+          reset = true
           factory.codexResetSubagentDiscovery()
         }
         return { thread: { id, parentThreadId: id === childId ? rootId : childId, threadSource: 'subagent' } }
@@ -413,8 +415,11 @@ describe('codex subagent rollout discovery', () => {
     const input = { root, rows: [{ id: rootId }], nowMs: now }
     expect((await factory.codexDiscoverSubagentThreadRows(input)).map(row => row.id)).toEqual([childId])
     writeRollout(root, '2026/08/31', `rollout-2026-08-31T15-38-40-${nestedId}.jsonl`, now - 2_000)
-    expect((await factory.codexDiscoverSubagentThreadRows(input)).map(row => row.id)).toEqual([childId, nestedId])
+    expect(await factory.codexDiscoverSubagentThreadRows(input)).toEqual([])
     expect(machineDuringRead).toBe(true)
+    expect(factory.codexIsMachineRunThread(childId)).toBe(false)
+    expect(factory.codexIsMachineRunThread(nestedId)).toBe(false)
+    expect((await factory.codexDiscoverSubagentThreadRows(input)).map(row => row.id)).toEqual([childId, nestedId])
   })
 
   it('returns only unknown, recent thread ids from rollout basenames, newest first', () => {
@@ -508,11 +513,16 @@ describe('codex subagent rollout discovery', () => {
   it('excludes only the exact native internal review source', () => {
     expect(discoveryModule.isInternalReviewThreadSource('guardian_review')).toBe(true)
     expect(discoveryModule.codexThreadSourceKind('guardian_review')).toBe('guardian_review')
-    for (const value of ['subagent', 'vscode', 'cli', 'exec', 'appServer',
-      { subAgent: { other: 'guardian' } }, { subAgent: 'review' },
-      { subAgent: { spawn: { parentThreadId: 'a4345678-1234-4234-8234-123456789abc', depth: 1 } } }]) {
+    const parentId = 'a4345678-1234-4234-8234-123456789abc'
+    for (const value of ['subagent', { subAgent: { other: 'guardian' } }, { subAgent: 'review' },
+      { subAgent: { spawn: { parentThreadId: parentId, depth: 1 } } },
+      { subAgent: { thread_spawn: { parent_thread_id: parentId, depth: 1 } } }]) {
       expect(discoveryModule.isInternalReviewThreadSource(value)).toBe(false)
-      expect(discoveryModule.codexThreadSourceKind(value)).toBe('other')
+      expect(discoveryModule.codexThreadSourceKind(value)).toBe('machine')
+    }
+    for (const value of ['user', 'vscode', 'cli', 'exec', 'appServer']) {
+      expect(discoveryModule.isInternalReviewThreadSource(value)).toBe(false)
+      expect(discoveryModule.codexThreadSourceKind(value)).toBe('human')
     }
     for (const value of [undefined, null, {}, [], true, 'unknown', 'other', 'GUARDIAN_REVIEW',
       ' guardian_review', { subAgent: {} }, { subAgent: { spawn: {} } },
@@ -529,7 +539,7 @@ describe('codex subagent rollout discovery', () => {
       { id: threadId, threadSource: 'guardian_review' }, { id: 'invalid', threadSource: 'guardian_review' }])).toEqual([threadId])
     expect(factory.codexIsInternalReviewThread(threadId.toUpperCase())).toBe(true)
     for (const threadSource of [undefined, null, {}, { subAgent: {} }, 'future-source']) {
-      expect(factory.codexObserveThreadRows([{ id: threadId, threadSource }])).toEqual([])
+      expect(factory.codexObserveThreadRows([{ id: threadId, threadSource }])).toEqual([threadId])
       expect(factory.codexIsInternalReviewThread(threadId)).toBe(true)
     }
     factory.codexObserveThreadRows([{ id: threadId }])
@@ -539,7 +549,7 @@ describe('codex subagent rollout discovery', () => {
     factory.codexObserveThreadRows([{ id: threadId, threadSource: 'vscode' }])
     expect(factory.codexIsInternalReviewThread(threadId)).toBe(false)
     expect(factory.codexObserveThreadSourceKind(threadId, 'guardian_review')).toBe(true)
-    expect(factory.codexObserveThreadSourceKind(threadId, 'other')).toBe(false)
+    expect(factory.codexObserveThreadSourceKind(threadId, 'human')).toBe(false)
     factory.codexObserveThreadSourceKind(threadId, 'guardian_review')
     factory.codexObserveThreadRows([{ id: threadId, threadSource: { subAgent: { other: 'guardian' } } }])
     expect(factory.codexIsInternalReviewThread(threadId)).toBe(false)
@@ -576,11 +586,11 @@ describe('codex subagent rollout discovery', () => {
     expect(factory.codexIsInternalReviewThread(mismatchedId)).toBe(false)
     expect(factory.codexIsInternalReviewThread(wrongId)).toBe(false)
     expect((await factory.codexDiscoverSubagentThreadRows(input)).map((row) => row.id)).toEqual([linkedId])
-    expect(reads).toBe(3)
+    expect(reads).toBe(4) // The mismatched ID is retried rather than cached.
     factory.codexResetSubagentDiscovery()
     expect(factory.codexIsInternalReviewThread(linkedId)).toBe(false)
     await factory.codexDiscoverSubagentThreadRows(input)
-    expect(reads).toBe(6)
+    expect(reads).toBe(7)
     expect(factory.codexIsInternalReviewThread(linkedId)).toBe(true)
   })
 })

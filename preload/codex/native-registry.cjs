@@ -1,5 +1,6 @@
 'use strict'
 
+const path = require('node:path')
 const { resolveSqliteBin, querySqliteCli } = require('../sqlite-readonly.cjs')
 
 /**
@@ -52,6 +53,8 @@ function createCodexNativeRegistry(dependencies = {}) {
   const validCodexThreadId = dependencies.validCodexThreadId
   const codexNormalizeNativeRoot = dependencies.codexNormalizeNativeRoot
   const fs = dependencies.fs
+  const getPrimaryPath = dependencies.getPrimaryPath
+  const captureFailure = dependencies.captureFailure
   let projectState
   let projectRead
   for (const [name, value] of Object.entries({ codexError, codexRecord, codexNativeString, validCodexThreadId, codexNormalizeNativeRoot })) {
@@ -255,14 +258,175 @@ function createCodexNativeRegistry(dependencies = {}) {
     return projectState && projectDatabase(primary)?.identity === projectState.identity ? projectState.text : null
   }
 
+  function readCodexNativeRegistry(options = { includeThreadPins: false }) {
+    const primary = getPrimaryPath()
+    const includeThreadPins = options.includeThreadPins === true
+    if (options.refresh) {
+      return refreshSqliteProjectState(primary).then(text => {
+        if (primary !== getPrimaryPath()) {
+          throw codexError('inventory-superseded', 'Codex native project state changed during the read')
+        }
+        return text ? parseCodexNativeRegistryText(text, { includeThreadPins })
+          : readCodexNativeRegistry({ includeThreadPins })
+      })
+    }
+    const sqliteProjectState = cachedSqliteProjectState(primary)
+    if (sqliteProjectState) return parseCodexNativeRegistryText(sqliteProjectState, { includeThreadPins })
+    let lastError = null
+    for (const candidate of [primary, `${primary}.bak`]) {
+      try {
+        const stat = fs.statSync(candidate)
+        if (!stat || typeof stat.size !== 'number' || stat.size <= 0 || stat.size > PROJECT_SETTINGS_MAX_BYTES) {
+          throw codexError('protocol-error', 'Codex native project state is invalid')
+        }
+        return parseCodexNativeRegistryText(fs.readFileSync(candidate, 'utf8'), options)
+      } catch (error) {
+        lastError = captureFailure?.(error, {
+          stage: 'local-state', source: candidate === primary ? 'primary' : 'backup',
+          category: error?.code === 'protocol-error' ? 'invalid-data' : 'read-failed'
+        }) || error
+      }
+    }
+    if (lastError && codexRecord(lastError).code === 'protocol-error') throw lastError
+    throw captureFailure?.(codexError('protocol-error', 'Codex native project state is unavailable'),
+      lastError?.codexDiagnostic || { stage: 'local-state', source: 'backup', category: 'read-failed' })
+      || lastError
+  }
+
+  function codexWriteSyncedTemp(target, data, mode) {
+    const temporary = path.join(path.dirname(target), `.${path.basename(target)}.tmp-${Date.now()}-${crypto.randomUUID()}`)
+    const descriptor = fs.openSync(temporary, 'wx', mode)
+    try {
+      fs.writeFileSync(descriptor, data)
+      fs.fsyncSync(descriptor)
+    } finally {
+      fs.closeSync(descriptor)
+    }
+    return temporary
+  }
+
+  function codexSyncDirectory(directory) {
+    let descriptor = null
+    try {
+      descriptor = fs.openSync(directory, 'r')
+      fs.fsyncSync(descriptor)
+    } finally {
+      if (descriptor !== null) fs.closeSync(descriptor)
+    }
+  }
+
+  function codexRestoreAtomicFile(target, previous, mode) {
+    if (previous === null) {
+      if (fs.existsSync(target)) fs.unlinkSync(target)
+      return
+    }
+    const temporary = codexWriteSyncedTemp(target, previous, mode)
+    fs.renameSync(temporary, target)
+  }
+
+  function codexRemoveTemporaryFile(target) {
+    try {
+      if (target && fs.existsSync(target)) fs.unlinkSync(target)
+    } catch {}
+  }
+
+  async function removeLegacyProject(primaryState, project, { isDesktopRunning, closeServer }) {
+    const { paths, stat, buffer: previousPrimary, value } = primaryState
+    const failed = (status, message) => ({ status, message })
+    const source = codexRecord(value)
+    const localProjects = source['local-projects']
+    const selectedProject = source['selected-project']
+    const selectedProjectRecord = codexRecord(selectedProject)
+    const selectedProjectSupported = selectedProject === undefined || selectedProject === null || typeof selectedProject === 'string'
+      || (selectedProjectRecord.type === 'local' && typeof selectedProjectRecord.projectId === 'string')
+    if (!localProjects || typeof localProjects !== 'object' || Array.isArray(localProjects)
+      || !Object.prototype.hasOwnProperty.call(localProjects, project.id)
+      || !Array.isArray(source['project-order'])
+      || !Array.isArray(source['pinned-project-ids'])
+      || !selectedProjectSupported) {
+      return failed('unsupported-schema', 'Codex 项目状态结构不受支持，未执行移除')
+    }
+
+    const backupExists = fs.existsSync(paths.backup)
+    let previousBackup = null
+    let backupMode = stat.mode
+    try {
+      if (backupExists) {
+        const backupStat = fs.statSync(paths.backup)
+        if (!backupStat || backupStat.size > PROJECT_SETTINGS_MAX_BYTES) throw new Error('backup too large')
+        previousBackup = fs.readFileSync(paths.backup)
+        backupMode = backupStat.mode
+      }
+    } catch {
+      return failed('write-failed', '无法建立 Codex 状态回滚点，未执行移除')
+    }
+
+    delete localProjects[project.id]
+    source['project-order'] = source['project-order'].filter((id) => id !== project.id)
+    source['pinned-project-ids'] = source['pinned-project-ids'].filter((id) => id !== project.id)
+    if (selectedProject === project.id || selectedProjectRecord.projectId === project.id) source['selected-project'] = null
+    const serialized = Buffer.from(JSON.stringify(source), 'utf8')
+    if (!serialized.length || serialized.length > PROJECT_SETTINGS_MAX_BYTES) {
+      return failed('unsupported-schema', 'Codex 项目状态无法安全序列化，未执行移除')
+    }
+
+    let primaryTemporary = ''
+    let backupTemporary = ''
+    let commitStarted = false
+    try {
+      if (!fs.readFileSync(paths.primary).equals(previousPrimary)) return failed('stale-source', 'Codex 项目状态在操作期间发生变化，未执行移除')
+      primaryTemporary = codexWriteSyncedTemp(paths.primary, serialized, stat.mode)
+      backupTemporary = codexWriteSyncedTemp(paths.backup, serialized, backupMode)
+      if (await isDesktopRunning()) {
+        codexRemoveTemporaryFile(primaryTemporary)
+        codexRemoveTemporaryFile(backupTemporary)
+        return failed('codex-running', 'Codex 已在操作期间启动；未修改项目，请退出后重试')
+      }
+      closeServer()
+      commitStarted = true
+      fs.renameSync(backupTemporary, paths.backup)
+      backupTemporary = ''
+      fs.renameSync(primaryTemporary, paths.primary)
+      primaryTemporary = ''
+      codexSyncDirectory(paths.codexHome)
+
+      const verifiedPrimaryText = fs.readFileSync(paths.primary, 'utf8')
+      const verifiedBackupText = fs.readFileSync(paths.backup, 'utf8')
+      const verifiedPrimary = parseCodexNativeRegistryText(verifiedPrimaryText)
+      const verifiedBackup = parseCodexNativeRegistryText(verifiedBackupText)
+      if (verifiedPrimary.projectById.has(project.id)
+        || verifiedBackup.projectById.has(project.id)
+        || verifiedPrimaryText !== serialized.toString('utf8')
+        || verifiedBackupText !== serialized.toString('utf8')) {
+        throw new Error('Codex project removal verification failed')
+      }
+    } catch {
+      codexRemoveTemporaryFile(primaryTemporary)
+      codexRemoveTemporaryFile(backupTemporary)
+      if (commitStarted) {
+        try {
+          codexRestoreAtomicFile(paths.primary, previousPrimary, stat.mode)
+          codexRestoreAtomicFile(paths.backup, previousBackup, backupMode)
+          codexSyncDirectory(paths.codexHome)
+        } catch {
+          return failed('write-failed', 'Codex 项目状态写入失败，且自动回滚未能完整确认；请勿启动 Codex，先检查全局状态文件')
+        }
+      }
+      return failed('write-failed', 'Codex 项目状态写入或核验失败，已恢复原状态')
+    }
+
+    return { status: 'verified', message: 'Codex 项目已移出侧栏；项目目录和既有会话均未删除' }
+  }
+
   return {
     revision: CODEX_NATIVE_REGISTRY_REVISION,
     codexNativeStringList,
     codexProjectKey,
     codexStableNativeProjection,
     parseCodexNativeRegistryText,
+    readCodexNativeRegistry,
     refreshSqliteProjectState,
-    cachedSqliteProjectState
+    removeLegacyProject
   }
 }
 
