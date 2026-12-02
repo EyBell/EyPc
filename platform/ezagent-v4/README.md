@@ -10,3 +10,14 @@ node platform/ezagent-v4/stage.mjs ABSOLUTE_NEW_PACKAGE_DIRECTORY
 打包复用本仓 Vite 锁定的 esbuild。目标目录由打包脚本新建，内含 Worker、登记描述符和绑定资产摘要的清单。候选清单的占位签名须替换为经明确授权的实际签名，平台的受信启动者再登记公钥、清单摘要和 Node 解释器摘要。 [L-平台独立试用启动](../../../EzAgentPlatform/.Worktrees/codex/260830-plugin-registry/Docs/Plugins/plugin-registration-v4.md#eypc-local-pilot-launch)
 
 后续以 [L-EyPc 首轮实施计划](../../../EzAgentPlatform/vibe/specs/2611/261127/1913-eypc-host-migration/plan.md#implementation-and-acceptance) 为准。
+
+
+## 浮窗偏好只读导出
+
+命令只读调用者给出的一个常规文件，不读取本机 uTools 状态或真实用户资料，也不启动旧应用。符号链接、目录和其他非常规文件会拒绝。文件超过 4096 字节同样拒绝。
+
+```sh
+node platform/ezagent-v4/float-presentation.cjs TWO_FIELD_JSON
+```
+
+输入对象只能包含 `displayStyle` 与 `position`。缺省样式和未保存位置输出 `null`，不会写成 `water` 或默认贴边。显式 `water`、`card`、`edge` 会原样保留。`position.version` 存在且不是 2 时返回 `version_rejected`，不按旧坐标解释。坐标残缺、屏幕不足以还原，或数值绝对值超过 100000 时返回 `position_unrecoverable`，不把该位置丢成 `null`。多出的字段、无法读取的文件返回 `input_rejected`。
