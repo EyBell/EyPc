@@ -3,9 +3,12 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { isAbsolute, join } from 'node:path'
 
-const [destination, ...extra] = process.argv.slice(2)
-if (!destination || !isAbsolute(destination) || extra.length) {
-  throw new Error('Usage: node platform/ezagent-v4/stage.mjs ABSOLUTE_NEW_PACKAGE_DIRECTORY')
+const args = process.argv.slice(2)
+const [destination, flag, platform = 'macos'] = args
+const validOptions = args.length === 1 || (args.length === 3 && flag === '--platform')
+const supportedPlatforms = ['macos', 'windows', 'linux-wayland']
+if (!destination || !isAbsolute(destination) || !validOptions || !supportedPlatforms.includes(platform)) {
+  throw new Error(`Usage: node platform/ezagent-v4/stage.mjs ABSOLUTE_NEW_PACKAGE_DIRECTORY [--platform ${supportedPlatforms.join('|')}]`)
 }
 
 const require = createRequire(import.meta.url)
@@ -15,11 +18,12 @@ const local = import.meta.dirname
 const registrationBytes = await readFile(join(local, 'registration.json'))
 const registration = JSON.parse(registrationBytes)
 const result = await build({
+  absWorkingDir: join(local, '..', '..'),
   entryPoints: [join(local, 'worker.cjs')],
   bundle: true,
   platform: 'node',
   format: 'cjs',
-  target: 'node24',
+  target: 'node22',
   legalComments: 'none',
   write: false
 })
@@ -37,7 +41,7 @@ const manifest = {
   runtime: 'node',
   entry: 'worker.cjs',
   registration: 'registration.json',
-  platforms: ['macos'],
+  platforms: [platform],
   actions: registration.actions.map(action => action.id),
   capabilities: registration.capabilities.map(capability => capability.id),
   permissions: [],
