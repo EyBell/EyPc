@@ -4650,11 +4650,28 @@ export async function checkCompanionLifecycles(assetRoot) {
   const finalQuestion = fixture()
   try {
     const { createCodexDesktopRequestProjection } = require('./codex/desktop-request-projection.cjs')
+    const { createCodexRolloutEvidence } = require('./codex/rollout-evidence.cjs')
     let sequence = 40_000
     const projection = createCodexDesktopRequestProjection({ record: value => value || {}, timestampMs: Number,
       nextLiveEvidenceSequence: () => ++sequence })
-    const member = { taskKey: 'main', branchRef: 'root', turnRef: 'completed-question-turn', turnEpoch: 20_000,
-      turnStartedAtPrecisionMs: 1000, questionCardRef: 'final-question-item' }
+    const rollout = createCodexRolloutEvidence({ record: value => value || {}, timestampMs: Number })
+    const turnId = 'completed-question-turn'
+    const questionText = [
+      ':::question_for_user{recommend=1}', '', '### What should the button do?', '',
+      '1. Toggle the current setting', '   Apply the change immediately.', '',
+      '2. Restore the last setting', '   Use the setting selected last time.', '', ':::'
+    ].join('\n')
+    const event = (timestamp, payload) => JSON.stringify({ type: 'event_msg', timestamp, payload: { turn_id: turnId, ...payload } })
+    const replay = [
+      event(20_000, { type: 'task_started' }),
+      event(20_009, { type: 'item_completed', item: { type: 'AgentMessage', id: 'final-question-item', phase: 'final_answer',
+        content: [{ type: 'Text', text: questionText }] } }),
+      event(20_010, { type: 'task_complete' })
+    ].join('\n')
+    const { questionCard } = rollout.codexRolloutPendingPlanStateText(replay)
+    assert.equal(questionCard?.turnId, turnId, 'a final Question with separate descriptions on each option is restored')
+    const member = { taskKey: 'main', branchRef: 'root', turnRef: turnId, turnEpoch: 20_000,
+      turnStartedAtPrecisionMs: 1000, questionCardRef: questionCard.itemId }
     const read = (value, nativeEvidence) => projection.codexDesktopProjectFallbackInteractions({
       parentTaskKey: 'main', members: [value], nativeEvidence
     })
@@ -4668,6 +4685,7 @@ export async function checkCompanionLifecycles(assetRoot) {
     assert.equal(waiting.codexStatus.main.turn, 'turn-completed')
     assert.equal(waiting.planImplementation, false)
     assert.deepEqual(finalQuestion.kernel.getLatest().views.attentionKeys.input, ['main'])
+    assert.equal(finalQuestion.kernel.getLatest().views.counts.input, 1)
     const nativeEmptySet = { interactions: [], interactionSets: [{
       revision: 'companion-interaction-evidence-v1', provider: 'codex', taskKey: 'main',
       requestSetRevision: 50_000, complete: true

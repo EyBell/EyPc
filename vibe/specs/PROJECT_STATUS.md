@@ -1,9 +1,27 @@
 # EyPc Project Status Hub
+
+<a id="same-instance-recurrence-status-261203"></a>
+
+- 2026-12-03 12:39:35.716，北京时间。防复发候选 V7 `host-c26a6103ceef0a4424fa` / `renderer-71af5cf32dda39e46124` 本地构建通过，108 组源码、镜像和制品一致，核心选测 36/36。已修混合帧中已知问答被连带拒收、Main 错数被降为待核及 Float 折叠后沿用旧行。[L-实现与验证](261114/codex-state-sync/delivery.md#same-instance-recurrence-implementation-261203)
+- 12:40 统一脚本仍报旧版实载。桌面内置实例暂缺 EyPc 可接入的同实例通道，独立管理端点加载成员为 0。新版实载、首个完整包、同实例开闭、两窗可见及两组时延仍待现场验收。[L-本批结项条件](261114/codex-state-sync/architecture-review-261201.md#same-instance-acceptance-261203)
+- 12 月 3 日 13:57:32.773，北京时间。V7 `host-c26a6103ceef0a4424fa` 以相同资产标识重建，输入摘要与 108 组源码、镜像和制品一致。隔离已确认 Plan、Default 问答及异步 Question 的开闭证据可到第二客户端。现场清单新增实载身份约束，CLI 40/40，已现场拒收旧包。当前桌面缺与目标同进程的接入端点，uTools 仍实载旧包。新版逐根名单、开闭、双窗同包可见及两组 P95 仍待取证。[L-协议试验与接入门槛](261114/codex-state-sync/delivery.md#shared-subscription-protocol-261203)
+- 12 月 3 日 14:10:28.748，uTools 握手实载 13:57 候选，统一脚本核对为 `match`。14:28 按用户纠正只核在用 Codex 和 EyPc。第 78 包进行中分组及角标名单各 4/4，样本中待输入为 0。Main 隐藏，Float 同包应用且折叠。完整名单、真实开闭、双窗可见及 P95 待核。[L-在用实例对账](261114/codex-state-sync/delivery.md#running-desktop-parity-261203)
+- 13:57 与 14:28 的实载来自含并行改动的组合工作区，只证明当时加载的包。本提交去掉完成通知、完成已读回执和冷态已读后另行构建。2026-12-03 14:42:56 `closeout` 为 `V7` / `host-86290bb2605a6ad05c27` / `renderer-bcd1de44bbc9d6e99255`，不沿用实载 `host-c26a6103ceef0a4424fa`。隔离实验台样本不作本次验收。
+
+<a id="final-question-option-descriptions-build-261203"></a>
+
+- 2026-12-03 11:29:08.648，北京时间。结构化 Question 卡的选项说明漏判已修复。V7 `host-1c0e8d8218b9504badf3` / `renderer-0987db009a345fd92267` 通过共享 `closeout`。原生日志实样三种尾部范围均恢复识别，受影响核心选测 17/17。构建真值与镜像一致。uTools 仍实载旧版，原问题卡的双窗同包及实际解除待复验。[L-漏判实样及修复](261114/codex-state-sync/delivery.md#final-question-option-descriptions-261203)
+- 12 月 3 日 11:43 只读复核仍为旧版实载。之后的混合帧和两窗验收修正已进入防复发候选。[#-防复发候选](#same-instance-recurrence-status-261203)
+
+<a id="ezagent-worker-stage-receipt-261202"></a>
+
+- 2026-12-02 17:48:56.602，北京时间。共享 `closeout` 重建通过。从 `public`、`dist` 和本地缓存回读的 uTools 构建为 `V7` / `host-2351d3198634085e0430` / `renderer-355444346071a8c36c5d`，已同步产物真值，收尾调用返回重建。EzAgentPlatform Worker 另用隔离适配树打包及临时签名，通过正常 Core 的后台装载。前台实际加载各沿原验收入口。 [L-平台装载回执](../../../EzAgentPlatform/Docs/worktree-control/260830-plugin-registry.md#eypc-surface-integration-receipt)
+
 <a id="async-question-continuity-status-261202"></a>
 
 - 2026-12-02 18:01:57.940，北京时间。待输入连续性续修候选 `V7` / `host-4e36750ecd7b4116e4e9` / `renderer-fd2ce275bb4420b25ea8` 通过共享 `closeout`。制品与最近成功构建一致，108 组镜像核对通过，构建真值已同步。[L-续修交付](261114/codex-state-sync/delivery.md#async-question-continuity-261202)
-- 含并行改动的工作区候选曾记核心选测 36/36。该结果不属于本提交树。[L-核验记录](261114/codex-state-sync/delivery.md#async-question-continuity-261202)
-- uTools 于 20:18:31.012 实载的是上一候选 `host-4e36750ecd7b4116e4e9`。第 50 包与独立原生名单逐根配对 **9/9**。同包 Main 隐藏、Float 折叠。包仍部分覆盖，`firstComplete` 为空。真实待输入开闭、两窗可见、首个完整包、两组 P95 待核。后续只读仍见两条关系、三条轮次证据不足，不记通过。[L-重载核对](261114/codex-state-sync/delivery.md#async-question-continuity-live-261202)
+- 核心选测 36/36。Host 贯通回放、Side 原生请求结算、CLI 37 项、落盘生命周期及四来源共用场景已通过。[L-核验记录](261114/codex-state-sync/delivery.md#async-question-continuity-261202)
+- uTools 于 20:18:31.012 实载续修候选。第 50 包与独立原生名单逐根配对 **9/9**。同包 Main 隐藏、Float 折叠，完整首包、真实待输入开闭、可见及 P95 仍待取证。[L-重载核对](261114/codex-state-sync/delivery.md#async-question-continuity-live-261202)
 - 本提交树排除完成通知接收和完成已读回执，包含已核的轨道原生读回锚点。生命周期守卫 829，原生未读守卫 54。2026-12-02 21:08:32 的 `closeout` 为 `V7` / `host-8d5bd1bb60dc2c1707cf` / `renderer-95f7cc63ad234deacc4a`。20:18 实载身份不写入本提交。
 
 <a id="codex-async-question-recheck-build-261202"></a>
@@ -32,6 +50,15 @@
 
 - 2026-11-30 17:49:45.243，北京时间。EyPc 接收 Codex 原生选项请求并识别为待输入。V7 候选为 `host-b59364fedaea4d4d167d` / `renderer-1ba7fd796a958f0fb698`，完整 `closeout` 和源码、随包回归已核。[状态修复与回放](261114/codex-state-sync/delivery.md#native-option-picker-261130)
 - 2026-11-30 18:03:16.854，北京时间。重启后实载与上条构建完全匹配。进行中、完成未读以及部分子轮状态已与原生对上。完整首包、两窗可见和原生待输入转换待核。[重启后核验](261114/codex-state-sync/delivery.md#native-option-picker-live-261130)
+
+<a id="codex-completion-wake-receiver-build-261128"></a>
+
+- 2026-11-28 17:48:24.369，北京时间。完成通知接收端改用 Node 计时器，修复 uTools 预加载环境中读入请求前的异常。V7 候选为 `host-1607ffe7534ead05d36a` / `renderer-a2d9457a0cbbcdf72ea2`，`closeout` 和 108 组预加载镜像已核。17:13:22.688 版实载已确认，新版的原生完成回调、首包以及双窗同包可见待复验。[实载与故障回放](261114/codex-state-sync/delivery.md#codex-completion-wake-reload-261128)
+
+<a id="codex-completion-wake-build-261128"></a>
+
+- 2026-11-28 17:13:22.688，北京时间。Codex 完成通知按成员和 Turn 唤醒定向回读，V7 候选为 `host-0e953d59f733f17ed010` / `renderer-02403b1744e4810305a3`。前置 `closeout` 和 108 组预加载镜像已核。用户级通知已接入，统一脚本仍读到 11 月 27 日 22:08 版。新版实载、当前桌面会话的唤醒回执和双窗同包可见待复验。[接线与实机口径](261114/codex-state-sync/delivery.md#codex-completion-wake-261128)
+
 <a id="disconnected-machine-turn-rollover-build-261127"></a>
 
 - 2026-11-27 22:08:10.430，北京时间。修复断线后机器子轮在定向回读确认后继 Turn 时漏用同轮活动的问题。V7 候选为 `host-40f043b019a14e09f6a6` / `renderer-16b67839957404f43272`。`closeout` 通过，107 组预加载镜像一致。统一脚本仍确认实载 19:21:56.621 版，候选实载、热更新 P95 与两窗同包可见待验。[修复、回放与现场](261114/codex-state-sync/delivery.md#disconnected-machine-turn-rollover-261127)
@@ -48,6 +75,11 @@
 <a id="worktree-side-admission-build-261127"></a>
 
 - 2026-11-27 18:39:32.286，北京时间。待输入按当前轮核对，切换工作目录后的新子轮复用已核实的根项目。V7 候选为 `host-9ad8ff0ee390398d918b` / `renderer-178a41eca7aba2d951c5`。`closeout` 通过，当前输入摘要和产物身份已核。统一脚本仍确认 uTools 实载 15:39:07.159 版。[现场与回放](261114/codex-state-sync/delivery.md#worktree-side-admission-261127)
+
+<a id="targeted-completion-unread-build-261127"></a>
+
+- 2026-11-27 15:39:07.159，北京时间。Codex 定向读回补入当前完成轮的原生读执，日志回退同步携带时间和来源精度。V7 候选为 `host-6ab54f2311499327ac13` / `renderer-18cf4942b3daf4556c80`，`closeout` 通过，107 组预加载资源一致。统一脚本仍看到与 20:12:37 候选同内容的 10:40:56 版。新版实载、未读与同轮终态待复验。[现场样本与回放](261114/codex-state-sync/delivery.md#targeted-completion-unread-261127)
+
 <a id="v7-hot-sync-architecture-build-261126"></a>
 
 - 2026-11-26 20:12:37.439，北京时间。Codex 定向补证、V7 按根增量归约和配套验收脚本通过 `closeout`。产物为 `V7` / `host-bad0020f30bd39d9900f` / `renderer-e3ce089d0e5d04078982`，builtAt `2026-11-26T12:12:37.439Z`。107 组预加载资源与当前输入一致。统一脚本仍确认实载 15:18 版。新版状态、两窗同包可见和两组 P95 待重载复验。[实施与验收](261114/codex-state-sync/delivery.md#v7-hot-sync-architecture-261126)

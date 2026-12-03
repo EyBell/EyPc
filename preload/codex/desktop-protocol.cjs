@@ -22,10 +22,9 @@ function codexDesktopIpcVersionAccepted(method, version) {
 
 const STREAM_METHOD = 'thread-stream-state-changed'
 const RUNTIME_TYPES = Object.freeze(['active', 'idle', 'notLoaded', 'systemError'])
-const WAITING_FLAGS = Object.freeze(['waitingOnUserInput', 'waitingOnApproval'])
 const TURN_STATUSES = Object.freeze(['inProgress', 'completed', 'failed', 'interrupted'])
 const GOAL_STATUSES = Object.freeze(['active', 'paused', 'blocked', 'usageLimited', 'budgetLimited', 'complete'])
-const MAX_REQUESTS = 10_000
+const CODEX_DESKTOP_STREAM_MAX_ENTRIES = 10_000
 const MAX_PATCHES = 50_000
 
 function plainRecord(value) {
@@ -59,20 +58,38 @@ function threadAccepted(context, threadId) {
   }
 }
 
-function requestAccepted(context, request) {
-  try {
-    return typeof context.requestSupported === 'function' && context.requestSupported(request) === true
-  } catch {
-    return false
-  }
+function protocolString(value, maximumLength) {
+  return typeof value === 'string' && value.length > 0 && value.length <= maximumLength
+}
+
+function requestShapeAccepted(value) {
+  const request = plainRecord(value)
+  if (!request || !request.method && !request.type) return false
+  return (request.method === undefined || request.method === '' || protocolString(request.method, 120))
+    && (request.type === undefined || request.type === '' || protocolString(request.type, 80))
+}
+
+function requestArrayAccepted(value) {
+  return Array.isArray(value) && value.length <= CODEX_DESKTOP_STREAM_MAX_ENTRIES && value.every(requestShapeAccepted)
+}
+
+function activeFlagAccepted(value) {
+  return protocolString(value, 120)
+}
+
+function activeFlagsAccepted(value) {
+  return Array.isArray(value) && value.length <= CODEX_DESKTOP_STREAM_MAX_ENTRIES && value.every(activeFlagAccepted)
+}
+
+function codexDesktopKnownWaitingFlag(value) {
+  return value === 'waitingOnUserInput' || value === 'waitingOnApproval'
 }
 
 function runtimeAccepted(value) {
   const runtime = plainRecord(value)
   if (!runtime || !RUNTIME_TYPES.includes(runtime.type)) return false
   if (!Object.hasOwn(runtime, 'activeFlags')) return true
-  return Array.isArray(runtime.activeFlags)
-    && runtime.activeFlags.every((flag) => WAITING_FLAGS.includes(flag))
+  return activeFlagsAccepted(runtime.activeFlags)
 }
 
 function turnAccepted(value, requireIdentity = false) {
@@ -98,12 +115,10 @@ function historyAccepted(value) {
   return Boolean(history && history.kind === 'canonical' && historyBodyAccepted(history.history))
 }
 
-function snapshotAccepted(state, context) {
+function snapshotAccepted(state) {
   if (!runtimeAccepted(state.threadRuntimeStatus)) return 'runtime-invalid'
   if (!Array.isArray(state.requests)) return 'requests-missing'
-  if (state.requests.length > MAX_REQUESTS || state.requests.some((request) => !requestAccepted(context, request))) {
-    return 'request-unsupported'
-  }
+  if (!requestArrayAccepted(state.requests)) return 'request-invalid'
   if (Object.hasOwn(state, 'turns')) {
     if (!Array.isArray(state.turns) || state.turns.some((turn) => !turnAccepted(turn))) return 'turns-invalid'
   }
@@ -157,25 +172,23 @@ function valueGoalAccepted(value) {
   return !Object.hasOwn(goal, 'updatedAt') || Number.isFinite(goal.updatedAt)
 }
 
-function patchCriticalAccepted(patch, context) {
+function patchCriticalAccepted(patch) {
   const path = patch.path
   const root = path[0]
   if (root === 'threadRuntimeStatus') {
     if (path.length === 1) return patch.op !== 'remove' && runtimeAccepted(patch.value)
     if (path[1] === 'type') return path.length === 2 && patch.op !== 'remove' && RUNTIME_TYPES.includes(patch.value)
     if (path[1] === 'activeFlags' && path.length === 2) {
-      return patch.op === 'remove' || Array.isArray(patch.value)
-        && patch.value.every((flag) => WAITING_FLAGS.includes(flag))
+      return patch.op === 'remove' || activeFlagsAccepted(patch.value)
     }
-    if (path[1] === 'activeFlags' && path.length === 3) return patch.op === 'remove' || WAITING_FLAGS.includes(patch.value)
+    if (path[1] === 'activeFlags' && path.length === 3) return patch.op === 'remove' || activeFlagAccepted(patch.value)
     return true
   }
   if (root === 'requests') {
     if (path.length === 1) {
-      return patch.op === 'remove' || Array.isArray(patch.value) && patch.value.length <= MAX_REQUESTS
-        && patch.value.every((request) => requestAccepted(context, request))
+      return patch.op === 'remove' || requestArrayAccepted(patch.value)
     }
-    if (path.length === 2) return patch.op === 'remove' || requestAccepted(context, patch.value)
+    if (path.length === 2) return patch.op === 'remove' || requestShapeAccepted(patch.value)
     return true
   }
   if (root === 'threadGoal') {
@@ -223,7 +236,7 @@ function codexDesktopStreamMessageDecision(message, context = {}) {
       return decision('ignore', 'revision-stale', { profile, revision, legacyUnrevisioned })
     }
     if (!state) return decision('recover', 'snapshot-invalid', { profile, revision, legacyUnrevisioned })
-    const failure = snapshotAccepted(state, scope)
+    const failure = snapshotAccepted(state)
     if (failure) return decision('recover', failure, { profile, revision, legacyUnrevisioned })
     return decision('snapshot', legacyUnrevisioned ? 'legacy-snapshot' : 'revisioned-snapshot', {
       profile, revision, legacyUnrevisioned
@@ -252,7 +265,7 @@ function codexDesktopStreamMessageDecision(message, context = {}) {
     if (current.op !== 'remove' && !Object.hasOwn(current, 'value')) {
       return decision('recover', 'patch-invalid', { profile, revision, baseRevision, legacyUnrevisioned })
     }
-    if (!patchCriticalAccepted(current, scope)) {
+    if (!patchCriticalAccepted(current)) {
       return decision('recover', 'patch-value-invalid', { profile, revision, baseRevision, legacyUnrevisioned })
     }
   }
@@ -263,6 +276,8 @@ function codexDesktopStreamMessageDecision(message, context = {}) {
 
 module.exports = {
   CODEX_DESKTOP_IPC_VERSIONS,
+  CODEX_DESKTOP_STREAM_MAX_ENTRIES,
   codexDesktopIpcVersionAccepted,
+  codexDesktopKnownWaitingFlag,
   codexDesktopStreamMessageDecision
 }

@@ -29,6 +29,7 @@ const { readCodexAsyncQuestionReplies } = require('./rollout-evidence.cjs')
 const { desktopReadEvidence, persistedConnectorUnread, parseCodexDesktopUnreadState, codexReadStateContextBinding,
   codexDesktopReadNotificationDecision, codexDesktopUnreadReadFailureReason, codexDesktopPersistedReadBinding,
   createCodexDesktopUnreadRecovery } = require('./desktop-unread-evidence.cjs')
+const { CODEX_DESKTOP_STREAM_MAX_ENTRIES, codexDesktopKnownWaitingFlag } = require('./desktop-protocol.cjs')
 let threadSourceKind = () => 'unknown'
 try {
   const classifier = require('./subagent-discovery.cjs').codexThreadSourceKind
@@ -96,7 +97,19 @@ function createCodexDesktopShadow(dependencies = {}) {
 
   function codexDesktopRuntimeProjection(value) {
     const activity = activityStatus(value)
-    return activity ? { type: activity.status, activeFlags: activity.activeFlags } : null
+    if (!activity) return null
+    const runtime = { type: activity.status }
+    replaceActiveFlagSlots(runtime, Array.isArray(value?.activeFlags) ? value.activeFlags.map(activeFlagSlot) : [])
+    return runtime
+  }
+
+  function activeFlagSlot(flag) {
+    return codexDesktopKnownWaitingFlag(flag) ? flag : null
+  }
+
+  function replaceActiveFlagSlots(runtime, slots) {
+    runtime.activeFlagSlots = slots
+    runtime.activeFlags = runtime.type === 'active' ? [...new Set(slots.filter(Boolean))] : []
   }
 
   function codexRememberDesktopRequestObservations(waitingState, requests) {
@@ -663,7 +676,7 @@ function createCodexDesktopShadow(dependencies = {}) {
     const state = record(change.conversationState)
     const revision = Number.isInteger(change.revision) && change.revision >= 0 ? change.revision : -1
     const runtime = codexDesktopRuntimeProjection(state.threadRuntimeStatus)
-    const requests = Array.isArray(state.requests) && state.requests.length <= 10_000
+    const requests = Array.isArray(state.requests) && state.requests.length <= CODEX_DESKTOP_STREAM_MAX_ENTRIES
       ? projectedRequests(
           state.requests,
           codexDesktopRequestObservationCandidates(previousShadow, waitingState)
@@ -861,38 +874,43 @@ function createCodexDesktopShadow(dependencies = {}) {
       }
       if (patchPath[1] !== 'activeFlags') return false
       if (patchPath.length === 2) {
-        if (operation === 'remove') shadow.runtime.activeFlags = []
-        else if (Array.isArray(source.value)) {
-          shadow.runtime.activeFlags = [...new Set(source.value.filter((flag) => flag === 'waitingOnApproval' || flag === 'waitingOnUserInput'))]
-        } else return false
+        if (operation === 'remove') replaceActiveFlagSlots(shadow.runtime, [])
+        else if (Array.isArray(source.value)) replaceActiveFlagSlots(shadow.runtime, source.value.map(activeFlagSlot))
+        else return false
         return true
       }
       if (patchPath.length !== 3) return false
-      const flags = shadow.runtime.activeFlags || []
+      // An unrecognized flag occupies its native index without contributing waiting evidence.
+      const flags = shadow.runtime.activeFlagSlots || [...(shadow.runtime.activeFlags || [])]
       const index = codexDesktopPatchIndex(patchPath[2], flags.length, operation === 'add')
-      if (index < 0) return false
+      if (index < 0 || operation === 'add' && flags.length >= CODEX_DESKTOP_STREAM_MAX_ENTRIES) return false
       if (operation === 'remove') flags.splice(index, 1)
-      else if (source.value === 'waitingOnApproval' || source.value === 'waitingOnUserInput') {
-        if (operation === 'add') flags.splice(index, 0, source.value)
-        else flags[index] = source.value
-      } else return false
-      shadow.runtime.activeFlags = [...new Set(flags)]
+      else if (operation === 'add') flags.splice(index, 0, activeFlagSlot(source.value))
+      else flags[index] = activeFlagSlot(source.value)
+      replaceActiveFlagSlots(shadow.runtime, flags)
       return true
     }
     if (root !== 'requests') return false
     if (patchPath.length === 1) {
       if (operation === 'remove') shadow.requests = []
-      else if (Array.isArray(source.value) && source.value.length <= 10_000) shadow.requests = projectedRequests(source.value, shadow.requests)
+      else if (Array.isArray(source.value) && source.value.length <= CODEX_DESKTOP_STREAM_MAX_ENTRIES) {
+        shadow.requests = projectedRequests(source.value, shadow.requests)
+      }
       else return false
       return true
     }
     const requests = shadow.requests || []
-    const index = codexDesktopPatchIndex(patchPath[1], requests.length, operation === 'add')
+    const inserting = operation === 'add' && patchPath.length === 2
+    const index = codexDesktopPatchIndex(patchPath[1], requests.length, inserting)
     if (index < 0) return false
     if (patchPath.length === 2) {
-      if (operation === 'remove') requests.splice(index, 1)
-      else if (operation === 'add') requests.splice(index, 0, projectedRequest(source.value))
-      else requests[index] = projectedRequest(source.value, Date.now(), requests[index])
+      if (operation === 'remove') {
+        const [request] = requests.splice(index, 1)
+        if (request.identityExact) (shadow.nativeRequestRemovals ||= new Set()).add(request.observedSequence)
+      } else if (inserting) {
+        if (requests.length >= CODEX_DESKTOP_STREAM_MAX_ENTRIES) return false
+        requests.splice(index, 0, projectedRequest(source.value))
+      } else requests[index] = projectedRequest(source.value, Date.now(), requests[index])
       shadow.requests = requests
       return true
     }

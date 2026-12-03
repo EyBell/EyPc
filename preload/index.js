@@ -2121,7 +2121,8 @@ try {
 } catch {}
 
 const codexRuntimeDiagnostics = codexCliModules.load('runtime-diagnostics.cjs', 'createCodexRuntimeDiagnostics', {
-  runtimeDiagnostics, startCodexServer, sendCodexRpc, process, modules: codexCliModules.summary
+  runtimeDiagnostics, startCodexServer, sendCodexRpc, process, modules: codexCliModules.summary,
+  recordStreamAdmission: event => companionTaskStateBridge?.recordReceipt(event)
 }, true)
 const codexDesktopTaskTurn = codexCliModules.load('desktop-task-turn.cjs', 'createCodexDesktopTaskTurn', {
   getBridge: () => codexEnsureDesktopBridge(), crypto, setTimeout, clearTimeout
@@ -5479,12 +5480,13 @@ class CodexDesktopCompanionBridge {
       reason,
       trustedRevision
     })
-    if (!profile || profile.recoveryIssued || activeRecovery) return
-    profile.recoveryIssued = true
+    if (!profile) return
     recordCodexTaskSync(this.parentThreadIdFor(threadId), 'stream-rejected', {
-      outcome: 'discarded', streamRevision: trustedRevision
+      outcome: 'discarded', reason, streamRevision: trustedRevision
     }, threadId)
     this.publishStreamHealth(previousDegraded)
+    if (profile.recoveryIssued || activeRecovery) return
+    profile.recoveryIssued = true
     this.scheduleWaitingEdgeRefresh(threadId)
   }
 
@@ -5645,6 +5647,7 @@ class CodexDesktopCompanionBridge {
   }
 
   recordRemovedRuntimeWaitingFlags(threadId, previousFlags, currentFlags, currentRequests, sequence = 0, shadow = null) {
+    if (shadow?.runtime?.type === 'active' && shadow.runtime.activeFlagSlots?.includes(null)) return 0
     const current = new Set(Array.isArray(currentFlags) ? currentFlags : [])
     const requestFlags = new Set((Array.isArray(currentRequests) ? currentRequests : [])
       .map(codexDesktopRequestFlag)
@@ -6948,10 +6951,7 @@ class CodexDesktopCompanionBridge {
     const protocolVersion = message?.version
     const threadId = params.conversationId
     const previousForDecision = this.shadows.get(threadId) || this.sideShadows.get(threadId)
-    const decision = codexDesktopProtocol?.codexDesktopStreamMessageDecision(message, {
-      clientId: this.clientId, validThreadId: validCodexThreadId, previousShadow: previousForDecision,
-      requestSupported: (request) => Boolean(codexDesktopRequestFlag(codexRecord(request)))
-    })
+    const decision = codexDesktopProtocol?.codexDesktopStreamMessageDecision(message, { clientId: this.clientId, validThreadId: validCodexThreadId, previousShadow: previousForDecision })
     if (!decision || decision.kind === 'ignore') return
     const currentProfile = this.streamProtocolFor(threadId)
     const trustedRevision = currentProfile?.ownerClientId === ownerClientId && currentProfile.generation === this.streamGeneration ? currentProfile.trustedRevision : null
@@ -6984,6 +6984,7 @@ class CodexDesktopCompanionBridge {
       }
       shadow.waitingState = waitingState
       shadow.ownerClientId = ownerClientId
+      const coverageReason = codexDesktopRequestProjection?.codexDesktopRefreshRequestCoverage(shadow, previousShadow)
       const previousDegraded = this.hasDegradedStreams()
       this.noteStreamProfile(threadId, ownerClientId, { version: protocolVersion, profile: decision.profile, available: true, trustedRevision: decision.revision })
       this.publishStreamHealth(previousDegraded)
@@ -7012,7 +7013,7 @@ class CodexDesktopCompanionBridge {
         shadow,
         previousShadow?.requests
       )
-      if (!waitingUnconfirmed) this.cancelWaitingEdgeRefresh(threadId)
+      if (!waitingUnconfirmed && !coverageReason) this.cancelWaitingEdgeRefresh(threadId)
       this.unreadRecovery?.snapshotAccepted(this, params.conversationId, shadow, previousShadow, ownerClientId)
       const hintedParentThreadId = codexSideParentThreadId(params.conversationId)
       if (shadow.sideConversation && validCodexThreadId(hintedParentThreadId)) {
@@ -7076,7 +7077,8 @@ class CodexDesktopCompanionBridge {
         this.shadows.set(params.conversationId, shadow)
         this.holdUnregisteredStream(params.conversationId, shadow)
       }
-      if (waitingUnconfirmed) this.scheduleWaitingEdgeRefresh(threadId, { preserveOwner: true })
+      if (waitingUnconfirmed || coverageReason && (coverageReason !== previousShadow?.requestCoverageReason
+        || ownerClientId !== previousShadow?.ownerClientId)) this.scheduleWaitingEdgeRefresh(threadId, { preserveOwner: true })
       codexDesktopRequestProjection?.codexDesktopReconcileOwnerTarget?.(this, threadId)
       return
     }
@@ -7102,7 +7104,7 @@ class CodexDesktopCompanionBridge {
     const previousActivity = codexDesktopShadowActivity(liveShadow)
     const wasActive = previousActivity?.status === 'active'
     const previousRuntime = liveShadow.runtime
-      ? { type: liveShadow.runtime.type, activeFlags: [...(liveShadow.runtime.activeFlags || [])] }
+      ? { ...liveShadow.runtime, activeFlags: [...(liveShadow.runtime.activeFlags || [])] }
       : null
     const previousRuntimeFlags = [...(liveShadow.runtime?.activeFlags || [])]
     const previousRequestState = {
@@ -7133,10 +7135,7 @@ class CodexDesktopCompanionBridge {
       if (patchPath[0] === 'requests' || shadow.asyncRequestSetChanged) containsRequestSetPatch = true
       containsCanonicalRunningProgress ||= shadow.canonicalRunningProgress === true
     }
-    if ((shadow.requests || []).some((request) => !codexDesktopRequestFlag(request))) {
-      this.recoverStreamTarget(threadId, ownerClientId, 'request-unsupported', requiredRevision)
-      return
-    }
+    const coverageReason = codexDesktopRequestProjection?.codexDesktopRefreshRequestCoverage(shadow, previousShadow)
     if (codexRejectInternalReviewThread(threadId, shadow.threadSourceKind)) { this.forgetStreamProtocol(threadId); return }
     codexDesktopShadow?.commitCodexDesktopShadowCandidate(liveShadow, shadow)
     shadow = liveShadow
@@ -7151,12 +7150,13 @@ class CodexDesktopCompanionBridge {
       containsActivityPatch = true
     }
     const retainedOpenRequest = this.retainCausallyOpenWaitingRequests(params.conversationId, previousRequestState, shadow)
-    if (waitingUnconfirmed) this.scheduleWaitingEdgeRefresh(threadId, { preserveOwner: true })
-    else this.cancelWaitingEdgeRefresh(threadId)
+    if (waitingUnconfirmed || coverageReason && coverageReason !== previousShadow.requestCoverageReason) {
+      this.scheduleWaitingEdgeRefresh(threadId, { preserveOwner: true })
+    } else if (!coverageReason) this.cancelWaitingEdgeRefresh(threadId)
     shadow.revision = revision
     if (containsRequestSetPatch && !retainedOpenRequest) {
       shadow.requestSetRevision = codexNextLiveEvidenceSequence()
-      shadow.requestSetComplete = true
+      shadow.requestSetComplete = !coverageReason
       shadow.requestSetAuthority = 'provider-live'
     }
     delete shadow.ownerDisconnectedAt
@@ -7220,7 +7220,7 @@ class CodexDesktopCompanionBridge {
         || codexDesktopActivityResolution?.codexDesktopHasResolvedCanonicalRun(shadow, requestClearSequence, currentActivity, currentKnown, codexDesktopRequestCorrelation({ id: currentKnown?.lastTurnId })))
       && shadow.activityEvidence === 'activity-event'
       && Number(shadow.activityEventSequence) > 0
-    if (exactLiveActivityPatch && !shadow.sideConversation && !currentActivity.activeFlags.length) {
+    if (exactLiveActivityPatch && !coverageReason && !shadow.sideConversation && !currentActivity.activeFlags.length) {
       const evidenceThreadId = params.conversationId
       const known = codexActivityInventory.get(evidenceThreadId)
       if (known) {
@@ -15318,7 +15318,7 @@ function recordCodexStreamSync(threadId, shadow, outcome, receivedAt, bridge, pr
   const turn = shadow.currentCanonicalTurn
   const terminalOnly = outcome === 'request-resolution'
   if (!terminalOnly) recordCodexTaskSync(parentThreadId, 'stream-received', {
-    outcome, receivedAt, streamRevision: shadow.revision, phase: shadow.currentCanonicalTurn?.status,
+    outcome, receivedAt, reason: shadow.requestCoverageReason, streamRevision: shadow.revision, phase: shadow.currentCanonicalTurn?.status,
     turnStartedAt: codexTimestampMs(shadow.currentCanonicalTurn?.startedAt)
   }, threadId)
   if (!companionTaskStateBridge?.isWatching?.()) return

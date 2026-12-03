@@ -130,8 +130,7 @@ export function checkCompanionNativeUnread(assetRoot) {
     type: 'broadcast', method: 'thread-stream-state-changed', version: 11, sourceClientId: 'desktop',
     params: { hostId: 'local', conversationId: 'parent', change }
   }, {
-    clientId: 'eypc', validThreadId: id => id === 'parent', previousShadow,
-    requestSupported: request => Boolean(projector.codexDesktopRequestFlag(request))
+    clientId: 'eypc', validThreadId: id => id === 'parent', previousShadow
   })
   const optionPickerSnapshot = { type: 'snapshot', revision: 2,
     conversationState: { threadRuntimeStatus: runtime, requests: [optionPicker] } }
@@ -144,9 +143,13 @@ export function checkCompanionNativeUnread(assetRoot) {
   const picker = project({ shadows: new Map([['parent', pickerShadow]]), sideShadows: new Map() }).interactions
   assert.deepEqual(picker.map(value => [value.taskKey, value.kind, value.state, value.exact]),
     [['root-key', 'user-input', 'opened', true]], 'native option picker emits exact pending input without a runtime flag')
+  const opaque = { method: 'fixture/unknownRequest', id: 19 }
+  assert.equal(decide({ ...optionPickerSnapshot, conversationState: {
+    threadRuntimeStatus: { ...runtime, activeFlags: ['fixtureFutureFlag'] }, requests: [opaque, optionPicker]
+  } }).kind, 'snapshot', 'a structurally valid unknown request or flag does not block a known option picker')
   assert.equal(decide({ ...optionPickerSnapshot, conversationState: { threadRuntimeStatus: runtime,
-    requests: [{ ...optionPicker, method: 'synthetic/unsupported' }]
-  } }).reason, 'request-unsupported', 'unknown requests still require protocol recovery')
+    requests: [null, optionPicker]
+  } }).reason, 'request-invalid', 'a malformed request slot still requires recovery')
   const own = { requestSetComplete: true, requestSetRevision: 20, requests: [] }
   const child = { parentThreadId: 'parent', requestSetComplete: true, requestSetRevision: 21,
     currentCanonicalTurn: { startedAt: 2000 }, requests: [{ type: 'userInput', method: 'requestUserInput', interactionRef: 'a'.repeat(32), observedSequence: 21, identityExact: true }] }

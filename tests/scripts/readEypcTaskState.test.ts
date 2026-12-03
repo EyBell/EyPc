@@ -221,6 +221,31 @@ async function checkTransitions(manifest: unknown, events: unknown[]) {
   }
 }
 
+it('requires the intended host build before scoring otherwise correct same-package receipts', async () => {
+  const hostIdentity = {
+    coreVersion: 'V7', hostAssetId: 'host-current', rendererAssetId: 'renderer-current', builtAt: '2026-12-03T04:39:35.716Z'
+  }
+  const manifest = {
+    schema: 'eypc-task-transition-manifest-v1', hostGeneration: hostA, hostIdentity, deadlineMs: 1_000, transitions: [],
+    presentation: {
+      packageRevision: 4,
+      main: { windowGeneration: 1, counts: { active: 20, input: 0, unread: 0 } },
+      float: { windowGeneration: 3, rows: [{ taskRef: refOf(1), group: 'active', phase: 'running', pinSource: 'native', pinned: true }] }
+    }
+  }
+  const snapshot = transitionSnapshot(1, hostA, origin + 10, [transitionTask(1, 1)], visibleReceipts())
+  const host = { ...hostIdentity, status: 'host-loaded', handshakeAt: origin - 10 }
+  const stale = { ...snapshot, host: { ...host, hostAssetId: 'host-previous' } }
+  const current = { ...snapshot, sequence: 2, host }
+  const orphanReceipts = [{ ...snapshot, host: { ...host, handshakeAt: 0 } }, current]
+
+  expect((await checkTransitions(manifest, [current])).body).toMatchObject({ verdict: 'pass', hostBuild: 'match' })
+  expect((await checkTransitions(manifest, [stale, current])).body).toMatchObject({ verdict: 'mismatch', reason: 'host-build-mismatch' })
+  expect((await checkTransitions(manifest, orphanReceipts)).body).toMatchObject({ verdict: 'pending', reason: 'host-build-unverified' })
+  const rebuilt = { ...current, host: { ...host, builtAt: '2026-12-03T04:45:00.000Z' } }
+  expect((await checkTransitions(manifest, [rebuilt])).body).toMatchObject({ verdict: 'pass', hostBuild: 'same-content' })
+})
+
 it('fails when two of twenty-two transitions are missing even if the observed outputs match', async () => {
   const transitions = Array.from({ length: 22 }, (_, index) => {
     const number = index + 1
@@ -367,6 +392,7 @@ it('keeps host, window, hidden, folded, and missing endpoint states distinct fro
     receipt: { surface: 'main', kind: 'presentation', packageRevision: 4, windowGeneration: 1, outcome: 'hidden', observedAt: origin }
   }])
   expect(hidden.body).toMatchObject({ verdict: 'pending', reason: 'hidden', mismatched: 0 })
+  expect(hidden.body.display.main).toMatchObject({ status: 'pending', reason: 'hidden', visible: false, applied: false })
 
   const foldedManifest = { ...base, presentation: { packageRevision: 4,
     float: { windowGeneration: 3, rows: [{ taskRef: refOf(1), group: 'active', phase: 'running', pinSource: 'native', pinned: true }] } } }
@@ -396,6 +422,114 @@ it('keeps host, window, hidden, folded, and missing endpoint states distinct fro
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
+}, 10_000)
+
+it('reports a same-window visible mismatch with measured fields while applied stays independent', async () => {
+  const task = transitionTask(1, 1)
+  const transition = { id: 'tr-1', taskRef: refOf(1), member: 'main', phase: 'running', turn: 'turn-running', turnStartedAt: 1, expectAt: origin }
+  const manifest = measurementManifest([transition], {
+    presentation: { packageRevision: 4, main: { windowGeneration: 1, counts: { active: 20, input: 0, unread: 0 } } }
+  })
+  const applied = { surface: 'main', kind: 'delivery', packageRevision: 4, windowGeneration: 1, outcome: 'applied', observedAt: origin + 30 }
+  const mismatch = {
+    surface: 'main', kind: 'presentation', packageRevision: 4, windowGeneration: 1,
+    presentation: 'visible', outcome: 'mismatch', counts: { input: 0 }, expectedCounts: { input: 1 },
+    activeCount: 0, expectedActiveCount: 0, observedAt: origin + 40
+  }
+  const current = await checkTransitions(manifest, [transitionSnapshot(1, hostA, origin + 20, [task], [applied, mismatch])])
+  expect(current.body).toMatchObject({
+    verdict: 'mismatch', reason: 'field-mismatch', mismatched: 0, p95Ms: 20,
+    display: { main: { status: 'mismatch', applied: true, visible: true, fields: [{ field: 'input', expected: 1, actual: 0 }] } }
+  })
+  const activeOnly = { ...mismatch, counts: undefined, expectedCounts: undefined, activeCount: 0, expectedActiveCount: 1 }
+  const active = await checkTransitions(manifest, [transitionSnapshot(1, hostA, origin + 20, [task], [applied, activeOnly])])
+  expect(active.body.display.main).toMatchObject({
+    status: 'mismatch', applied: true, fields: [{ field: 'active', expected: 1, actual: 0 }]
+  })
+  const declared = { ...mismatch, counts: { input: 1 }, expectedCounts: { input: 1 }, activeCount: 1, expectedActiveCount: 1 }
+  const unmarked = await checkTransitions(manifest, [transitionSnapshot(1, hostA, origin + 20, [task], [applied, declared])])
+  expect(unmarked.body.display.main).toMatchObject({ status: 'mismatch', reason: 'field-mismatch', applied: true })
+  expect(unmarked.body.display.main.fields).toBeUndefined()
+  const stale = { ...mismatch, windowGeneration: 9, counts: { active: 0 }, expectedCounts: { active: 1 } }
+  const ignored = await checkTransitions(manifest, [transitionSnapshot(1, hostA, origin + 20, [task], [
+    applied,
+    { surface: 'main', kind: 'presentation', packageRevision: 4, windowGeneration: 1, outcome: 'visible', counts: { active: 20, input: 0, unread: 0 }, observedAt: origin + 40 },
+    stale
+  ])])
+  expect(ignored.body).toMatchObject({ verdict: 'pass', mismatched: 0, p95Ms: 20 })
+  expect(ignored.body.display.main).toMatchObject({ status: 'pass', applied: true, visible: true })
+  const both = measurementManifest([transition], {
+    presentation: {
+      packageRevision: 4,
+      main: { windowGeneration: 1, counts: { active: 20, input: 0, unread: 0 } },
+      float: { windowGeneration: 3, rows: [{ taskRef: refOf(1), group: 'active', phase: 'running', pinSource: 'native', pinned: true }] }
+    }
+  })
+  const paired = await checkTransitions(both, [transitionSnapshot(1, hostA, origin + 20, [task], [
+    applied, mismatch,
+    { surface: 'float', kind: 'row', packageRevision: 4, windowGeneration: 3, taskRef: refOf(1), outcome: 'visible', phase: 'running', group: 'active', pinSource: 'native', pinned: true, observedAt: origin + 30 },
+    { surface: 'float', kind: 'delivery', packageRevision: 4, windowGeneration: 3, outcome: 'applied', presentation: 'folded', observedAt: origin + 40 }
+  ])])
+  expect(paired.body).toMatchObject({ verdict: 'mismatch', reason: 'field-mismatch', mismatched: 0, p95Ms: 20 })
+  expect(paired.body.display.main).toMatchObject({ status: 'mismatch', applied: true, fields: [{ field: 'input', expected: 1, actual: 0 }] })
+  expect(paired.body.display.float).toMatchObject({ status: 'pending', reason: 'folded', visible: false, applied: true, firstVisibleMs: 10 })
+  const hidden = await checkTransitions(manifest, [transitionSnapshot(1, hostA, origin + 20, [task], [
+    applied,
+    { surface: 'main', kind: 'presentation', packageRevision: 4, windowGeneration: 1, presentation: 'visible', outcome: 'visible', counts: { active: 20, input: 0, unread: 0 }, observedAt: origin + 35 },
+    { surface: 'main', kind: 'presentation', packageRevision: 4, windowGeneration: 1, presentation: 'hidden', outcome: 'hidden', observedAt: origin + 45 }
+  ])])
+  expect(hidden.body).toMatchObject({ verdict: 'pending', reason: 'hidden', mismatched: 0, p95Ms: 20 })
+  expect(hidden.body.display.main).toMatchObject({ status: 'pending', reason: 'hidden', visible: false, applied: true })
+}, 10_000)
+
+it('settles float visibility only from a target row after folded or background delivery', async () => {
+  const row = { taskRef: refOf(1), group: 'active', phase: 'running', pinSource: 'native', pinned: true }
+  const manifest = measurementManifest([], {
+    presentation: { packageRevision: 4, float: { windowGeneration: 3, rows: [row] } }
+  })
+  const task = transitionTask(1, 1)
+  const visibleRow = {
+    ...row, surface: 'float', kind: 'row', packageRevision: 4, windowGeneration: 3, outcome: 'visible', observedAt: origin + 30
+  }
+  const folded = {
+    surface: 'float', kind: 'delivery', packageRevision: 4, windowGeneration: 3, outcome: 'applied', presentation: 'folded', observedAt: origin + 40
+  }
+  const foldedResult = await checkTransitions(manifest, [transitionSnapshot(1, hostA, origin + 20, [task], [visibleRow, folded])])
+  expect(foldedResult.body).toMatchObject({
+    verdict: 'pending', reason: 'folded', mismatched: 0,
+    display: { float: { status: 'pending', applied: true, visible: false, firstVisibleMs: 10 } }
+  })
+  const background = await checkTransitions(manifest, [transitionSnapshot(1, hostA, origin + 20, [task], [visibleRow, { ...folded, presentation: 'background' }])])
+  expect(background.body.display.float).toMatchObject({ status: 'pending', reason: 'background', visible: false, applied: true, firstVisibleMs: 10 })
+  const expanded = { ...folded, presentation: 'expanded', observedAt: origin + 50 }
+  const receipt = (sequence: number, body: object) => ({ schema: transitionSchema, hostGeneration: hostA, sequence, type: 'receipt', receipt: body })
+  const stillFolded = await checkTransitions(manifest, [
+    transitionSnapshot(1, hostA, origin + 20, [task], [visibleRow, folded]),
+    receipt(2, expanded)
+  ])
+  expect(stillFolded.body.display.float).toMatchObject({ status: 'pending', reason: 'folded', visible: false, firstVisibleMs: 10 })
+  const restored = await checkTransitions(manifest, [
+    transitionSnapshot(1, hostA, origin + 20, [task], [visibleRow, folded]),
+    receipt(2, expanded),
+    receipt(3, { ...visibleRow, observedAt: origin + 60 })
+  ])
+  expect(restored.body.display.float).toMatchObject({ status: 'pass', visible: true, applied: true, firstVisibleMs: 10, visibleMs: 40 })
+  const sameBatch = await checkTransitions(manifest, [transitionSnapshot(1, hostA, origin + 20, [task], [folded, visibleRow])])
+  expect(sameBatch.body.display.float).toMatchObject({ status: 'pending', reason: 'folded', visible: false, applied: true, firstVisibleMs: 10 })
+  const sameClock = { ...visibleRow, observedAt: folded.observedAt }
+  const ambiguousOrder = await checkTransitions(manifest, [transitionSnapshot(8, hostA, origin + 20, [task], [folded, sameClock])])
+  expect(ambiguousOrder.body.display.float).toMatchObject({ status: 'pending', reason: 'folded', visible: false })
+  const stamped = (rowSequence: number) => checkTransitions(manifest, [transitionSnapshot(8, hostA, origin + 20, [task], [
+    { ...folded, receiptSequence: 5 }, { ...expanded, observedAt: folded.observedAt, receiptSequence: 6 },
+    { ...sameClock, receiptSequence: rowSequence }
+  ])])
+  expect((await stamped(4)).body.display.float).toMatchObject({ status: 'pending', reason: 'folded', visible: false, applied: true })
+  expect((await stamped(7)).body.display.float).toMatchObject({ status: 'pass', visible: true, applied: true, visibleMs: 20 })
+  const staleFold = { ...folded, windowGeneration: 9 }
+  const currentWindow = await checkTransitions(manifest, [transitionSnapshot(1, hostA, origin + 20, [task], [visibleRow, { ...folded, presentation: 'expanded' }, staleFold])])
+  expect(currentWindow.body.display.float).toMatchObject({ status: 'pass', visible: true, applied: true, firstVisibleMs: 10 })
+  const inverted = await checkTransitions(manifest, [transitionSnapshot(1, hostA, origin + 20, [task], [{ ...visibleRow, observedAt: origin }])])
+  expect(inverted.body).toMatchObject({ verdict: 'pending', reason: 'time-order', display: { float: { visibleMs: null, firstVisibleMs: null } } })
 }, 10_000)
 
 it('uses the explicit side ordinal and does not treat an old host gap as a mismatch', async () => {

@@ -12,7 +12,10 @@ const { createCompanionTaskKernel: createCompanionTaskKernelRaw } = require('../
   createCompanionTaskKernel(options?: Record<string, unknown>): any
 }
 const { startCompanionTaskStateBridge } = require('../../preload/companion/task-state-bridge.cjs') as {
-  startCompanionTaskStateBridge(options: Record<string, unknown>): { close(): void }
+  startCompanionTaskStateBridge(options: Record<string, unknown>): {
+    close(): void
+    recordReceipt(event: Record<string, unknown>, taskRef?: string): void
+  }
 }
 const {
   codexBranchObservationV7,
@@ -1578,7 +1581,7 @@ describe('CompanionTaskKernel', () => {
       })
       response.setEncoding('utf8')
       response.on('data', (chunk) => { pending += chunk })
-      const takeSnapshot = async () => {
+      const takeSnapshot = async (type = 'snapshot') => {
         const started = Date.now()
         while (Date.now() - started < 2000) {
           const newline = pending.indexOf('\n')
@@ -1586,7 +1589,7 @@ describe('CompanionTaskKernel', () => {
             const line = pending.slice(0, newline)
             pending = pending.slice(newline + 1)
             const event = JSON.parse(line)
-            if (event.type === 'snapshot') return event
+            if (event.type === type) return event
             continue
           }
           await new Promise((resolve) => setTimeout(resolve, 10))
@@ -1596,6 +1599,29 @@ describe('CompanionTaskKernel', () => {
       const subscribed = await takeSnapshot()
       expect(subscribed.package.packageRevision).toBe(first.packageRevision)
       expect(openRefs(subscribed)).toEqual([oldRef])
+      const admissionEvent = { event: 'codex-task-sync', taskRef: taskRef('codex', root.key) }
+      bridge.recordReceipt({ ...admissionEvent, details: { stage: 'stream-rejected', reason: 'fixture-private-reason' } })
+      bridge.recordReceipt({ ...admissionEvent, details: {
+        stage: 'stream-received', reason: 'request-unsupported', streamRevision: 5, request: 'fixture-private-request'
+      } })
+      const admission = await takeSnapshot('inventory')
+      expect(admission.inventory.streamAdmission).toEqual({
+        stage: 'stream-received', reason: 'request-unsupported', streamRevision: 5, observedAt: expect.any(Number),
+        taskRef: admissionEvent.taskRef, memberRef: admissionEvent.taskRef
+      })
+      bridge.recordReceipt({ scope: 'float-bridge', event: 'float-task-presented', outcome: 'visible',
+        packageRevision: first.packageRevision, details: { windowGeneration: 1, phase: 'waiting-input' }
+      }, admissionEvent.taskRef)
+      for (const presentation of ['folded', 'expanded']) {
+        bridge.recordReceipt({ scope: 'float-bridge', event: 'task-package-ack', outcome: 'applied',
+          packageRevision: first.packageRevision, details: { windowGeneration: 1, presentation } })
+      }
+      const presentations = (await readSnapshot()).consumerReceipts as Array<Record<string, any>>
+      const row = presentations.find(receipt => receipt.kind === 'row')
+      const folded = presentations.find(receipt => receipt.presentation === 'folded')
+      const expanded = presentations.find(receipt => receipt.presentation === 'expanded')
+      expect(row?.receiptSequence).toBeLessThan(folded?.receiptSequence)
+      expect(folded?.receiptSequence).toBeLessThan(expanded?.receiptSequence)
       const changes = [
         interaction({ interactionRef: oldRef, state: 'resolved', sequence: 101, turnEpoch: 100, requestSetRevision: 102 }),
         opened(newRef, 102)

@@ -1,5 +1,56 @@
 # Codex 状态改造分批计划与执行进度
 
+<a id="same-instance-recurrence-implementation-261203"></a>
+
+## 12 月 3 日防复发批与同实例订阅
+
+1. 用户批准开工。当前主检出基于 `980d105`，已有并行改动。Codex Desktop 通道专项只读核实，主聊负责 Desktop 帧准入及 Host 接入，CLI 执行单元独立维护同包窗口验收。开工时 uTools 实载 V7 `host-4e36750ecd7b4116e4e9`，与统一脚本返回的当时制品身份不匹配。[L-确认范围与验收](architecture-review-261201.md#same-instance-acceptance-261203)
+2. 接入回放已验证结构准入和语义覆盖分开。混合快照和补丁保留未知请求、标志的索引，已知问答和审批照常准入。精确索引删除以及同成员、同轮、同请求的终结可解除对应实例。部分快照省略已确认问答时，V7 保留待答，直到覆盖恢复或收到足够的解除证据。格式错误仍按原恢复路径处理，匿名同步记录保留允许的分类和拒收原因。[L-协议入口](../../../../preload/codex/desktop-protocol.cjs) · [L-贯通回归](../../../../tests/platform/codexAppServerBridge.test.ts)
+3. Host 定向回归 8 项、异步问答及诊断和未读守卫 173 项，生命周期 841 个检查点、原生未读 67 个检查点和入口预算已核通过。统一脚本在旧实载版读到第 2759 包，进行中 3、待输入 0，首包仍未完整。Main 隐藏，Float 折叠，目标采样为断线补读。[L-现场验收口径](../../../rules/project-runtime.md#companion-incremental-sync-acceptance)
+4. **同实例通道核查。** 实际宿主为 ChatGPT Desktop `26.1120.50957`，build `30866`。目标聊天写锁由内置 App Server `0.171.0-alpha.13.2` 持有。其与桌面助手通过匿名 Unix socket 通信，未发现可供 EyPc 接入的命名监听。旧 Desktop IPC 连接被拒。独立管理端点 `0.169.0` 握手成功，`thread/loaded/list` 返回 0。北京时间 12:22:45 至 12:22:57 被动监听该端点，目标开卡和解除均未观察到，尚未建立同实例订阅和样本。启动改接共享实例涉及重启，既有同 build 报告曾复现改接后仍分成两个实例。[L-既有同实例探针](#shared-app-server-desktop-owner-261128) · [L-同版订阅源码](https://github.com/openai/codex/blob/rust-v0.171.0-alpha.13.2/codex-rs/app-server/src/thread_state.rs#L68) · [L-上游同版复现](https://github.com/openai/codex/issues/41014)
+5. **诊断回执。** 统一脚本的 `--watch` 可读 `inventory.streamAdmission`，含匿名根、成员、修订、已观察阶段和固定原因。回执桥保留 Float 最近一次折叠或后台应用和后续应用，`receiptSequence` 在独立事件与快照内嵌回执间保持同值。实际回执流回放确认未知内容不会进入诊断，较早的可见行、后续折叠与展开仍能按原顺序配对。当前实载仍为上一批占用中的安装包。[L-诊断出口](../../../../preload/companion/task-state-bridge.cjs) · [L-顺序和去敏回归](../../../../tests/platform/companionTaskKernel.test.ts)
+6. **窗口验收。** Main 的明确错数现在保留预期、实测和错态。Float 的折叠、后台、重新展开以同窗回执顺序和目标行验证，首次可见时间另记。旧内嵌回执以可比较的观察时钟判断先后。等时且缺序号的样本保留待核。CLI 39 项通过。V7 内核、诊断及隐私测试另有 261 项通过。[L-验收实现](../../../../scripts/read-eypc-task-state.mjs) · [L-双窗回放](../../../../tests/scripts/readEypcTaskState.test.ts)
+7. **候选与实载。** 北京时间 12:39:35.716 构建通过，候选 V7 `host-c26a6103ceef0a4424fa` / `renderer-71af5cf32dda39e46124`。输入摘要与成功回执匹配，源码、`public` 和 `dist` 的 108 组入口及模块逐字一致，产品构建真值已同步。12:40 回读仍实载 `host-4e36750ecd7b4116e4e9`。旧版 #2788 未完整，Main 第 1 代隐藏，Float 第 3 代折叠。原生逐根对账、待输入真实开闭、同包可见、完整首包及两组 P95 均待本批现场取证。[L-项目状态](../../PROJECT_STATUS.md#same-instance-recurrence-status-261203) · [L-现场验收口径](../../../rules/project-runtime.md#companion-incremental-sync-acceptance)
+8. **核心巡检。** 本批变更对应的核心选测 36/36 通过，覆盖 V7 共用链路、多来源故障隔离、Host 开闭、双窗验收、镜像及运行身份。候选按主检出当前运行输入构建，涵盖开始时已有的并行改动。发布及整批现场验收保持待办。[L-核心映射](../../../knowledge/core-verification-map.json)
+
+<a id="shared-subscription-protocol-261203"></a>
+
+### 12 月 3 日共享订阅协议实证
+
+1. 用 Desktop 同版本的 `0.171.0-alpha.13.2`、临时 Codex home、回环鉴权 WebSocket 和本地模拟模型验证。两个独立客户端连接同一个 App Server。观察端对已加载活跃成员调用 `thread/resume`，仅传成员 ID 和 `excludeTurns`，原客户端仍持有同一 Turn。Plan 的阻塞请求和 Default 的非阻塞请求均收到匹配的 `item/tool/requestUserInput` 与 `serverRequest/resolved`。只做 `thread/read` 的第三端看见待输入标志，主动附加后才收到当时尚未回答的同号请求。[L-App Server 事件与线程状态](https://learn.chatgpt.com/docs/app-server#events)
+2. 另用 `request_user_input_async` 独立造样。观察端收到同成员、同 Turn、同调用的 `item/started` 和 `item/completed`，其中 `agentMessage` 携带 `delivery=async` 和 `questions`。使用结构化答复后，观察端在原 Turn 收到对应 `userMessage` 条目。此路径无 `item/tool/requestUserInput` 或 `serverRequest/resolved`。最终回复中的结构化 Question 卡仍沿既有证据判断，见下节现场样本。[L-同版异步工具源码](https://github.com/openai/codex/blob/rust-v0.171.0-alpha.13.2/codex-rs/core/src/tools/handlers/request_user_input_async.rs) · [#-截图卡实样](#final-question-option-descriptions-261203)
+3. Astra 独立用 `0.171.0-alpha.13.2` 和 `0.169.0` 核 Unix socket。每版均以一端直连、另一端经官方 `app-server proxy --sock` 转发，收到同一 Plan 请求的实时开闭及迟加入重放，仍由原客户端答复。`thread/resume` 按成员附加。`thread/loaded/list` 与随后请求之间有卸载竞态，生产自动附加须有稳定归属及不会重开成员的条件。[L-官方代理入口](https://github.com/openai/codex/blob/rust-v0.171.0-alpha.13.2/codex-rs/cli/src/app_server_proxy.rs) · [L-同版待答重放](https://github.com/openai/codex/blob/rust-v0.171.0-alpha.13.2/codex-rs/app-server/src/request_processors/thread_lifecycle.rs#L1330)
+4. 当前桌面使用私有 stdio。旧 Desktop IPC 拒连，管理 socket 握手后加载成员数仍为 0，且其监听进程未持目标聊天的写锁。公开协议没有原子附加已加载成员的入口。同构建的自动共享选路被桌面启动覆盖挡住，显式 WebSocket 仍需用隔离桌面配置证明 `codex_app` 能用。正常组仍缺现场样本。[L-本机构建复现](https://github.com/openai/codex/issues/41014) · [L-桌面工具连通缺口](https://github.com/openai/codex/issues/47425)
+5. 统一脚本的现场清单可固定 `hostIdentity`。回放用每个同代任务包的实载握手对照核心及 Host、Renderer 标识。一旦混入旧版返回 `host-build-mismatch`，缺握手返回 `host-build-unverified`。旧清单保持兼容。定向回归覆盖双窗回执相符但构建不符的反例，CLI 40 项通过，当前现场旧包也触发预期拒收。[L-脚本使用](../../../rules/project-runtime.md#companion-incremental-sync-acceptance) · [L-验收回归](../../../../tests/scripts/readEypcTaskState.test.ts)
+6. 北京时间 13:57:32.773，V7 `host-c26a6103ceef0a4424fa` / `renderer-71af5cf32dda39e46124` 重建通过，资产标识与上一候选相同。成功回执、输入摘要和 108 组源码、`public`、`dist` 文件一致。uTools 仍实载 `host-4e36750ecd7b4116e4e9`。旧版第 2918 包未完整，Main 隐藏，Float 在发布后 119 毫秒应用该包，缺同包可见行。新版实载、原生名单、开闭、双窗同包可见及两组 P95 继续待验。[L-项目状态](../../PROJECT_STATUS.md#same-instance-recurrence-status-261203)
+
+<a id="shared-desktop-tool-acceptance-261203"></a>
+
+### 12 月 3 日新版实载与桌面工具核查
+
+1. 北京时间 14:10:28.748，uTools 握手实载 13:57:32.773 构建的 V7 `host-c26a6103ceef0a4424fa`。统一脚本核对实载、制品和成功回执为 `match`，随后启动同代监听。首个读取的第 25 包仍在核验中，Main 为隐藏，Float 已应用。[L-统一脚本](../../../rules/project-runtime.md#companion-incremental-sync-acceptance)
+2. 监听覆盖第 25 至 33 包。两次原生列表取样的进行中根相同，逐条回读最新 Turn 后，以原生开始秒唯一对应 5 个根。第 33 和 47 包的进行中分组及角标名单均为 5/5，包内待输入为 0。第 47 包 Main 收包 25 毫秒后保持隐藏，Float 收包 121 毫秒、应用 122 毫秒后仍折叠。关系和轮次覆盖未齐，统一脚本将完整名单及两窗可见判为待核。同代监听内尚无正常订阅回执或完整首包。[L-名单和展示验收](../../../rules/project-runtime.md#companion-task-count-acceptance)
+3. 隔离启动第二个同版 Desktop，经 `CODEX_APP_SERVER_WS_URL` 与观察端连接同一个临时 App Server。外置启动未注册 `codex_app`，在隔离线程执行只读 `list_threads` 返回 `unknown MCP server`。外置连接已核，桌面工具复验失败。当前在用的私有 App Server 无热接入端点。[L-外置 WebSocket 的上游复现](https://github.com/openai/codex/issues/47425)
+4. 隔离改走桌面启动入口。临时启动器保留桌面传给原签名 CLI 的配置与环境，双向转发桌面的 stdio 到该 CLI 的用户私有 Unix socket。观察端连入同一端点。用官方安装包的随附市场在隔离 Codex home 的受管路径注册插件后，原生授权仍有效，`codex_app.list_threads` 实际返回内容。当前现场回执以在用实例为准。[L-App Server Unix 传输](https://learn.chatgpt.com/docs/app-server#protocol) · [#-在用实例对账](#running-desktop-parity-261203)
+
+<a id="running-desktop-parity-261203"></a>
+
+### 12 月 3 日在用 Codex 与 EyPc 现场对账
+
+1. 用户纠正了取证对象。本轮只读在用 Codex Desktop 及同时间的 EyPc 实载任务包。已结束此前启动的临时验证进程。在用 Desktop 与其 App Server 继续运行。
+2. 北京时间 14:27:06.881 至 14:28:12.548，两次桌面原生名单均包含同一组 4 个进行中根。逐条回读最新 Turn 后，第 78 包的进行中分组和角标名单各匹配 4/4。样本的 4 个活跃根均无 `waitingOnUserInput` 标志，包内待输入为 0。同代监听第 74 至 78 包期间无匹配开闭样本。关系和轮次仍有覆盖缺口，完整名单与首个完整包待核。[L-统一脚本](../../../rules/project-runtime.md#companion-incremental-sync-acceptance)
+3. 第 78 包于 14:28:10.183 发布。Main 第 1 代 26 毫秒收包且隐藏。Float 第 3 代 99 毫秒收包、101 毫秒应用且折叠。双窗同包可见待核。当前窗口内没有可信同实例订阅和独立开闭事件可用于时延分组。[L-同包展示验收](../../../rules/project-runtime.md#companion-task-count-acceptance)
+
+<a id="final-question-option-descriptions-261203"></a>
+
+## 12 月 3 日已完成轮次的 Question 卡漏判
+
+1. 用户提供了另一聊天中的原生 Question 卡。北京时间 11:21:11.461，该轮在最终回复发出 `:::question_for_user` 卡，11:21:15.500 生成完成。随后 Codex 只读接口报告 `idle`，卡片仍可回答。第 2536 包按原生开轮和终态时间配对到同一个根，显示已完成，请求引用为空。[L-同包核对口径](../../../rules/project-runtime.md#companion-task-count-acceptance)
+2. 本聊天的对照样本由 `request_user_input_async` 生成。11:23:29.445 开卡，405 毫秒后进入第 2523 包。11:24:27.189 收到同一请求的结构化答复，340 毫秒后在第 2525 包解除。官方协议的异步提问由 `AgentMessage` 携带 `delivery` 和 `questions`。`item/tool/requestUserInput`、审批和 MCP 表单各有独立请求及结算事件。[L-异步问题协议](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/items.rs) · [L-App Server 请求合同](https://learn.chatgpt.com/docs/app-server)
+3. 最终回复卡的两个选项各带缩进说明，选项之间有空行。旧解析器把第一项说明后的空行记成题干段落结束，随后拒绝第二项说明。已将题干段落检查限定在第一个选项之前，带说明的编号选项沿既有最终消息及同轮完成证据进入 V7。[L-落盘解析](../../../../preload/codex/rollout-evidence.cjs#L95)
+4. 实样在 256 KiB、1 MiB、4 MiB 三种尾部范围均由旧版漏判转为新版命中。匿名回归从结构化消息及同轮完成事件进入 V7，核对待输入角标、原生轮次完成、空请求集保持待答、后继轮解除和迟到旧卡拒收。生命周期 841 个检查点和受影响核心选测 17 项均通过。[L-贯通回归](../../../../scripts/check-companion-lifecycles.mjs)
+5. 北京时间 11:29:08.648 的 V7 候选 `host-1c0e8d8218b9504badf3` / `renderer-0987db009a345fd92267` 已通过 `closeout`，新版解析器在源码、`public` 和 `dist` 中一致。uTools 仍实载 `host-4e36750ecd7b4116e4e9`。新版现场待核原任务的待输入角标、两窗同包结果和该卡的解除。[L-项目状态](../../PROJECT_STATUS.md#final-question-option-descriptions-build-261203)
+
 <a id="async-question-continuity-261202"></a>
 
 ## 12 月 2 日待输入连续性与 V7 换包续修

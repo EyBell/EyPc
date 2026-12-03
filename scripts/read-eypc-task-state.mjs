@@ -37,7 +37,7 @@ const CONNECTION_MODES = new Set(['normal', 'disconnected'])
 const HOT_UPDATE_LIMITS_MS = { normal: 2_000, disconnected: 5_000 }
 const TARGETED_DISPATCH_LIMIT_MS = 1_000
 const SAMPLE_SEGMENTS = new Set(['full', 'page', 'tail', 'targeted'])
-const PENDING_REASONS = new Set(['endpoint-unavailable', 'host-timeout', 'host-disconnected', 'host-unavailable', 'endpoint-mismatch', 'invalid-response', 'watch-behind', 'host-changed', 'window-changed'])
+const PENDING_REASONS = new Set(['endpoint-unavailable', 'host-timeout', 'host-disconnected', 'host-unavailable', 'endpoint-mismatch', 'invalid-response', 'watch-behind', 'host-changed', 'window-changed', 'host-build-unverified', 'host-build-mismatch'])
 const args = process.argv.slice(2)
 const watch = args.includes('--watch')
 const summary = args.includes('--summary')
@@ -219,11 +219,15 @@ function compareVersions(left, right) {
   return left.builtAt === right.builtAt ? 'match' : 'same-content'
 }
 
+function loadedVersionIdentity(host) {
+  return host?.status === 'host-loaded' && Number.isSafeInteger(host.handshakeAt) && host.handshakeAt > 0
+    ? versionIdentity(host) : null
+}
+
 async function checkLoadedVersion(readEndpoint) {
   const { event, reason } = await readSnapshot(readEndpoint)
-  const { status: hostStatus, handshakeAt, windowGeneration } = event?.host ?? {}
-  const loaded = hostStatus === 'host-loaded' && Number.isSafeInteger(handshakeAt) && handshakeAt > 0
-    ? versionIdentity(event.host) : null
+  const { handshakeAt, windowGeneration } = event?.host ?? {}
+  const loaded = loadedVersionIdentity(event?.host)
   const artifact = readVersionIdentity(() => require('../dist/runtime-identity.cjs'))
   const lastSuccessfulBuild = readVersionIdentity(() => {
     const state = JSON.parse(readFileSync(new URL('../.codex/build-hook/state.json', import.meta.url), 'utf8'))
@@ -290,9 +294,13 @@ function readForbidden(forbidden) {
 
 function readManifest(file) {
   const manifest = boundedJson(file, MAX_MANIFEST_BYTES)
-  assertKeys(manifest, new Set(['schema', 'hostGeneration', 'deadlineMs', 'sloP95Ms', 'hotUpdate', 'segments', 'transitions', 'presentation', 'roster']))
+  assertKeys(manifest, new Set(['schema', 'hostGeneration', 'hostIdentity', 'deadlineMs', 'sloP95Ms', 'hotUpdate', 'segments', 'transitions', 'presentation', 'roster']))
   if (manifest.schema !== 'eypc-task-transition-manifest-v1' || !HOST_GENERATION.test(manifest.hostGeneration)
     || !safeCount(manifest.deadlineMs)) throw new Error('manifest')
+  if (manifest.hostIdentity !== undefined) {
+    assertKeys(manifest.hostIdentity, new Set(['coreVersion', 'hostAssetId', 'rendererAssetId', 'builtAt']))
+    if (!versionIdentity(manifest.hostIdentity)) throw new Error('manifest')
+  }
   if (manifest.sloP95Ms !== undefined && (!safeCount(manifest.sloP95Ms) || manifest.sloP95Ms < 1)) throw new Error('manifest')
   if (manifest.hotUpdate !== undefined && typeof manifest.hotUpdate !== 'boolean') throw new Error('manifest')
   const segmentIds = manifest.segments === undefined ? new Set() : readSegments(manifest.segments)
@@ -618,16 +626,65 @@ function receiptItems(events) {
   const items = []
   for (const event of events) {
     if (event.type === 'snapshot' && Array.isArray(event.consumerReceipts)) {
-      for (const receipt of event.consumerReceipts) items.push({ hostGeneration: event.hostGeneration, sequence: event.sequence, receipt })
+      for (const receipt of event.consumerReceipts) {
+        const stamped = positiveClock(receipt?.receiptSequence)
+        items.push({ hostGeneration: event.hostGeneration, sequence: event.sequence, receipt,
+          receiptSequence: stamped !== null && stamped <= event.sequence ? stamped : null })
+      }
     } else if (event.type === 'receipt' && event.receipt && typeof event.receipt === 'object') {
-      items.push({ hostGeneration: event.hostGeneration, sequence: event.sequence, receipt: event.receipt })
+      items.push({ hostGeneration: event.hostGeneration, sequence: event.sequence,
+        receiptSequence: event.sequence, receipt: event.receipt })
     }
   }
   return items.filter((item) => item.receipt && typeof item.receipt === 'object' && safeCount(item.receipt.packageRevision))
 }
 
+function receiptOrder(left, right) {
+  if (left.receiptSequence !== null && right.receiptSequence !== null) return left.receiptSequence - right.receiptSequence
+  // An older snapshot bounds when its receipts could have occurred. Within
+  // legacy snapshots, delivery and row arrays have no shared sequence order.
+  if (left.receiptSequence !== null && left.receiptSequence > right.sequence) return 1
+  if (right.receiptSequence !== null && right.receiptSequence > left.sequence) return -1
+  const leftAt = positiveClock(left.receipt.observedAt)
+  const rightAt = positiveClock(right.receipt.observedAt)
+  return leftAt !== null && rightAt !== null ? leftAt - rightAt : 0
+}
+
 function latestItem(items) {
-  return items.reduce((best, item) => !best || item.sequence >= best.sequence ? item : best, null)
+  return items.reduce((best, item) => !best || receiptOrder(item, best) >= 0 ? item : best, null)
+}
+
+function floatOccluded(item) {
+  const receipt = item.receipt
+  if (receipt.kind === 'delivery' && receipt.outcome === 'applied'
+    && (receipt.presentation === 'folded' || receipt.presentation === 'background')) return true
+  return receipt.kind === 'presentation' && NON_VISIBLE.has(receipt.outcome)
+}
+
+function mainMismatchFields(receipt) {
+  const fields = []
+  const actual = receipt.counts
+  const expected = receipt.expectedCounts
+  if (actual && typeof actual === 'object' && expected && typeof expected === 'object') {
+    for (const key of BADGES) {
+      if (!safeCount(actual[key]) || !safeCount(expected[key]) || actual[key] === expected[key]) continue
+      fields.push({ field: key, expected: expected[key], actual: actual[key] })
+    }
+  }
+  if (safeCount(receipt.activeCount) && safeCount(receipt.expectedActiveCount)
+    && receipt.activeCount !== receipt.expectedActiveCount && !fields.some((field) => field.field === 'active')) {
+    fields.push({ field: 'active', expected: receipt.expectedActiveCount, actual: receipt.activeCount })
+  }
+  return fields
+}
+
+function firstRowDelay(windowed, rows, published) {
+  const wanted = new Set(rows.map((row) => row.taskRef))
+  const first = windowed.filter((item) => item.receipt.kind === 'row' && wanted.has(item.receipt.taskRef)
+    && (item.receipt.outcome === 'visible' || item.receipt.presentation === 'visible'))
+    .reduce((best, item) => !best || receiptOrder(item, best) < 0 ? item : best, null)
+  if (!first) return {}
+  return { firstVisibleMs: elapsedMs(published, first.receipt.observedAt) }
 }
 
 function eventClock(event) {
@@ -1274,9 +1331,22 @@ function checkSurface(manifest, events, surface) {
     || windowed.some(({ receipt }) => outOfOrder(published, receipt.observedAt))
   stages.receivedMs = elapsedMs(published, timeOf('delivery', 'received'))
   stages.appliedMs = elapsedMs(published, timeOf('delivery', 'applied'))
-  const hiding = latestPresentation && NON_VISIBLE.has(latestPresentation.receipt.outcome) ? latestPresentation : null
   if (surface === 'main') {
-    if (hiding) return { ...stages, status: 'pending', reason: hiding.receipt.outcome }
+    const hiding = latestPresentation && presentations.find(item => NON_VISIBLE.has(item.receipt.outcome)
+      && receiptOrder(item, latestPresentation) >= 0)
+    if (hiding) {
+      return { ...stages, status: 'pending', reason: hiding.receipt.outcome, visible: hiding.receipt.presentation === 'visible' }
+    }
+    const presented = latestPresentation?.receipt
+    if (presented?.presentation === 'visible' && presented.outcome === 'mismatch') {
+      const fields = mainMismatchFields(presented)
+      return {
+        ...stages, status: 'mismatch', reason: 'field-mismatch',
+        ...(fields.length ? { fields } : {}),
+        visibleMs: elapsedMs(published, latestPresentation.receipt.observedAt),
+        ...(correct.intermediate ? { intermediate: true } : {})
+      }
+    }
     const visiblePresentation = latestPresentation?.receipt.outcome === 'visible' ? latestPresentation : null
     if (!visiblePresentation) {
       const delivery = latestItem(windowed.filter((item) => item.receipt.kind === 'delivery'))
@@ -1288,37 +1358,38 @@ function checkSurface(manifest, events, surface) {
     const checked = applyButton(main, visiblePresentation.receipt, expected.continueTask)
     return timeConflict && checked.status === 'pass' ? { ...checked, status: 'pending', reason: 'time-order', visibleMs: null } : checked
   }
-  if (hiding && ['hidden', 'folded'].includes(hiding.receipt.outcome)) {
-    return { ...stages, status: 'pending', reason: hiding.receipt.outcome, visible: false, ...(correct.intermediate ? { intermediate: true } : {}) }
+  const seen = firstRowDelay(windowed, expected.rows, published)
+  const intermediate = correct.intermediate ? { intermediate: true } : {}
+  const occlusion = latestItem(windowed.filter(floatOccluded))
+  const rows = expected.rows.map(row => ({ row, receipt: latestItem(windowed.filter(item => item.receipt.kind === 'row'
+    && item.receipt.taskRef === row.taskRef && (!occlusion || receiptOrder(item, occlusion) > 0)))?.receipt }))
+  if (occlusion && rows.some(({ receipt }) => !receipt)) {
+    const presentation = occlusion.receipt.kind === 'delivery' ? occlusion.receipt.presentation : occlusion.receipt.outcome
+    return { ...stages, status: 'pending', reason: presentation, visible: false, ...seen, ...intermediate }
   }
-  if (hiding) {
-    const newestRow = latestItem(windowed.filter((item) => item.receipt.kind === 'row'))
-    if (!newestRow || hiding.sequence >= newestRow.sequence) return { ...stages, status: 'pending', reason: hiding.receipt.outcome }
-  }
+  stages.visible = rows.every(({ receipt }) => receipt?.outcome === 'visible' || receipt?.outcome === 'mismatch')
   let rowStatus = 'pass'
   let rowReason = 'ok'
   const rowTimes = []
   const dispatch = []
-  for (const row of expected.rows) {
-    const latestRow = latestItem(windowed.filter((item) => item.receipt.kind === 'row' && item.receipt.taskRef === row.taskRef))
-    const rowVerdict = compareRow(latestRow?.receipt, selected.package, row)
-    if (rowVerdict === 'mismatch') return { ...stages, status: 'mismatch', reason: 'field-mismatch' }
+  for (const { row, receipt } of rows) {
+    const rowVerdict = compareRow(receipt, selected.package, row)
+    if (rowVerdict === 'mismatch') return { ...stages, status: 'mismatch', reason: 'field-mismatch', ...seen, ...intermediate }
     if (rowVerdict !== 'match') {
       rowStatus = 'pending'
       rowReason = rowVerdict
     } else {
-      rowTimes.push(elapsedMs(published, latestRow.receipt.observedAt))
+      rowTimes.push(elapsedMs(published, receipt.observedAt))
       if (row.continueTask !== undefined) dispatch.push(checkContinueDispatch(selected.package, row))
     }
   }
-  const intermediate = correct.intermediate ? { intermediate: true } : {}
   const actionVerdict = dispatch.find(action => action.status === 'mismatch') || dispatch.find(action => action.status === 'pending')
   const actionDetails = dispatch.length ? { dispatch } : {}
-  if (actionVerdict?.status === 'mismatch') return { ...stages, status: 'mismatch', reason: actionVerdict.reason, ...actionDetails, ...intermediate }
+  if (actionVerdict?.status === 'mismatch') return { ...stages, status: 'mismatch', reason: actionVerdict.reason, ...seen, ...actionDetails, ...intermediate }
   return rowStatus === 'pass'
     ? { ...stages, ...(timeConflict || actionVerdict ? { status: 'pending', reason: timeConflict ? 'time-order' : actionVerdict.reason } : {}),
-      visibleMs: rowTimes.every(value => value !== null) && !timeConflict ? Math.max(...rowTimes) : null, ...actionDetails, ...intermediate }
-    : { ...stages, status: 'pending', reason: rowReason, ...actionDetails, ...intermediate }
+      visibleMs: rowTimes.every(value => value !== null) && !timeConflict ? Math.max(...rowTimes) : null, ...seen, ...actionDetails, ...intermediate }
+    : { ...stages, status: 'pending', reason: rowReason, ...seen, ...actionDetails, ...intermediate }
 }
 
 function compareMain(receipt, taskPackage, expected) {
@@ -1584,7 +1655,20 @@ function inventorySummary(events, host) {
   }
 }
 
+function checkExpectedHostBuild(manifest, events) {
+  const builds = snapshotsOf(events, manifest.hostGeneration).map(event =>
+    compareVersions(loadedVersionIdentity(event.host), manifest.hostIdentity))
+  if (builds.includes('mismatch')) return 'mismatch'
+  if (!builds.length || builds.includes('unverified')) return 'unverified'
+  return builds.includes('same-content') ? 'same-content' : 'match'
+}
+
 function evaluateTransitions(manifest, events, disconnectAfter = null, incompleteReplay = false) {
+  const hostBuild = manifest.hostIdentity ? checkExpectedHostBuild(manifest, events) : undefined
+  if (hostBuild === 'mismatch' || hostBuild === 'unverified') {
+    const reason = hostBuild === 'mismatch' ? 'host-build-mismatch' : 'host-build-unverified'
+    return { ...pendingCheck(manifest, reason), verdict: hostBuild === 'mismatch' ? 'mismatch' : 'pending', hostBuild }
+  }
   const unique = dedupeEvents(events)
   const transitions = manifest.transitions.length || manifest.hotUpdate ? checkTransitionsAgainst(manifest, unique, disconnectAfter, incompleteReplay) : {
     status: 'pass', reason: 'ok', expected: 0, timely: 0, missing: 0, timeout: 0, mismatched: 0, pending: 0,
@@ -1606,6 +1690,7 @@ function evaluateTransitions(manifest, events, disconnectAfter = null, incomplet
     verdict: selected.status === 'fail' ? 'fail' : selected.status,
     reason: selected.reason,
     hostGeneration: manifest.hostGeneration,
+    ...(hostBuild ? { hostBuild } : {}),
     expected: transitions.expected,
     timely: transitions.timely,
     ...(transitions.closedBeforePublication ? { closedBeforePublication: transitions.closedBeforePublication } : {}),

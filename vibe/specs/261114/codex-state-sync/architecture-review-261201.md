@@ -2,7 +2,7 @@
 
 EyPc 将沿现有 V7 统一任务证据准入和对账。实时事件、定向补读与冷启动共用身份、开闭顺序和完整性规则。验收按根任务、成员、轮次和请求实例核对，再与同一任务包的窗口及动作回执配对。
 
-**目录** · [#-需求与预期](#requirements) · [#-已确认范围](#scope) · [#-首批状态反例](#source-findings) · [#-首批验收盲区](#verification-findings) · [#-本轮代码回放](#follow-up-findings) · [#-Astra 复核](#astra-review) · [#-已选架构](#direction) · [#-短请求的处理](#short-request) · [#-待输入续修提案](#follow-up-design) · [#-实载复验](#host-evidence) · [#-验收与实施顺序](#implementation) · [#-评审状态](#open-questions) · [#-开发与交付预设](#development-presets) · [#-执行细化](#execution-breakdown)
+**目录** · [#-需求与预期](#requirements) · [#-已确认范围](#scope) · [#-首批状态反例](#source-findings) · [#-首批验收盲区](#verification-findings) · [#-本轮代码回放](#follow-up-findings) · [#-Astra 复核](#astra-review) · [#-已选架构](#direction) · [#-短请求的处理](#short-request) · [#-待输入续修提案](#follow-up-design) · [#-实载复验](#host-evidence) · [#-验收与实施顺序](#implementation) · [#-评审状态](#open-questions) · [#-开发与交付预设](#development-presets) · [#-执行细化](#execution-breakdown) · [#-复发归因与防复发方案](#recurrence-root-cause-261203)
 
 <a id="requirements"></a>
 
@@ -12,6 +12,7 @@ EyPc 将沿现有 V7 统一任务证据准入和对账。实时事件、定向�
 
 - **a-1-1** 比较当前补救路径与可行的整体架构方案。
 - **a-1-2** 查已遇到的状态错误是否仍会重复，找出同类原因、遗漏场景和既有检查的盲区。
+- **a-1-3** 对复发样本逐条确定最早出错的环节，覆盖原生观测、EyPc 接入、V7 裁决与发布、实际展示及验收读取。将已确认的错态纳入端到端回归。[#-复发归因与防复发方案](#recurrence-root-cause-261203)
 
 ### a-2. 需求理解
 
@@ -39,10 +40,11 @@ EyPc 将沿现有 V7 统一任务证据准入和对账。实时事件、定向�
 - **b-1-2** 原进行中漏计的三条根任务已经回放。旧登记结果为 2 条，读到 SQLite 登记后为 3 条。此前本地候选通过 35 组核心巡检。[L-漏计记录](delivery.md#codex-native-project-registry-261130) · [L-候选回执](../../PROJECT_STATUS.md#native-registry-entry-diagnostics-build-261201)
 - **b-1-3** 12 月 1 日 16:25 北京时间，只读核对仍实载 11 月 30 日 18:38 版。第 316 包未完整，Main 隐藏，Float 已应用。[#-最新实载取样](#host-evidence)
 
-### b-2. 12 月 2 日确认的范围
+### b-2. 12 月 2 日至 3 日确认的范围
 
 - **b-2-1** 深查 Codex 原生采集到 V7 发布的冷启动、实时更新与断线恢复。核对共用内核、Main、Float、快捷入口及其验证覆盖。
 - **b-2-2** Claude、Cursor、Orca 先对照共用链路。出现同类异常时，再追对应来源的原生适配器。
+- **b-2-3** 12 月 3 日，用户确认将 Codex Desktop 同实例实时订阅纳入本批整体验收。[#-本批结项条件](#same-instance-acceptance-261203)
 
 <a id="source-findings"></a>
 
@@ -120,7 +122,7 @@ P1 以可复现的待输入误报、漏报或验收误通过定级。每项影�
 
 ### d-1. 确认方向
 
-- **d-1-1** 12 月 2 日，用户选择「统一 V7 证据准入和对账」。完整快照用于冷启动与断线恢复。官方同实例订阅可作为后续证据来源独立验证，本方案可在现有接入条件下推进。
+- **d-1-1** 用户选择「统一 V7 证据准入和对账」。同实例推送用于正常实时取证，完整快照和持久证据用于冷启动与断线恢复。两条路径可以并行验证，结果均纳入本批结项。[#-本批结项条件](#same-instance-acceptance-261203)
 - **d-1-2** 来源适配器核对身份、版本和覆盖，并提交可以归约的事实。V7 统一产出根相位、角标、分组、快捷候选和动作资格。Main 与 Float 按各自窗口代次回执；对账输入来自独立原生样本。[L-V7 证据归约](../../../../preload/companion/task-kernel.cjs#L3065) · [L-同包验收](../../../rules/project-runtime.md#companion-task-count-acceptance)
 
 ```mermaid
@@ -219,6 +221,7 @@ flowchart LR
 | **e-3-10** | 已正确开卡，答复前完整包遗漏 Q，或中间缺字段、回放先结束。另测答复后的等待残留和关闭后复开。 | 完整包遗漏报首错版。缺字段或观察不全报待核。已核的首开、首闭可各自计时。解除延迟与复开分别结算。 |
 | **e-3-11** | 短请求开放窗有缺版，分别取有回执、无回执。再取齐包缺 Q、齐包含 Q 和仅旧包迟到。 | 两种缺版都待核。后续三种依次为漏收、已见且可计时、发包前已关闭。独立回执和包内回执结果一致。 |
 | **e-3-12** | 固定相位、角标、`complete`、节点与其他包字段，同成员同轮 Q1 关、Q2 开。再重放相同证据。 | 首次换卡恰好发布新一版，角标仍为 1。诊断读取和订阅回执关联同新版，已捕获的旧包对应 Q1。重复证据维持新版修订。开放引用沿既有匿名诊断出口取证。[#-Astra 发布回放](#astra-review) |
+| **e-3-13** | 本批候选已实载，当前 Codex Desktop 目标聊天在订阅生效后原生打开并解除一次待输入。 | 核实实时通道来自持有目标聊天的原生实例，并在开卡前取得可信订阅回执。打开、解除分别收到同成员、同 Turn、同请求实例的实时证据，各匹配首个正确的 V7 包，再核该包中 Main 的待输入角标和 Float 的可见任务行。换 owner 或重连时重新核对归属和订阅代次。[#-本批结项条件](#same-instance-acceptance-261203) |
 
 ### e-4. 首批与续修的实施顺序
 
@@ -246,6 +249,10 @@ flowchart LR
 
 - **f-3-1** 用户确认按细化方案开工。以五个单元的改动范围、共享入口归属、依赖与验收判据推进，并在关键节点回写实际回执。[#-执行细化](#execution-breakdown) · [L-本轮实施记录](delivery.md#async-question-continuity-261202)
 - **f-3-2** 源码已证上述触发。真实发生频率、修正后的表现、定向冷读覆盖与预算待取证。既有实载结果沿原记录。[#-实载复验](#host-evidence) · [#-长日志恢复取舍](#long-log-recovery)
+
+### f-4. 防复发批的验收范围已确认
+
+- **f-4-1** Codex Desktop 同实例实时订阅和 EyPc 防复发修正共同验收。接入可用性、同实例推送和同包展示的现场证据待取得。已知缺口回归与通道核验可并行推进。[#-本批结项条件](#same-instance-acceptance-261203)
 
 <a id="development-presets"></a>
 
@@ -318,3 +325,62 @@ flowchart LR
 
 - **h-6-1** 五个单元的源码已合入同一续修候选。合验后追加修正了覆盖序列与任务资料时间互相干扰，以及原生 Side 解除后残留等待。18:01:57.940 版通过共享构建，核心选测 36/36。逐项回放与编排回执沿原专题记录。[L-实施回执](delivery.md#async-question-continuity-261202)
 - **h-6-2** 20:18 重载确认实载续修候选，第 50 包与独立原生名单逐根配对 9/9。待输入开闭、同包可见、完整首包和分组时延的实测仍在原验收范围。[L-重载核对](delivery.md#async-question-continuity-live-261202)
+- **h-6-3** 12 月 3 日新增另一聊天的实样。异步工具卡在现行实载版正常开闭，最终回复中的结构化 Question 卡因编号选项的缩进说明漏报。已修复落盘解析并回放至 V7 待输入角标。新版构建通过，原问题卡的实载复验待核。[L-根因与现场样本](delivery.md#final-question-option-descriptions-261203)
+
+<a id="recurrence-root-cause-261203"></a>
+
+## i. 12 月 3 日复发归因与防复发方案
+
+### i-1. 每个反例的第一个错误
+
+沿同一根、成员、Turn 和请求实例，从独立原生证据逐段核到 V7 包和窗代回执。前一段有正确证据、后一段有明确差异时，才能定位断点。时钟、身份或来源覆盖不够时，标明仍缺哪条证据。
+
+| 编号 | 样本 | 最早出错的位置与已核证据 |
+| --- | --- | --- |
+| **i-1-1** | 截图中的最终回复 Question 卡 | **接入解析。** 原生最终消息含可回答的卡，轮次完成后 `thread/read` 报 `idle`。旧解析器拒绝第二项缩进说明，#2536 已把目标根归为完成，开放请求为空。11:29 候选的带说明卡和无推荐卡均能通过解析，代码围栏示例和 commentary 对照均不入待答。[L-原生实样和贯通回放](delivery.md#final-question-option-descriptions-261203) · [L-落盘解析](../../../../preload/codex/rollout-evidence.cjs#L63) |
+| **i-1-2** | 历史三根只计两根，原生 Option Picker 漏报 | **接入准入。** 旧登记漏读 SQLite，第三根未加入任务包。另一起是原生选项请求的方法名未被识别，状态帧被拒收。两者已有对应修复和回归。[L-三根登记](delivery.md#codex-native-project-registry-261130) · [L-选项请求](delivery.md#native-option-picker-261130) |
+| **i-1-3** | 已知问答和未知请求同帧 | **现行接入仍有缺口。** 已知问答与选项请求独立组成快照或补丁时均被接收。混入未知请求后，快照报 `request-unsupported`，补丁报 `patch-value-invalid`，整帧转恢复。混入未知运行标志也会使快照报 `runtime-invalid`。Host 在补丁应用后的候选校验还有一次整帧拒收。以上由现行源码匿名回放确认，实际宿主出现哪种新类型仍待观察。[L-协议准入](../../../../preload/codex/desktop-protocol.cjs#L102) · [L-Host 恢复与二次校验](../../../../preload/index.js#L6965) · [L-补丁候选](../../../../preload/index.js#L7141) |
+| **i-1-4** | 同轮结束仍显示进行中，同轮换卡但角标相同 | **状态裁决和发布各有历史缺口。** 先前同一 Turn 的整秒起点被当成旧证据，终态未获准入。另一个反例中 V7 已认出新卡，包修订未推进，窗口和对账仍拿旧包。后者已纳入 12 月 2 日续修。同轮身份和开放实例变化分别保留回归。[L-终态实样](delivery.md#main-turn-second-completion-261123) · [#-换卡回放](#astra-review) · [L-续修回执](delivery.md#async-question-continuity-261202) |
+| **i-1-5** | 原生发生变化，监听端没有目标事件 | **已证采集覆盖缺口。** 11 月 28 日实测管理端点已握手，但已加载目标为零，同轮推送为零，补读路径仍有回执。目标所属实例和接入实例需分别证明。截图里的最终回复卡已有原生落盘证据，其错点见 i-1-1。[L-同实例探针](delivery.md#shared-app-server-desktop-owner-261128) |
+| **i-1-6** | 正确包遇到窗口变化或读数差异 | **验收读取已复现两处错误。** 同包同窗先有 Float 可见行，随后收到应用且折叠的回执，CLI 仍报当前可见。Main 已回报待输入预期 1、实测 0，CLI 只报已应用、待核。11:43 现场 #2609 仍未完整，Main 隐藏、Float 折叠，实际可见渲染待核。[L-CLI 展示判据](../../../../scripts/read-eypc-task-state.mjs#L1244) · [L-Float 应用回执](../../../../preload/codex/float-bridge.cjs#L2000) · [L-Main 错数回执](../../../../preload/companion/task-kernel.cjs#L4817) |
+
+### i-2. Codex 提问来源与开闭证据
+
+| 编号 | 原生形态 | 状态判据与未验项 |
+| --- | --- | --- |
+| **i-2-1** | 阻塞提问和 Desktop 选项请求 | 以当前成员、Turn 和原生请求实例映射待输入。公开 `item/tool/requestUserInput` 的答复或清理由 `serverRequest/resolved` 通知，协议也允许宿主按 `autoResolutionMs` 自动结算。Desktop Option Picker 使用已核帧和对应解除证据，各自保留对照。超时按该实例的原生证据结算。[L-原生选项请求](delivery.md#native-option-picker-261130) · [L-App Server 请求协议](https://learn.chatgpt.com/docs/app-server#toolrequestuserinput) |
+| **i-2-2** | 异步 `request_user_input_async` | 识别带交付和问题字段的消息，落盘补证按工具调用和问题槽位匹配结构化答复。普通生成完成保留已证待答。有效继续输入、取消、中断及旧证据迟到按原规则和同轮顺序裁定。[L-原生消息结构](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/items.rs) · [L-异步实样](delivery.md#codex-async-question-rollout-261202) |
+| **i-2-3** | 最终回复里的结构化 Question 卡 | 以当前 Turn 的最终消息、卡片实例和已核完成证据确认，原生运行可为 `idle`。针对真实答复、跳过、关闭和新轮分别取证。草稿输入或窗内暂时消失单记展示观察，解除须有相应的原生生命周期证据。[L-最终回复实样](delivery.md#final-question-option-descriptions-261203) · [L-最终消息投影](../../../../preload/index.js#L10730) |
+| **i-2-4** | 审批、MCP 表单和 Plan | 审批及 MCP 表单按各自方法、实例和解除事件归入现行审批口径。Plan 完成推进可继续资格，并单独核实施归因和派发门。同一轮并存的问答按独立实例结算。[L-App Server 审批协议](https://learn.chatgpt.com/docs/app-server#approvals) · [L-请求分类](../../../../preload/codex/desktop-request-projection.cjs#L960) · [#-共用验收盲区](#verification-findings) |
+
+### i-3. 架构修正提案
+
+1. **i-3-1 接入区分帧结构与请求语义。** 核 owner、协议版本、基准修订和补丁结构。结构允许可靠应用时，保留未知条目原有的数组位置和作用域，已支持事实进入现有投影，未知请求或枚举只降低对应证据的覆盖。沿同一判据处理快照、逐项补丁和补丁后的候选。结构不明、基准断版或身份冲突仍走现有定向恢复；只有可靠应用的帧推进可信修订。[L-协议准入](../../../../preload/codex/desktop-protocol.cjs#L195) · [L-定向恢复](../../../../preload/index.js#L5479)
+2. **i-3-2 V7 继续统一裁决与发布。** 活动、待答、审批、Plan 和读态分别使用可核证据。部分读取保留当前已证开放实例；只有同实例结算、可信后继轮或对应范围的完整证据可解除。全量开放引用只在覆盖足时给出，部分覆盖的已接纳事实沿现有诊断补证。相位、名单、动作资格或开放实例变化与包修订共同发布。[#-已有证据准入设计](#direction) · [#-续修提案](#follow-up-design)
+3. **i-3-3 脚本能追到首个错点。** 复用现有同步记录和匿名任务包。对目标记录原生可证变化、桥收到或恢复、准入结论及类别、V7 裁决和发包、窗口收包及当前展示。扩充现有 `stream-rejected` 记录的有界原因和范围，区分未观察、识别失败、缺段待核和错态。记录仅保留匿名引用、代次、分类或原因及可对齐时钟，内容取样沿现有预算。[L-接入拒收记录](../../../../preload/index.js#L5479) · [L-诊断回执](../../../../preload/index.js#L15342) · [L-同包核对](../../../rules/project-runtime.md#companion-task-count-acceptance)
+4. **i-3-4 展示验收用同包、同窗的最新有效证据。** Main 明确报错数时，报告保留字段、预期和实测。Float 同窗后续折叠或后台使当前行可见待核；已证首次可见时延仍可记录。再次展开以新可见回执恢复当前可见。Main、Float 和快捷入口继续消费同版 V7 事实。[L-CLI 展示判据](../../../../scripts/read-eypc-task-state.mjs#L1244)
+
+### i-4. 回归先行与分阶段验收
+
+实施时并行核查 i-4-5 的原生通道，并固定 i-4-1、i-4-2 的已知反例。正常组采样从可信订阅建立后开始。
+
+| 编号 | 顺序与责任 | 通过证据 |
+| --- | --- | --- |
+| **i-4-1** | 先固定接入反例，由 Desktop 证据和 Host 接入单元协作，`preload/index.js` 仍由 Host 单元唯一写入。 | 在现有桥接和生命周期检查中混合已知与未知请求，分别走快照、补丁和后续按槽位删除。已知问答照常形成待输入并按实例关闭。未知类型不产生肯定状态。非法结构、断版、降序和换 owner 对照仍被安全隔离。 |
+| **i-4-2** | 并行固定落盘、V7 与 CLI 反例。 | 从原生消息或正式接收入口回放同轮最终卡、异步卡、阻塞卡及审批或 Plan 并存。覆盖裸卡、带推荐说明、围栏内负例、部分读取、乱序、复号和同角标换卡。CLI 用生产回执形状验证 Float 折叠、后台、重展开和 Main 确认错数。每条反例能指向首个错误环节。 |
+| **i-4-3** | 合验登记、多根、名单和共用链路。 | 独立原生名单逐根配对 V7 相位、角标、归组和动作资格，覆盖 SQLite 三根、冷读和其他来源断线隔离。沿用同版 Main、Float 和快捷入口核对，复用仍匹配输入的原检查。[#-原验收矩阵](#implementation) · [L-核心选测映射](../../../knowledge/core-verification-map.json#L420) |
+| **i-4-4** | 实载后对到完整首包和时延。 | 先对齐成功构建、实载和包身份。由脚本采样原生开闭、包和窗口回执。正常与断线组分别使用各至少 20 条独立匹配事件的现行 P95 标准；缺同实例来源、缺包、时间不可比或窗不可见时，保留对应待核结果。[L-现行时延口径](../../../rules/project-runtime.md#companion-incremental-sync-acceptance) |
+| **i-4-5** | 由 Host 接入单元先核同实例通道。 | 确认目标聊天归属及实际端点，开事件前取得目标成员的订阅回执。用统一脚本和独立原生观察核开闭推送。若只有握手、完成唤醒或持久回读，记录对应事实，正常实时项待核。沿已有覆盖判据处理重连和换代。[L-先前同实例探针](delivery.md#shared-app-server-desktop-owner-261128) |
+
+<a id="same-instance-acceptance-261203"></a>
+
+### i-5. 本批结项条件与当前状态
+
+- **i-5-1** 北京时间 11:43，只读版本检查返回 `mismatch`。uTools 实载 12 月 2 日 18:01:57.940 的 V7 `host-4e36750ecd7b4116e4e9`，制品和成功回执均为 12 月 3 日 11:29:08.648 的 `host-1c0e8d8218b9504badf3`。该候选负责截图格式，i-1-3 和 i-1-6 的新增反例仍待实施。项目状态沿原节点同步。[L-候选状态](../../PROJECT_STATUS.md#final-question-option-descriptions-build-261203)
+- **i-5-2** 用户确认同实例实时订阅是本批整体验收条件。现场须完成 e-3-13 的开闭对账及 e-3-6 的分组时延验证。正常组的 P95 用原生事件至首个正确包计时，Main 和 Float 的同包可见回执另记。断线补读按既有口径验证恢复和时延。[#-完整验收矩阵](#implementation) · [L-增量同步验收](../../../rules/project-runtime.md#companion-incremental-sync-acceptance)
+- **i-5-3** 独立端点握手、`thread/read`、落盘补读和完成唤醒的回执各说明其实际覆盖。同实例开闭推送尚无匹配现场证据，整批结项待核。若当前环境缺可接入通道，记录缺口在宿主、接入实例或推送覆盖的哪一段，其余能核的结果逐项保留。[L-App Server 线程读取](https://learn.chatgpt.com/docs/app-server#threads) · [L-先前同实例探针](delivery.md#shared-app-server-desktop-owner-261128)
+- **i-5-4** 用户已批准本批开工。先核 Codex Desktop 实际监听通道，同时推进接入和窗口回执修复。各阶段回执写入原专题，现场按 e-3-6 和 e-3-13 统一结算。[L-本批实施记录](delivery.md#same-instance-recurrence-implementation-261203)
+- **i-5-5** 实际桌面宿主与独立管理端点已确认分属两个 App Server。目标聊天只在桌面内置实例，旧 IPC 当前拒连。正常组仍缺可信订阅及开闭推送。断线补读、离线回归和后续实载各按其证据登记，整批仍需同实例现场样本。[L-本轮通道核查](delivery.md#same-instance-recurrence-implementation-261203)
+- **i-5-6** 防复发修正已完成本地构建。未知条目隔离及两窗回执误判均已回放。当前实载仍是上一批，须以本批候选和当前原生同实例证据执行 e-3-6 与 e-3-13。[L-构建及现场进度](../../PROJECT_STATUS.md#same-instance-recurrence-status-261203)
+- **i-5-7** 隔离同版本已证明活跃成员可通过 `thread/resume` 附加，原客户端继续持有原 Turn。原生问答按请求 ID 对齐开闭，异步 Question 按消息调用、题位和结构化答复对齐。桌面接入先核同一 owner 及已加载身份，再验证每种事件实际送达和桌面工具可用，最后接到 V7 现有准入。现场 `--check-transitions` 使用实载 `hostIdentity` 限定任务包。[L-同版本实证与限制](delivery.md#shared-subscription-protocol-261203)
+- **i-5-8** 用户确认当前现场只读取在用的 Codex Desktop 和实载 EyPc。锁定当前宿主和包后，按原生根、当前 Turn、请求和窗口回执逐项核对，证据缺失时保留待核。[L-在用实例对账](delivery.md#running-desktop-parity-261203)

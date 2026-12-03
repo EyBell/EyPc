@@ -100,11 +100,11 @@ function validQuestionCardBody({ recommendation, lines }) {
   const heading = /^ {0,3}#{1,6}[ \t]+\S/.test(prompt)
   if (!heading && (block.test(prompt) || option.test(prompt))) return false
   let choices = 0
-  let paragraph = false
-  let needsParagraph = false
+  let hasPromptDescription = false
+  let promptDescriptionEnded = false
   for (const line of rest) {
     if (!line.trim()) {
-      if (paragraph) needsParagraph = true
+      if (!choices && hasPromptDescription) promptDescriptionEnded = true
       continue
     }
     const match = option.exec(line)
@@ -113,8 +113,8 @@ function validQuestionCardBody({ recommendation, lines }) {
       choices++
       continue
     }
-    if (block.test(line) || choices && !/^(?: {3,}|\t)/.test(line) || needsParagraph) return false
-    paragraph = true
+    if (block.test(line) || (choices ? !/^(?: {3,}|\t)/.test(line) : promptDescriptionEnded)) return false
+    if (!choices) hasPromptDescription = true
   }
   return recommendation <= choices
 }

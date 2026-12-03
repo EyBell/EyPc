@@ -23,6 +23,22 @@ const OWNER_RESOLUTION_REASONS = new Set([
   'queue-deadline', 'response-deadline', 'background-backoff', 'connection-changed', 'target-changed',
   'stream-current', 'superseded', 'send-unavailable', 'owner-unavailable', 'invalid-response'
 ])
+const STREAM_PARTIAL_REASONS = new Set([
+  'request-unsupported', 'runtime-flag-unsupported', 'request-and-runtime-unsupported'
+])
+const STREAM_RECOVERY_REASONS = new Set([
+  'version-invalid', 'change-invalid', 'revision-invalid', 'snapshot-invalid', 'runtime-invalid',
+  'requests-missing', 'request-invalid', 'turns-invalid', 'history-invalid', 'unread-invalid',
+  'side-invalid', 'ephemeral-invalid', 'goal-invalid', 'owner-mismatch', 'shadow-missing', 'revision-gap',
+  'patches-invalid', 'patch-invalid', 'patch-value-invalid', 'waiting-isolation-unavailable',
+  'snapshot-unparsed', 'candidate-unavailable', 'patch-unparsed'
+])
+
+function codexDesktopAdmissionReason(stage, reason) {
+  if (stage === 'stream-received' && STREAM_PARTIAL_REASONS.has(reason)
+    || stage === 'stream-rejected' && STREAM_RECOVERY_REASONS.has(reason)) return reason
+  return ''
+}
 
 function createCodexRuntimeDiagnostics(dependencies) {
   const { runtimeDiagnostics, startCodexServer, sendCodexRpc, process } = dependencies
@@ -47,9 +63,10 @@ function createCodexRuntimeDiagnostics(dependencies) {
     const requestedAt = targetedRead ? number(details.requestedAt) : 0
     const phase = SYNC_PHASES.has(details.phase) ? details.phase : 'unknown'
     const memberRef = /^h:[0-9a-f]{16}$/.test(details.memberRef) ? details.memberRef : ''
+    const admissionReason = codexDesktopAdmissionReason(stage, details.reason)
     const allowedReasons = stage === 'owner-resolved' ? OWNER_RESOLUTION_REASONS
       : stage === 'side-terminal-read' ? SIDE_TERMINAL_REASONS : null
-    const reason = allowedReasons?.has(details.reason) ? details.reason : ''
+    const reason = admissionReason || (allowedReasons?.has(details.reason) ? details.reason : '')
     const ownerStage = stage.startsWith('owner-')
     const priority = ownerStage && ['targeted', 'background'].includes(details.priority) ? details.priority : ''
     let target = syncTargets.get(taskRef)
@@ -65,7 +82,7 @@ function createCodexRuntimeDiagnostics(dependencies) {
     syncTargets.delete(taskRef)
     syncTargets.set(taskRef, target)
     while (syncTargets.size > SYNC_TARGET_LIMIT) syncTargets.delete(syncTargets.keys().next().value)
-    runtimeDiagnostics.record({
+    const event = {
       level: 'info', scope: 'task-evidence', event: 'codex-task-sync',
       provider: 'codex', taskRef, outcome: details.outcome,
       ...(targetedRead && Number.isFinite(details.durationMs) && details.durationMs >= 0
@@ -77,7 +94,9 @@ function createCodexRuntimeDiagnostics(dependencies) {
         ...(queuedAt ? { queuedAt } : {}), ...(requestedAt ? { requestedAt } : {}),
         streamRevision: number(details.streamRevision), packageRevision: number(details.packageRevision)
       }
-    })
+    }
+    runtimeDiagnostics.record(event)
+    if (admissionReason) dependencies.recordStreamAdmission?.(event)
   }
 
   function stateEvidence(event, taskRef, details) {
@@ -332,4 +351,4 @@ function createCodexRuntimeDiagnostics(dependencies) {
     } }
 }
 
-module.exports = { createCodexRuntimeDiagnostics }
+module.exports = { createCodexRuntimeDiagnostics, codexDesktopAdmissionReason }

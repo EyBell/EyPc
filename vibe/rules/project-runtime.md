@@ -28,6 +28,8 @@
 
 2026-11-24 用户选定的 F1。核对 EyPc 当前任务数、角标、分组或图钉时，直接读现有任务包及其展示回执。
 
+Codex 现场对账读取用户正在使用的 Desktop 实例。以该实例的原生任务和当前 EyPc 实载包逐条核对进行中、待输入及同包回执。[在用实例验收记录](../specs/261114/codex-state-sync/delivery.md#running-desktop-parity-261203)
+
 1. 在当前 EyPc 检出根目录运行 `node scripts/read-eypc-task-state.mjs`。脚本支持 `--summary` 时可用它直接读取 `rootCount`、`badgeCounts` 和 `groupCounts`。逐条核对用完整输出，跟踪发包和后续回执用 `--watch` 只读监听已运行的宿主。[脚本入口](../../scripts/read-eypc-task-state.mjs#L1)
 2. 按 `hostGeneration`、`packageRevision` 和 Main、Float 各自当前的 `windowGeneration` 配对包与回执。从 `consumerReceipts` 或监听的 `receipt` 事件取实际值。匿名 `taskRef` 只在同一宿主代次内配对。[回执出口](../../preload/companion/task-state-bridge.cjs#L1)
 3. Main 用可见 `presentation` 回执的实际 `counts` 核对同包 `views.counts` 的 `active`、`input`、`unread`。展开 Float 用可见 `row` 回执按 `taskRef` 核对 `views.groups`、任务相位和图钉来源。有置顶计数字段时分别报原生置顶、本地置顶和置顶组，可从摘要的 `pinCounts.native`、`pinCounts.local` 和 `pinCounts.group` 读取。同一任务可以同时计入原生置顶和本地置顶。
@@ -47,7 +49,7 @@ node scripts/read-eypc-task-state.mjs --watch
 node scripts/read-eypc-task-state.mjs --check-transitions --expect=manifest.json --replay=events.ndjson
 ```
 
-1. 用 `--check-version` 固定实载身份。从 `--summary` 和 `--watch` 分别读活动名单、归档名单、父子关系和轮次覆盖，再看全来源 `firstComplete`。覆盖回执核对 `sourceGeneration` 和 `readGeneration`，`deferred` 记为后台待补。`firstReadbackAt` 记录首个成功定向回读。首批可用的时间以样本首次全部出现在正确包内为准。活动名单回执的 `verified-index` 表示原生库与落盘文件已对齐，`verified-cache` 表示复用已核实覆盖。重读次数以 `listReads` 的分段增量为准。
+1. 用 `--check-version` 固定实载身份。现场清单从同一份版本回执取 `host.hostGeneration` 和匹配的制品 `artifact`，分别填为 `hostGeneration` 和 `hostIdentity`。回放内有旧版任务包则报 `host-build-mismatch`，缺正向握手或构建身份则报 `host-build-unverified`。从 `--summary` 和 `--watch` 分别读活动名单、归档名单、父子关系和轮次覆盖，再看全来源 `firstComplete`。覆盖回执核对 `sourceGeneration` 和 `readGeneration`，`deferred` 记为后台待补。`firstReadbackAt` 记录首个成功定向回读。首批可用的时间以样本首次全部出现在正确包内为准。活动名单回执的 `verified-index` 表示原生库与落盘文件已对齐，`verified-cache` 表示复用已核实覆盖。重读次数以 `listReads` 的分段增量为准。
 2. 先从独立原生记录取得匿名根与成员、Turn、时间精度和预期状态，写入 `manifest.json`。用 `--check-transitions` 核对当前一帧，热更新验收加 `--replay` 对照事前开始的 `--watch` 记录。秒级观察保留原秒。超出诊断成员上限时看 `codexMemberTotal`。只有诊断覆盖已证明包含该范围，才判定目标漏收。
 3. 正常和有持久证据的断线热更新分别验 P95 ≤ 2 秒和 ≤ 5 秒。每组至少 20 条匹配的独立原生事件才可判通过。冷启从宿主握手计时，首批有缓存 ≤ 3 秒、无缓存 ≤ 5 秒，Codex 全量核清 ≤ 15 秒，全启用来源可取证时 ≤ 20 秒。冷启超时期间，动态更新继续按自身证据发布。重复通知目标 P95 ≤ 1 秒，活动普通分页、归档分页和活动快索引分页的增量均为 0。歧义补读按每条实发回执核 1 秒截止。
 4. Main 角标与 Float 的相位、分组、图钉和按钮沿[同包回执](#companion-task-count-acceptance)配对。继续资格还需核对应根组的只读派发门。实载、统计样本、来源失联和窗口可见各记自己的核验结果。[实施与回执](../specs/261114/codex-state-sync/delivery.md#incremental-state-sync-261126)

@@ -6,6 +6,7 @@ const http = require('node:http')
 const os = require('node:os')
 const path = require('node:path')
 const { isKnownTaskPhase, isManualTaskPhase } = require('../task-phase.cjs')
+const { codexDesktopAdmissionReason } = require('../codex/runtime-diagnostics.cjs')
 
 const SCHEMA = 'eypc-task-state-v1'
 const HOST = '127.0.0.1'
@@ -352,7 +353,8 @@ function acceptInventory(event, observedAt) {
 }
 
 function startCompanionTaskStateBridge({
-  kernel, artifact, sessionId, taskRef, directory = taskStateDirectory(), report = () => {}
+  kernel, artifact, sessionId, taskRef,
+  directory = taskStateDirectory(), report = () => {}
 }) {
   const startedAt = Date.now()
   const hostGeneration = crypto.randomBytes(16).toString('hex')
@@ -463,6 +465,20 @@ function startCompanionTaskStateBridge({
 
   function recordReceipt(event, ref) {
     if (closed || !event || typeof event !== 'object') return
+    if (event.event === 'codex-task-sync') {
+      const details = event.details
+      const reason = codexDesktopAdmissionReason(details?.stage, details?.reason)
+      if (!reason || !watchers.size || !ANONYMOUS_REF.test(event.taskRef)) return
+      const streamAdmission = {
+        stage: details.stage, reason, taskRef: event.taskRef, observedAt: Date.now(),
+        memberRef: ANONYMOUS_REF.test(details.memberRef) ? details.memberRef : event.taskRef,
+        streamRevision: revision(details.streamRevision),
+        ...(revision(details.receivedAt) ? { receivedAt: details.receivedAt } : {})
+      }
+      const inventory = { ...inventoryView(), streamAdmission }
+      enqueue(() => ({ type: 'inventory', inventory }))
+      return
+    }
     if (event.event === 'codex-inventory-sample') {
       const sample = acceptInventory(event, Date.now())
       if (!sample) return
@@ -502,10 +518,15 @@ function startCompanionTaskStateBridge({
       for (const [key, value] of recent) if (value.surface === surface) recent.delete(key)
       for (const [key, value] of recentRows) if (value.surface === surface) recentRows.delete(key)
     }
-    const suffix = kind === 'delivery' ? receipt.outcome : receipt.taskRef || ''
+    const occluded = surface === 'float' && kind === 'delivery' && receipt.outcome === 'applied'
+      && ['folded', 'background'].includes(receipt.presentation)
+    // Keep the last occlusion alongside the latest normal application so a
+    // snapshot can order previously reported rows after the window reopens.
+    const suffix = occluded ? 'applied-occluded' : kind === 'delivery' ? receipt.outcome : receipt.taskRef || ''
     const key = `${surface}:${kind}:${suffix}`
     const receiptMap = kind === 'row' ? recentRows : recent
     if ((receiptMap.get(key)?.packageRevision || 0) > packageRevision) return
+    receipt.receiptSequence = sequence + 1
     receiptMap.delete(key)
     receiptMap.set(key, receipt)
     if (recentRows.size > MAX_RECENT_ROWS) recentRows.delete(recentRows.keys().next().value)

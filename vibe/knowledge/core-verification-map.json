@@ -611,6 +611,8 @@
         "reconciles a stale async wait through an exact owner snapshot before updating Kernel",
         "tracks GPT async questions through desktop snapshots, partial answers and terminal patches",
         "preserves a question across partial history and publishes an exact same-Turn swap once",
+        "keeps known Desktop questions and slot indices through partial request coverage",
+        "keeps a previously confirmed native question in V7 when a mixed snapshot omits it",
         "uses persisted evidence after the owner times out for 'a completed ordinary Side'",
         "uses persisted evidence after the owner times out for 'an active ordinary Side'",
         "uses persisted evidence after the owner times out for 'a Side with an active Goal'",

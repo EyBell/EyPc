@@ -10138,6 +10138,128 @@ draft: v7EvidenceDraft({
     }
   })
 
+  it('keeps known Desktop questions and slot indices through partial request coverage', async () => {
+    const child = new FakeCodexProcess()
+    const socket = new FakeCodexDesktopSocket()
+    socket.waitingInputSnapshotThreadIds.clear()
+    const context = loadCodexBridge(child, () => nativeRegistryText(), socket)
+    const threadId = FIXED_THREAD_IDS[1]
+    const command = { id: 1, method: 'item/commandExecution/requestApproval' }
+    const question = { id: 2, method: 'item/tool/requestOptionPicker' }
+    const unrecognized = { id: 3, method: 'fixture/unknownRequest' }
+    const push = (change: Record<string, unknown>) => socket.push({
+      type: 'broadcast', method: 'thread-stream-state-changed', sourceClientId: 'codex-desktop-owner', version: 11,
+      params: { hostId: 'local', conversationId: threadId, change }
+    })
+    const snapshot = (revision: number, requests: unknown[], activeFlags: string[] = []) => push({
+      type: 'snapshot', revision, conversationState: { threadRuntimeStatus: { type: 'active', activeFlags }, requests }
+    })
+    const patch = (baseRevision: number, revision: number, patches: unknown[]) => push({
+      type: 'patches', baseRevision, revision, patches
+    })
+    try {
+      const baseline = await context.bridge.readSnapshot({ includeQuota: false, includeConfig: false, includeThreads: true })
+      const key = baseline.value.threads[1].key
+      socket.streamOwnerConnected = false
+      const flags = async () => (await context.bridge.readActivitySnapshot()).value.entries
+        .find((entry: Record<string, unknown>) => entry.key === key)?.activeFlags?.slice().sort()
+
+      snapshot(10, [unrecognized, question, command], ['fixtureFutureFlag'])
+      await vi.waitFor(async () => expect(await flags()).toEqual(['waitingOnApproval', 'waitingOnUserInput']))
+      const reasons = (stage: string) => context.diagnosticEvents.filter(event =>
+        event.event === 'codex-task-sync' && event.details?.stage === stage).map(event => event.details?.reason)
+      expect(reasons('stream-received')).toContain('request-and-runtime-unsupported')
+      patch(10, 11, [{ op: 'remove', path: ['requests', 1] }])
+      await vi.waitFor(async () => expect(await flags()).toEqual(['waitingOnApproval']))
+
+      patch(11, 12, [
+        { op: 'remove', path: ['requests', 0] },
+        { op: 'add', path: ['requests', 0], value: question },
+        { op: 'add', path: ['requests', 1], value: unrecognized },
+        { op: 'add', path: ['threadRuntimeStatus', 'activeFlags', 1], value: 'waitingOnApproval' },
+        { op: 'remove', path: ['threadRuntimeStatus', 'activeFlags', 0] }
+      ])
+      await vi.waitFor(async () => expect(await flags()).toEqual(['waitingOnApproval', 'waitingOnUserInput']))
+      patch(12, 13, [{ op: 'remove', path: ['requests', 0] }])
+      await vi.waitFor(async () => expect(await flags()).toEqual(['waitingOnApproval']))
+      patch(13, 14, [
+        { op: 'remove', path: ['requests', 1] },
+        { op: 'remove', path: ['threadRuntimeStatus', 'activeFlags', 0] }
+      ])
+      await vi.waitFor(async () => expect(await flags()).toEqual([]))
+
+      patch(14, 15, [{ op: 'add', path: ['requests', 0], value: null }])
+      await vi.waitFor(() => expect(reasons('stream-rejected')).toContain('patch-value-invalid'))
+    } finally {
+      context.triggerPluginOut(true)
+    }
+  })
+
+  it('keeps a previously confirmed native question in V7 when a mixed snapshot omits it', async () => {
+    const child = new FakeCodexProcess()
+    const threadId = FIXED_THREAD_IDS[1]
+    const turnId = `turn-${threadId}`
+    const startedAt = Date.now() - 10_000
+    child.threadSources.set(threadId, 'user')
+    child.turnOverrides.set(threadId, { id: turnId, status: 'inProgress', startedAt })
+    const socket = new FakeCodexDesktopSocket()
+    socket.waitingInputSnapshotThreadIds.clear()
+    const context = loadCodexBridge(child, () => nativeRegistryText(), socket)
+    const kernel = context.platform.companionKernel
+    const question = { id: 'known-question', method: 'item/tool/requestUserInput', params: { threadId, turnId } }
+    const unknown = { id: 'opaque-request', method: 'fixture/unknownRequest' }
+    const snapshot = (revision: number, requests: unknown[]) => socket.push({
+      type: 'broadcast', method: 'thread-stream-state-changed', sourceClientId: 'codex-desktop-owner', version: 11,
+      params: { hostId: 'local', conversationId: threadId, change: { type: 'snapshot', revision, conversationState: {
+        threadSource: 'user', threadRuntimeStatus: { type: 'active', activeFlags: [] }, requests, hasUnreadTurn: false,
+        turns: [{ turnId, status: 'inProgress', turnStartedAtMs: startedAt, itemsView: 'full', items: [] }]
+      } } }
+    })
+    try {
+      const baseline = await context.bridge.readSnapshot({ includeQuota: false, includeConfig: false, includeThreads: true })
+      const key = baseline.value.threads[1].key
+      socket.streamOwnerConnected = false
+      const member = (pack = kernel.getPackage()) => kernel.getCodexDiagnosticMembers(pack).get(key)?.[0]
+      const phase = (pack = kernel.getPackage()) => pack.tasks.find((task: Record<string, unknown>) => task.key === key)?.phase
+      kernel.attach({ enabled: true, providers: { codex: true, claude: false, cursor: false } })
+
+      snapshot(10, [question])
+      await vi.waitFor(() => expect(member()?.openRequestRefs).toHaveLength(1))
+      const opened = kernel.getPackage()
+      expect(phase(opened)).toBe('waiting-input')
+
+      snapshot(11, [unknown])
+      await vi.waitFor(() => {
+        expect(kernel.getPackage().packageRevision).toBeGreaterThan(opened.packageRevision)
+        expect(member()?.openRequestRefs).toBeUndefined()
+        expect(phase()).toBe('waiting-input')
+      })
+      expect(kernel.getPackage().views.counts.input).toBe(opened.views.counts.input)
+
+      snapshot(12, [])
+      await vi.waitFor(() => {
+        expect(member()?.openRequestRefs).toEqual([])
+        expect(phase()).toBe('running')
+      })
+      expect(member(opened)?.openRequestRefs).toHaveLength(1)
+
+      snapshot(13, [{ ...question, id: 'second-question' }])
+      await vi.waitFor(() => expect(member()?.openRequestRefs).toHaveLength(1))
+      snapshot(14, [unknown])
+      await vi.waitFor(() => expect(member()?.openRequestRefs).toBeUndefined())
+      const resolveQuestion = (scope: Record<string, string>) => child.stdout.emit('data', `${JSON.stringify({
+        method: 'serverRequest/resolved', params: { threadId, requestId: 'second-question', ...scope }
+      })}\n`)
+      resolveQuestion({})
+      expect(phase()).toBe('waiting-input')
+      resolveQuestion({ turnId, requestMethod: question.method })
+      await vi.waitFor(() => expect(phase()).toBe('running'))
+      expect(member()?.openRequestRefs).toBeUndefined()
+    } finally {
+      context.triggerPluginOut(true)
+    }
+  })
+
   it.each(['turn', 'owner', 'both'])('keeps a reused request id independent after a %s change', async (change) => {
     const child = new FakeCodexProcess()
     const desktopSocket = new FakeCodexDesktopSocket()
