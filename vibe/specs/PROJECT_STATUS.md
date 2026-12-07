@@ -7,6 +7,8 @@
 - 12 月 3 日 13:57:32.773，北京时间。V7 `host-c26a6103ceef0a4424fa` 以相同资产标识重建，输入摘要与 108 组源码、镜像和制品一致。隔离已确认 Plan、Default 问答及异步 Question 的开闭证据可到第二客户端。现场清单新增实载身份约束，CLI 40/40，已现场拒收旧包。当前桌面缺与目标同进程的接入端点，uTools 仍实载旧包。新版逐根名单、开闭、双窗同包可见及两组 P95 仍待取证。[L-协议试验与接入门槛](261114/codex-state-sync/delivery.md#shared-subscription-protocol-261203)
 - 12 月 3 日 14:10:28.748，uTools 握手实载 13:57 候选，统一脚本核对为 `match`。14:28 按用户纠正只核在用 Codex 和 EyPc。第 78 包进行中分组及角标名单各 4/4，样本中待输入为 0。Main 隐藏，Float 同包应用且折叠。完整名单、真实开闭、双窗可见及 P95 待核。[L-在用实例对账](261114/codex-state-sync/delivery.md#running-desktop-parity-261203)
 - 13:57 与 14:28 的实载来自含并行改动的组合工作区，只证明当时加载的包。本提交去掉完成通知、完成已读回执和冷态已读后另行构建。2026-12-03 14:42:56 `closeout` 为 `V7` / `host-86290bb2605a6ad05c27` / `renderer-bcd1de44bbc9d6e99255`，不沿用实载 `host-c26a6103ceef0a4424fa`。隔离实验台样本不作本次验收。
+- 15:12:34.676，uTools 重载后仍实载 13:57 的已安装主检出组合包。14:42 出站候选的本地 ASAR 校验通过，退出后完成原址替换并备份。后来重装生成的 ASAR 与原旧包哈希一致。[L-重载核对与换包](261114/codex-state-sync/delivery.md#running-desktop-parity-261203)
+- 15:35 实载用户重新构建并重装的主检出组合包，脚本判定 `same-content`。现场发现一条聊天的新轮次晚 116.304 秒发包，断线补读曾把仍在运行的轮次记为中断。第 63 包与原生近期进行中名单匹配 5/5。首个完整包、同实例订阅、真实待输入开闭、两窗可见和两组 P95 待核。[L-新包实载与轮次延迟](261114/codex-state-sync/delivery.md#reinstalled-source-lag-261203)
 
 <a id="final-question-option-descriptions-build-261203"></a>
 
