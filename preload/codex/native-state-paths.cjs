@@ -51,6 +51,7 @@ function rolloutInputSample(stat, sample, input, turnId, seed) {
       && (sample.start === 0 || input.asyncQuestionTurnStarted === true || seed?.asyncQuestionCovered === true),
     asyncQuestionEdges: sameTurn ? input.asyncQuestionEdges : undefined,
     asyncQuestionTerminal: sameTurn ? input.asyncQuestionTerminal : undefined,
+    ...(sameTurn && input.asyncQuestionFinalAnswer ? { asyncQuestionFinalAnswer: input.asyncQuestionFinalAnswer } : {}),
     asyncQuestionIdentityOverflow: sameTurn && input.asyncQuestionIdentityOverflow === true
   }
 }

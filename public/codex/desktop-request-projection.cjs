@@ -559,16 +559,20 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
   }
 
   function codexDesktopAsyncQuestionAnswers(threadId, shadow) {
-    if (!threadId || !Array.isArray(shadow?.asyncQuestionAnswers)) return []
+    if (!threadId) return []
     const evidence = []
     const seen = new Set()
-    for (const answer of shadow.asyncQuestionAnswers) {
+    const settlements = [
+      ...(Array.isArray(shadow?.asyncQuestionAnswers) ? shadow.asyncQuestionAnswers : []),
+      ...(Array.isArray(shadow?.asyncQuestionFinalizations) ? shadow.asyncQuestionFinalizations : [])
+    ]
+    for (const answer of settlements) {
       if (typeof answer?.turnRef !== 'string' || !answer.turnRef || typeof answer.correlation !== 'string' || !answer.correlation) continue
       const requestRef = asyncQuestionInstanceRef(threadId, answer.turnRef, answer.correlation)
       const key = `${answer.turnRef}\0${requestRef}`
       if (seen.has(key)) continue
       seen.add(key)
-      evidence.push({ turnRef: answer.turnRef, requestRef })
+      evidence.push({ turnRef: answer.turnRef, requestRef, ...(answer.state === 'cancelled' ? { state: 'cancelled' } : {}) })
     }
     return evidence
   }
@@ -602,7 +606,8 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
     const answers = member.desktopAnswers ||= new Map()
     const previous = answers.get(requestRef)
     if (previous && previous.turnRef !== turnRef) answers.set(requestRef, { turnRef: previous.turnRef, conflict: true })
-    else if (!previous) answers.set(requestRef, { turnRef, conflict: false })
+    else if (!previous) answers.set(requestRef, { turnRef, conflict: false,
+      state: answer.state === 'cancelled' ? 'cancelled' : 'resolved' })
   }
 
   function projectRolloutQuestions(member, value, requestSet, interactions) {
@@ -651,7 +656,7 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
           continue
         }
         entries.set(key, {
-          ...entry, state: 'resolved', sequence: nextLiveEvidenceSequence(),
+          ...entry, state: answer.state, sequence: nextLiveEvidenceSequence(),
           authority: 'provider-live', exact: true
         })
       }
@@ -1200,7 +1205,7 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
       if (request?.asyncQuestion !== true) {
         return evidence?.nativeRequestCoverageIncomplete !== true || nativeRemovals?.has(request?.observedSequence)
       }
-      return request.asyncSettlement === 'answered' || request.asyncSettlement === 'terminal'
+      return ['answered', 'terminal', 'superseded'].includes(request.asyncSettlement)
         || closures.has(request.observedSequence)
         || ['resolved', 'cancelled', 'execution-started'].includes(request.interactionState)
     })
@@ -1424,7 +1429,7 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
       state.resolvedRequestSequences.delete(request.observedSequence)
       state.resolvedRequestSequences.set(request.observedSequence, resolvedSequence)
       if (!terminals || !request.interactionRef) continue
-      request.interactionState = 'resolved'
+      request.interactionState = request.asyncSettlement === 'superseded' ? 'cancelled' : 'resolved'
       request.resolutionSequence = resolvedSequence
       terminals.delete(request.observedSequence)
       terminals.set(request.observedSequence, { ...request })

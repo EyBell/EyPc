@@ -1486,9 +1486,9 @@ async function resolveCodexProxyEnvironment() {
 // A failed load leaves every rollout tail unreadable rather than misread: an
 // `unknown` answer makes callers widen the tail and then abstain, which is the
 // same path a genuinely inconclusive tail takes.
-function codexRolloutPendingUserInputStateText(text, initialCorrelations, knownTurnId, previousQuestions, previousTerminal, previousOverflow) {
+function codexRolloutPendingUserInputStateText(text, initialCorrelations, knownTurnId, previousQuestions, previousTerminal, previousOverflow, previousFinalAnswer) {
   return codexRolloutEvidence
-    ? codexRolloutEvidence.codexRolloutPendingUserInputStateText(text, initialCorrelations, knownTurnId, previousQuestions, previousTerminal, previousOverflow)
+    ? codexRolloutEvidence.codexRolloutPendingUserInputStateText(text, initialCorrelations, knownTurnId, previousQuestions, previousTerminal, previousOverflow, previousFinalAnswer)
     : { known: false, pending: false, correlations: new Set(), edge: 'none', waitingSince: 0 }
 }
 
@@ -11079,10 +11079,10 @@ function codexThreadPersistedInputEvidence(thread, lastTurn, options = {}) {
   // A failed read has no range. Never advance the signature on that result.
   if (sample.start === undefined) return null
   const seed = sample.start > 0 && codexNativeStatePathsModule.continuousRolloutInput(stat, mtimeMs, turnId, sample, cached)
-  const state = blocking || options.targeted || seed?.asyncQuestionEdges?.length || seed?.asyncQuestionTerminal
+  const state = blocking || options.targeted || seed?.asyncQuestionEdges?.length || seed?.asyncQuestionTerminal || seed?.asyncQuestionFinalAnswer
     || text.includes('"questions"') || text.includes('<send_user_message_question_reply>')
     ? codexRolloutPendingUserInputStateText(text, undefined, turnId,
-      seed?.asyncQuestionEdges, seed?.asyncQuestionTerminal, seed?.asyncQuestionIdentityOverflow)
+      seed?.asyncQuestionEdges, seed?.asyncQuestionTerminal, seed?.asyncQuestionIdentityOverflow, seed?.asyncQuestionFinalAnswer)
     : {}
   const inputCurrent = blocking && (!turnId || state.turnId === turnId)
   const evidence = {
@@ -11200,7 +11200,7 @@ function codexRolloutDecisionState(candidate, stat, initialCorrelations, appende
   const continuous = sample.start <= stat.size - appendedBytes
   const seed = sample.start > 0 && (cached || (continuous ? previousInput : undefined))
   const input = codexRolloutPendingUserInputStateText(inputText, continuous ? initialCorrelations : undefined,
-    knownTurnId, seed?.asyncQuestionEdges, seed?.asyncQuestionTerminal, seed?.asyncQuestionIdentityOverflow)
+    knownTurnId, seed?.asyncQuestionEdges, seed?.asyncQuestionTerminal, seed?.asyncQuestionIdentityOverflow, seed?.asyncQuestionFinalAnswer)
   const runtime = codexRolloutRuntimeStateText(inputText, appendedBytes)
   let plan = { known: false, pending: false, planReady: false, planLifecycleState: 'unknown', planLifecycleRevision: 0, planClearReason: '', turnMode: 'unknown' }
   let planRead = false

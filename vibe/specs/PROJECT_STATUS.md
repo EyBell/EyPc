@@ -1,5 +1,9 @@
 # EyPc Project Status Hub
 
+<a id="codex-residual-async-question-status-261209"></a>
+
+- 2026-12-09 08:58:18.538（北京时间），主检出组合构建 V7 `host-5896dadcccb944fd7d7e` / `renderer-4ae39a7337e8a46ccdc3` 通过构建。09:31:23.161 重载后实载身份匹配，第 13、17 包的目标均为已完成，待输入计数均为 0。09:52:12.465，独立出站构建 `host-7ee6d3cd8812e7cae3b2` / `renderer-cd9d492fe73977dcf1b2` 通过构建和现场记录回放。窗口可见回执待核。[L-残留异步问题收口](261114/codex-state-sync/delivery.md#codex-residual-async-question-261209)
+
 <a id="same-instance-recurrence-status-261203"></a>
 
 - 2026-12-03 12:39:35.716，北京时间。防复发候选 V7 `host-c26a6103ceef0a4424fa` / `renderer-71af5cf32dda39e46124` 本地构建通过，108 组源码、镜像和制品一致，核心选测 36/36。已修混合帧中已知问答被连带拒收、Main 错数被降为待核及 Float 折叠后沿用旧行。[L-实现与验证](261114/codex-state-sync/delivery.md#same-instance-recurrence-implementation-261203)

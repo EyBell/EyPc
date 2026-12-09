@@ -169,6 +169,12 @@ function createCodexDesktopShadow(dependencies = {}) {
     }
     return {
       itemRef, count, answered, continuesConversation,
+      ...(item.type === 'agentMessage' ? {
+        finalAnswer: item.phase === 'final_answer',
+        separateDelivery: item.delivery != null,
+        externalDelivery: Boolean(item.externalDelivery),
+        legacyExternalDelivery: Boolean(item.external_delivery)
+      } : {}),
       activityItem: ['reasoning', 'commandExecution', 'mcpToolCall', 'fileChange', 'agentMessage'].includes(item.type),
       type: ['agentMessage', 'userMessage', 'steeringUserMessage'].includes(item.type) ? item.type : 'other',
       replyAccepted: item.type === 'userMessage' || item.type === 'steeringUserMessage' && item.status === 'accepted'
@@ -308,6 +314,7 @@ function createCodexDesktopShadow(dependencies = {}) {
     return {
       ...overlay,
       items,
+      ...(items !== overlay.items ? { questionTurnSources: [historyTurn, overlay] } : {}),
       ...(view === 'partial' ? { itemsView: 'partial', partialItems: true }
         : view === 'complete' ? { itemsView: 'full', partialItems: false } : {})
     }
@@ -330,6 +337,27 @@ function createCodexDesktopShadow(dependencies = {}) {
     return merged
   }
 
+  function questionsBeforeFinalAnswer(turn, compatibleMember) {
+    if (turn.status !== 'completed') return null
+    const isFinal = item => item?.itemRef && item.finalAnswer && item.count === 0
+      && !item.separateDelivery && !item.externalDelivery && !item.legacyExternalDelivery
+    const sources = turn.questionTurnSources
+    const questions = new Set()
+    const mergedFinals = sources ? new Set(turn.items.filter(isFinal).map(item => item.itemRef)) : null
+    for (const source of sources || [turn]) {
+      if (!compatibleMember(source) || source.entityTurnRef && source.entityTurnRef !== turn.turnRef) continue
+      const items = source.items
+      // A partial history and overlay merge supplies coverage, not ordering
+      // between items that were never observed together.
+      const finalIndex = items.findLastIndex(item => isFinal(item) && (!mergedFinals || mergedFinals.has(item.itemRef)))
+      for (let index = 0; index < finalIndex; index++) {
+        const item = items[index]
+        if (item.count > 0 && item.itemRef) questions.add(item.itemRef)
+      }
+    }
+    return questions
+  }
+
   function refreshAsyncRequests(shadow, previous = shadow.requests, observed = previous) {
     const overlays = shadow.asyncTurns || []
     // Only the current live overlay can supply activity; canonical history
@@ -346,7 +374,7 @@ function createCodexDesktopShadow(dependencies = {}) {
       return mergeAsyncTurn(turn, overlay)
     }).concat(overlays.filter((turn) => !turn.turnRef || !historyRefs.has(turn.turnRef)))
     const latest = turns[turns.length - 1]
-    // Generation completion does not answer an asynchronously presented question.
+    // A completed Turn can still present its last asynchronous question.
     // A Side can end a later generation (for example by auto-review) while
     // native Desktop still presents a question on its earlier inProgress Turn.
     // This is question evidence only, never a historical running witness.
@@ -369,6 +397,8 @@ function createCodexDesktopShadow(dependencies = {}) {
     const answeredInstances = new Set()
     const seenQuestionItems = new Set()
     const answers = [...(shadow.asyncQuestionAnswers || [])]
+    const finalized = []
+    const finalizedInstances = new Set()
     let clearedByContinuation = false
     const questionTurns = pendingSideTurn ? turns.slice(turns.indexOf(pendingSideTurn)) : latest ? [latest] : []
     const memberRef = shadow.asyncQuestionMemberRef || shadow.memberRef
@@ -380,6 +410,7 @@ function createCodexDesktopShadow(dependencies = {}) {
       const presentsQuestions = turn === pendingSideTurn || turn === latest && turn.turnRef
         && ['inProgress', 'completed'].includes(turn.status)
       if (presentsQuestions && turn.turnRef) presentingTurns.add(turn.turnRef)
+      const earlierQuestions = presentsQuestions && turn.turnRef ? questionsBeforeFinalAnswer(turn, compatibleMember) : null
       for (const item of turn.items) {
         if (item.replyAccepted) {
           if (item.continuesConversation) {
@@ -400,7 +431,13 @@ function createCodexDesktopShadow(dependencies = {}) {
         for (let slot = 0; slot < item.count; slot++) {
           const key = `${item.itemRef}:${slot}`
           const instance = instanceKey(turn.turnRef, key)
-          if (!answeredInstances.has(instance)) open.set(instance, { key, turn })
+          if (answeredInstances.has(instance)) continue
+          if (earlierQuestions?.has(item.itemRef)) {
+            if (finalizedInstances.has(instance)) continue
+            finalizedInstances.add(instance)
+            const correlation = projectedRequest({ id: `async:${key}` }).correlation
+            if (correlation) finalized.push({ turnRef: turn.turnRef, correlation, state: 'cancelled' })
+          } else open.set(instance, { key, turn })
         }
       }
     }
@@ -426,6 +463,7 @@ function createCodexDesktopShadow(dependencies = {}) {
     function settlementReason(old) {
       const key = old?.asyncQuestionKey
       if (key && answeredInstances.has(instanceKey(old.nativeTurnRef, key))) return 'answered'
+      if (key && finalizedInstances.has(instanceKey(old.nativeTurnRef, key))) return 'superseded'
       const itemRef = typeof key === 'string' ? key.slice(0, key.lastIndexOf(':')) : ''
       const itemSeen = itemRef && seenQuestionItems.has(instanceKey(old.nativeTurnRef, itemRef))
       if (clearedByContinuation && (itemSeen || coverage === 'complete')) return 'answered'
@@ -470,7 +508,13 @@ function createCodexDesktopShadow(dependencies = {}) {
     }
     while (batchClosures.length > CODEX_DESKTOP_WAITING_REQUEST_HISTORY_LIMIT) batchClosures.shift()
     shadow.asyncQuestionClosures = batchClosures
+    const previousFinalizations = shadow.asyncQuestionFinalizations || []
+    const currentFinalizations = finalized.slice(-CODEX_DESKTOP_WAITING_REQUEST_HISTORY_LIMIT)
+    shadow.asyncQuestionFinalizations = currentFinalizations
     shadow.asyncRequestSetChanged = prior.map((request) => request.observedSequence).join(',') !== merged.map((request) => request.observedSequence).join(',')
+      || previousFinalizations.length !== currentFinalizations.length
+      || previousFinalizations.some((entry, index) => entry.turnRef !== currentFinalizations[index].turnRef
+        || entry.correlation !== currentFinalizations[index].correlation)
     const nativeRequests = (shadow.requests || []).filter((request) => !request.asyncQuestion)
     shadow.requests = [...nativeRequests, ...merged]
   }
@@ -546,6 +590,15 @@ function createCodexDesktopShadow(dependencies = {}) {
       if (p.length !== 5) return 'ignored'
       if (field === 'isCompleted') item.isCompleted = op !== 'remove' && typeof source.value === 'boolean' ? source.value : null
       else if (field === 'turnId') Object.assign(item, planItemTurn(op === 'remove' ? null : source.value))
+      else return 'ignored'
+      return true
+    }
+    if (item.type === 'agentMessage' && p.length === 5 && field !== 'questions') {
+      const value = op === 'remove' ? undefined : source.value
+      if (field === 'phase') item.finalAnswer = value === 'final_answer'
+      else if (field === 'delivery') item.separateDelivery = value != null
+      else if (field === 'externalDelivery') item.externalDelivery = Boolean(value)
+      else if (field === 'external_delivery') item.legacyExternalDelivery = Boolean(value)
       else return 'ignored'
       return true
     }
