@@ -1218,6 +1218,69 @@ describe('edge rail native interaction contract', () => {
 describe('float movement and corner parking', () => {
   const position = { version: 2, displayId: 'right', edge: 'right', edgeOffset: .5 }
   const state = (h: ReturnType<typeof loadPreloadHarness>) => h.sent.filter((item) => item.channel === 'eypc-float:state').at(-1)!.payload as any
+  const compactY = (h: ReturnType<typeof loadPreloadHarness>) => h.bounds().y + state(h).compactOffset.y
+
+  it.each(['water', 'card'] as const)('drags parked %s to the top after macOS stops moving the native viewport', (style) => {
+    const top = -68
+    const x = style === 'water' ? 3266 : 3204
+    const savedStart = { ...position, x, y: 650, placed: 'free' }
+    const parked = () => {
+      const h = loadPreloadHarness({ minimumY: top })
+      h.displays[1]!.workArea = { ...h.displays[1]!.bounds, y: top, height: 868 }
+      Object.assign(h.floatWindow, { setIgnoreMouseEvents: vi.fn() })
+      return h
+    }
+    const h = parked()
+    const actions: any[] = []
+    h.bridge.onAction((action) => actions.push(action))
+    h.bridge.sync({ visible: true, snapshot: snapshot({ style }), position: savedStart })
+    expect(state(h).parked).toBe(true)
+    expect(compactY(h)).toBe(650)
+    const before = h.bounds()
+    h.ipcHandlers.get('eypc-float:drag-start')!({}, { screenX: x + 40, screenY: 715 })
+    h.ipcHandlers.get('eypc-float:drag-move')!({}, { screenX: x + 40, screenY: 155 })
+    expect(h.bounds()).toMatchObject({ y: top, width: before.width, height: before.height })
+    expect(compactY(h)).toBe(90)
+    h.ipcHandlers.get('eypc-float:drag-move')!({}, { screenX: x + 40, screenY: top + 65 })
+    expect(compactY(h)).toBe(top)
+    h.ipcHandlers.get('eypc-float:drag-end')!({}, {})
+    expect(actions).toHaveLength(1)
+    const saved = actions[0].args.position
+    expect(saved).toMatchObject({ x, y: top, placed: 'free', displayId: 'right' })
+    expect(compactY(h)).toBe(top)
+    const reloaded = parked()
+    reloaded.bridge.sync({ visible: true, snapshot: snapshot({ style }), position: saved })
+    expect(compactY(reloaded)).toBe(top)
+    const viewport = reloaded.bounds()
+    setExpansion(reloaded.ipcHandlers, true, false)
+    expect(state(reloaded)).toMatchObject({ expanded: true, corner: 'top-right' })
+    expect(reloaded.bounds()).toEqual(viewport)
+    setExpansion(reloaded.ipcHandlers, false, false)
+    expect(compactY(reloaded)).toBe(top)
+    h.bridge.close(); reloaded.bridge.close()
+  })
+
+  it('saves a parked water drop even when only the compact anchor moves inside the viewport', () => {
+    const top = -68
+    const h = loadPreloadHarness({ minimumY: top })
+    h.displays[1]!.workArea = { ...h.displays[1]!.bounds, y: top, height: 650 }
+    Object.assign(h.floatWindow, { setIgnoreMouseEvents: vi.fn() })
+    const actions: any[] = []
+    h.bridge.onAction((action) => actions.push(action))
+    h.bridge.sync({ visible: true, snapshot: snapshot({ style: 'water' }),
+      position: { ...position, x: 3266, y: 260, placed: 'free' } })
+    const before = h.bounds()
+    expect(before.y).toBe(top)
+    h.ipcHandlers.get('eypc-float:drag-start')!({}, { screenX: 3306, screenY: 325 })
+    h.ipcHandlers.get('eypc-float:drag-move')!({}, { screenX: 3306, screenY: 65 })
+    expect(h.bounds()).toEqual(before)
+    expect(compactY(h)).toBe(0)
+    h.ipcHandlers.get('eypc-float:drag-end')!({}, {})
+    expect(actions).toHaveLength(1)
+    expect(actions[0].args.position).toMatchObject({ placed: 'free', y: 0 })
+    h.bridge.close()
+  })
+
   it.each(['water', 'card'] as const)('moves %s without docking or changing style', (style) => {
     const h = loadPreloadHarness()
     h.displays[1]!.workArea = { ...h.displays[1]!.bounds, y: -68, height: 868 }

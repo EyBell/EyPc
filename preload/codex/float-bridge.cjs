@@ -2101,17 +2101,26 @@ function createCodexFloatBridge(dependencies = {}) {
       try {
         // PointerEvent screen coordinates can be fractional DIP. Electron's
         // Rectangle contract requires integers, including after subtraction.
-        codexFloatWindow.setBounds({ ...start.bounds, x: Math.round(start.bounds.x + dx), y: Math.round(start.bounds.y + dy) })
+        const target = { ...start.bounds, x: Math.round(start.bounds.x + dx), y: Math.round(start.bounds.y + dy) }
+        codexFloatWindow.setBounds(target)
         stage = 'read'
         const actual = codexFloatWindow.getBounds()
         stage = 'readback'
         if (!actual || !['x', 'y', 'width', 'height'].every((key) => Number.isFinite(actual[key]))) throw new TypeError('Invalid native bounds')
-        codexFloatAnchor = { ...start.anchor, x: start.anchor.x + actual.x - start.bounds.x, y: start.anchor.y + actual.y - start.bounds.y }
+        const parkedCompact = process.platform === 'darwin' && usesParkedFloat() && !start.expanded
+        const anchorOffsetY = start.anchor.y - start.bounds.y
+        // When macOS holds the native window at the menu bar, consume the
+        // remaining upward movement inside the parked viewport.
+        const anchorY = parkedCompact && actual.y > target.y
+          ? Math.max(actual.y, target.y + anchorOffsetY)
+          : actual.y + anchorOffsetY
+        codexFloatAnchor = { ...start.anchor, x: start.anchor.x + actual.x - start.bounds.x, y: anchorY }
         codexFloatPositionDisplayId = String(display.id)
         start.intent = { dx, dy }
         if (isEdgeFloat() && codexFloatRailLayout) codexFloatRailLayout = { ...codexFloatRailLayout, bounds: actual }
-        const moved = actual.x !== start.bounds.x || actual.y !== start.bounds.y
-        if (moved && !codexFloatDrag.moved) runtimeDiagnostics.record({ scope: 'float-drag', event: 'move', outcome: 'native-moved', level: 'info' })
+        const nativeMoved = actual.x !== start.bounds.x || actual.y !== start.bounds.y
+        const moved = nativeMoved || (parkedCompact && anchorY !== start.anchor.y)
+        if (moved && !start.moved) runtimeDiagnostics.record({ scope: 'float-drag', event: 'move', outcome: nativeMoved ? 'native-moved' : 'anchor-moved', level: 'info' })
         codexFloatDrag.moved = moved
         start.lastErrorStage = ''
       } catch (error) {
