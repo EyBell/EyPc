@@ -1,8 +1,9 @@
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { changedFiles, countVerifiedTests, executePlan, matches, runCommand, selectChecks, validateMap } from '../../scripts/verify-core-changes.mjs'
+import { changedFiles, countVerifiedTests, executePlan, matches, runCommand, selectChecks, validateMap, verifyOutgoing } from '../../scripts/verify-core-changes.mjs'
 import type { CoreMap } from '../../scripts/verify-core-changes.mjs'
 
 const directories: string[] = []
@@ -17,6 +18,22 @@ function fixture() {
     guards: [{ id: 'core', sources: ['SPEC-TEST::RAW-001'], paths: ['src/core.ts'], checks: ['core'], boundary: 'offline only' }],
     checks: [{ id: 'core', kind: 'node', files: ['scripts/ok.mjs'], receipt: { pattern: 'verified: (\\d+)', minimum: 1 } }] }
   return { repo, map, put }
+}
+
+function outgoingFixture() {
+  const { repo, map, put } = fixture()
+  const git = (...args: string[]) => execFileSync('git', [
+    '-c', 'user.name=Verification Fixture', '-c', 'user.email=fixture@example.invalid',
+    '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args
+  ], { cwd: repo, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } }).trim()
+  git('init', '--quiet', '--template=')
+  git('add', '.')
+  git('commit', '--quiet', '-m', 'base')
+  const base = git('rev-parse', 'HEAD')
+  put('src/core.ts', 'export const x = 2')
+  git('add', 'src/core.ts')
+  git('commit', '--quiet', '-m', 'candidate')
+  return { repo, map, put, base, git }
 }
 afterEach(() => { for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true }) })
 
@@ -123,5 +140,32 @@ describe('core verification selection and evidence', () => {
     const result = await executePlan(repo, map, selectChecks(map, ['src/core.ts']), async () => ({ ok: true, reason: null, output: '' }))
     expect(result.results[0].reason).toBe('invalid-or-empty-test-report')
     expect((await executePlan(repo, map, selectChecks(map, []))).status).toBe('no-affected-checks')
+  })
+
+  it('reuses an outgoing receipt without invoking checks and rejects changed or incomplete evidence', async () => {
+    const { repo, map, put, base, git } = outgoingFixture()
+    const receipt = await verifyOutgoing(repo, map, base)
+    expect(receipt).toMatchObject({ status: 'passed', reused: false })
+    const repeat = () => { throw new Error('replayed a verified check') }
+    expect(await verifyOutgoing(repo, map, base, { receipt, execute: repeat })).toMatchObject({ reused: true })
+    await expect(verifyOutgoing(repo, map, base, { receipt: { ...receipt, results: [] }, execute: repeat })).rejects.toThrow('receipt does not match')
+    await expect(verifyOutgoing(repo, map, git('rev-parse', 'HEAD'), { receipt, execute: repeat })).rejects.toThrow('receipt does not match')
+    put('src/core.ts', 'dirty input')
+    await expect(verifyOutgoing(repo, map, base, { receipt, execute: repeat })).rejects.toThrow('clean checkout')
+  })
+
+  it('checks outgoing runtime identity before running the rest of the selected suite', async () => {
+    const { repo, map, base } = outgoingFixture()
+    map.guards[0].checks.push('runtime-identity')
+    map.checks.push({ ...map.checks[0], id: 'runtime-identity', files: ['scripts/check-runtime-identity.mjs'] })
+    const checked: string[] = []
+    const result = await verifyOutgoing(repo, map, base, {
+      execute: async (_command, args) => {
+        checked.push(args[0])
+        return { ok: false, reason: 'check-failed', output: '' }
+      }
+    })
+    expect(checked).toEqual(['scripts/check-runtime-identity.mjs'])
+    expect(result).toMatchObject({ status: 'failed', results: [{ id: 'runtime-identity', passed: false }] })
   })
 })

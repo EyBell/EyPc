@@ -134,12 +134,14 @@ export function countVerifiedTests(report, files, testNames) {
   }
   return count
 }
-export async function executePlan(repo, map, plan, execute = runCommand) {
+export async function executePlan(repo, map, plan, execute = runCommand, { identityFirst = false } = {}) {
   const digest = inputDigest(repo, map, plan)
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'eypc-core-check-'))
   const results = []
+  const identity = identityFirst ? plan.checks.find(check => check.id === 'runtime-identity') : undefined
+  const checks = identity ? [identity, ...plan.checks.filter(check => check !== identity)] : plan.checks
   try {
-    for (const check of plan.checks) {
+    for (const check of checks) {
       const reportFile = path.join(directory, `${check.id}.json`)
       const pattern = check.testNames?.map(name => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')
       const args = check.kind === 'node' ? check.files : ['node_modules/vitest/vitest.mjs', 'run', ...check.files, '--reporter=json', `--outputFile=${reportFile}`, '--test-timeout=30000', ...(pattern ? ['--testNamePattern', `(?:${pattern})$`] : [])]
@@ -165,31 +167,84 @@ export async function executePlan(repo, map, plan, execute = runCommand) {
       if (!results.at(-1).passed) {
         // Diagnostic output stays on the console; the evidence report stores only typed results.
         if (result.output) process.stderr.write(result.output.slice(-12000))
+        if (check === identity) break
       }
     }
     const fresh = digest === inputDigest(repo, map, plan)
     return { revision: 'eypc-core-verification-v1', inputDigest: digest, fresh, status: !fresh ? 'stale' : results.length === plan.checks.length && results.every(result => result.passed) ? (results.length ? 'passed' : 'no-affected-checks') : 'failed', results }
   } finally { fs.rmSync(directory, { recursive: true, force: true }) }
 }
+
+function outgoingIdentity(repo, base) {
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(base) || /^0+$/.test(base)) fail('outgoing base must be the exact remote commit ID')
+  const head = git(repo, ['rev-parse', '--verify', 'HEAD^{commit}']).trim()
+  if (git(repo, ['merge-base', base, head]).trim() !== base) fail('outgoing base must be an ancestor of HEAD')
+  if (git(repo, ['status', '--porcelain=v1', '--untracked-files=all']).trim()) fail('outgoing verification requires a clean checkout')
+  const environment = crypto.createHash('sha256')
+  environment.update(JSON.stringify([fs.realpathSync(repo), process.platform, process.arch, process.versions, fs.realpathSync(process.execPath)]))
+  for (const file of ['node_modules/.modules.yaml', 'node_modules/.pnpm/lock.yaml', 'node_modules/vitest/package.json']) {
+    const absolute = path.join(repo, file)
+    environment.update(file).update('\0')
+    if (fs.existsSync(absolute)) environment.update(fs.readFileSync(absolute))
+    environment.update('\0')
+  }
+  return { base, head, environment: environment.digest('hex') }
+}
+
+export async function verifyOutgoing(repo, map, base, { receipt, execute = runCommand } = {}) {
+  const outgoing = outgoingIdentity(repo, base)
+  const plan = selectChecks(map, changedFiles(repo, { base }))
+  if (receipt !== undefined) {
+    const expectedStatus = plan.checks.length ? 'passed' : 'no-affected-checks'
+    const results = Array.isArray(receipt?.results) ? new Map(receipt.results.map(result => [result?.id, result])) : new Map()
+    const complete = results.size === plan.checks.length && receipt?.results?.length === plan.checks.length && plan.checks.every(check => {
+      const result = results.get(check.id)
+      if (result?.passed !== true || result.reason !== null) return false
+      return check.kind === 'node'
+        ? Number.isSafeInteger(result.checkedUnits) && result.checkedUnits >= check.receipt.minimum
+        : Number.isSafeInteger(result.tests) && result.tests > 0
+    })
+    if (receipt?.revision !== 'eypc-core-verification-v1' || receipt?.fresh !== true || receipt?.status !== expectedStatus
+      || receipt?.outgoing?.base !== outgoing.base || receipt?.outgoing?.head !== outgoing.head || receipt?.outgoing?.environment !== outgoing.environment
+      || JSON.stringify(receipt?.plan) !== JSON.stringify(plan) || !complete
+      || receipt?.inputDigest !== inputDigest(repo, map, plan)) fail('outgoing receipt does not match the current input and checks')
+    return { ...receipt, reused: true }
+  }
+  const result = await executePlan(repo, map, plan, execute, { identityFirst: true })
+  if (result.fresh && JSON.stringify(outgoingIdentity(repo, base)) !== JSON.stringify(outgoing)) fail('outgoing checkout changed during verification')
+  return { ...result, plan, outgoing, reused: false }
+}
+
 export async function main(args = process.argv.slice(2)) {
-  let planOnly = false, all = false, staged = false, base, output, files
+  let planOnly = false, all = false, staged = false, base, output, files, outgoing, reuse
   while (args.length) {
     const option = args.shift()
     if (option === '--plan') planOnly = true
     else if (option === '--all') all = true
     else if (option === '--staged') staged = true
-    else if (['--base', '--output', '--files'].includes(option)) {
+    else if (['--base', '--output', '--files', '--outgoing', '--reuse'].includes(option)) {
       const value = args.shift()
       if (!value || value.startsWith('--')) fail(`missing value: ${option}`)
       if (option === '--base') base = value
       if (option === '--output') output = value
       if (option === '--files') files = JSON.parse(value)
+      if (option === '--outgoing') outgoing = value
+      if (option === '--reuse') reuse = value
     } else fail(`unknown option: ${option}`)
   }
-  if ([all, staged, Boolean(base), Boolean(files)].filter(Boolean).length > 1) fail('choose one input mode')
+  if ([all, staged, Boolean(base), Boolean(files), Boolean(outgoing)].filter(Boolean).length > 1) fail('choose one input mode')
+  if (reuse && (!outgoing || output || planOnly)) fail('--reuse requires --outgoing and a prior receipt')
   const map = validateMap(JSON.parse(fs.readFileSync(path.join(root, mapPath), 'utf8')))
-  const plan = selectChecks(map, all ? [] : files || changedFiles(root, { base, staged }), all)
-  const report = planOnly ? { status: 'planned-not-run', plan } : { ...await executePlan(root, map, plan), plan }
+  let report
+  if (outgoing && !planOnly) {
+    const receipt = reuse ? JSON.parse(fs.readFileSync(path.resolve(reuse), 'utf8')) : undefined
+    if (reuse && !receipt) fail('invalid outgoing receipt')
+    report = await verifyOutgoing(root, map, outgoing, { receipt })
+  } else {
+    if (outgoing) outgoingIdentity(root, outgoing)
+    const plan = selectChecks(map, all ? [] : files || changedFiles(root, { base: outgoing || base, staged }), all)
+    report = planOnly ? { status: 'planned-not-run', plan } : { ...await executePlan(root, map, plan), plan }
+  }
   if (output) fs.writeFileSync(path.resolve(output), `${JSON.stringify(report, null, 2)}\n`, { flag: 'wx' })
   console.log(JSON.stringify(report, null, 2))
   if (['failed', 'stale'].includes(report.status)) process.exitCode = 1

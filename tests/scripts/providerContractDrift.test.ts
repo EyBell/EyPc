@@ -1,4 +1,6 @@
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { pathToFileURL } from 'node:url'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -49,6 +51,25 @@ function changed(before: any, after: any) {
 }
 
 describe('Static provider contract drift', () => {
+  it('reads the bundled provider manifest in a Codex worktree and guards explicit private inputs', () => {
+    const root = temporary()
+    const checkout = join(root, '.codex', 'worktrees', 'delivery', 'EyPc')
+    mkdirSync(join(checkout, 'scripts'), { recursive: true })
+    mkdirSync(join(checkout, 'preload', 'companion'), { recursive: true })
+    const moduleFile = join(checkout, 'scripts', 'provider-contract-drift.mjs')
+    const manifestFile = join(checkout, 'preload', 'companion', 'provider-manifest.json')
+    copyFileSync('scripts/provider-contract-drift.mjs', moduleFile)
+    copyFileSync('preload/companion/provider-manifest.json', manifestFile)
+    const explicitPrivateInput = json(checkout, 'provider-test.json', schema())
+    const result = execFileSync(process.execPath, ['--input-type=module', '-e', `
+      const { inspectProviderContract } = await import(process.argv[1])
+      console.log(JSON.stringify(process.argv.slice(2).map(schemaPath =>
+        inspectProviderContract({ provider: 'codex', schemaPath }).errorCodes)))
+    `, pathToFileURL(moduleFile).href, json(root, 'valid.json', schema()), explicitPrivateInput, manifestFile], { encoding: 'utf8' })
+
+    expect(JSON.parse(result)).toEqual([[], ['private-path-refused'], ['private-path-refused']])
+  })
+
   it.each(['codex', 'claude', 'cursor', 'orca'])('uses manifest identity and explicit schema for %s without an app', provider => {
     const root = temporary()
     const report = inspectProviderContract({ provider, schemaPath: json(root, 'schema.json', schema(provider)) })

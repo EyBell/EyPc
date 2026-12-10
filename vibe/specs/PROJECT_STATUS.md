@@ -1,5 +1,9 @@
 # EyPc Project Status Hub
 
+<a id="small-batch-delivery-verification-261210"></a>
+
+- 2026-12-10 11:23:25，北京时间。本隔离出站树构建通过，并同步运行身份与需求真值。V7 `host-5d985c100eef7da1cffb` / `renderer-b650cb77e72ecbee7bf1`，构建时间 `2026-12-10T03:23:25.406Z`。资产标识与该树既有出站身份一致。主检出组合包 `host-14ab36a4dc5b4e0e2902` / `renderer-b8610381b51801ed1ede` 不是本包；103 项定向回归和 CLI smoke 仅作该组合的历史证据，本树未重跑。水球验收已登记上沿跟手、松手保存、重载恢复及原位展开收起。[L-出站选测](../knowledge/verification-map.md#变更触发与执行入口) · [L-浮窗验收](../rules/project-runtime.md#float-upper-edge-drag-acceptance)
+
 <a id="macos-float-upper-drag-status-261210"></a>
 
 - 2026-12-10 10:31:30.585，北京时间。macOS 水球和卡片在预留窗口到达屏幕上沿后可继续向上拖动，松手保存自由落点。主检出组合构建为 V7 `host-14ab36a4dc5b4e0e2902` / `renderer-b8610381b51801ed1ede`，含并行改动，与本次拖动修复出站提交不同。93 项定向回归及 108 组镜像核对通过。10:37:54.359 握手实载 match，用户确认可以拖动。松手停留、重载恢复和原位展开无逐项现场回执，已由自动回归覆盖。[L-水球上移修复](260915/float-edge-rail/windows-diagnostics-review.md#macos-float-upper-drag-261210)

@@ -22,6 +22,16 @@
 
 构建包含当前检出中相关源文件的未提交改动。加载前须区分开发插件目录和已安装包；不覆盖正在运行的 asar，也不把构建成功当作宿主验收。回退需退出宿主后人工核对并恢复输出的备份。
 
+<a id="float-upper-edge-drag-acceptance"></a>
+
+## macOS 水球与卡片上沿拖动验收
+
+这项验收适用于改动紧凑浮窗的预留窗口、坐标、拖动、落点保存或展开方式时。现场先核对当前 uTools 的实载版本。[L-实载核对](#loaded-core-version-check)
+
+1. 从屏幕右侧下半区拖动水球或紧凑卡片到右上角，经过预留透明窗口先到菜单栏下沿的阶段。水球或卡片应继续跟随指针，直到可见内容到达工作区上沿。原生窗口一开始就在上沿时也检查一次。
+2. 松手后核对实际落点。重载插件后应恢复到该位置。悬停展开和收起时，水球或卡片应留在同一位置。
+3. 自动回归应启用预留窗口，模拟原生窗口对上沿的钳制，并分别断言可见内容坐标及实际保存坐标。现场逐项记录拖动、保存、重载和展开收起。构建和模拟回执分别登记。[L-上沿拖动回归](../../tests/platform/codexFloatWindowBridge.test.ts#L1223) · [L-故障复盘](../specs/260915/float-edge-rail/windows-diagnostics-review.md#macos-float-upper-drag-261210)
+
 <a id="companion-task-count-acceptance"></a>
 
 ## Companion 任务数与展示验收

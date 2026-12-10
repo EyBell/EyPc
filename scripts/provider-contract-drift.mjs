@@ -10,6 +10,8 @@ const TYPES = new Set(['object', 'array', 'string', 'number', 'integer', 'boolea
 const HASH = /^[a-f0-9]{64}$/
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_.\/-]{0,95}$/
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const PROVIDER_MANIFEST = join(ROOT, 'preload/companion/provider-manifest.json')
+const PRIVATE_COMPONENT = /^(?:\.codex|\.claude|\.cursor|\.orca|\.ssh|\.aws|Keychains|Logs|Application Support|credentials(?:\.json)?|\.credentials\.json|auth\.json|secrets(?:\.json)?|tokens?\.json|\.env(?:\..*)?|sessions?|conversations?|rollouts?|history\.jsonl)$/i
 const own = (value, key) => Object.prototype.hasOwnProperty.call(value, key)
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 const digest = value => createHash('sha256').update(value).digest('hex')
@@ -20,11 +22,15 @@ const keysOnly = (value, keys) => record(value) && Object.keys(value).every(key 
 
 // Explicit paths are still refused when they identify private stores. Never resolve
 // symlinks: each existing component and the opened file must remain the same inode.
-function checkedPath(input, missingLeaf = false) {
+function checkedPath(input, missingLeaf = false, bundledManifest = false) {
   if (typeof input !== 'string' || !input || input.includes('\0')) fail('invalid-path')
   const absolute = resolve(input)
   const components = absolute.slice(parse(absolute).root.length).split(/[\\/]/).filter(Boolean)
-  if (components.some(part => /^(?:\.codex|\.claude|\.cursor|\.orca|\.ssh|\.aws|Keychains|Logs|Application Support|credentials(?:\.json)?|\.credentials\.json|auth\.json|secrets(?:\.json)?|tokens?\.json|\.env(?:\..*)?|sessions?|conversations?|rollouts?|history\.jsonl)$/i.test(part))) fail('private-path-refused')
+  // Only the fixed registry shipped with this checkout may use the Codex worktree prefix.
+  const worktreePrefix = bundledManifest && absolute === PROVIDER_MANIFEST
+    ? components.findIndex((part, index) => part.toLowerCase() === '.codex' && components[index + 1]?.toLowerCase() === 'worktrees')
+    : -1
+  if (components.some((part, index) => index !== worktreePrefix && PRIVATE_COMPONENT.test(part))) fail('private-path-refused')
   let current = parse(absolute).root
   for (let index = 0; index < components.length; index += 1) {
     current = join(current, components[index])
@@ -41,8 +47,8 @@ function checkedPath(input, missingLeaf = false) {
   fail('invalid-path')
 }
 
-function withFile(input, action) {
-  const checked = checkedPath(input)
+function withFile(input, action, bundledManifest = false) {
+  const checked = checkedPath(input, false, bundledManifest)
   if (!checked.stat.isFile()) fail('not-a-file')
   let fd
   try {
@@ -56,13 +62,13 @@ function withFile(input, action) {
   } finally { if (fd !== undefined) fs.closeSync(fd) }
 }
 
-function readBytes(input, limit) {
+function readBytes(input, limit, bundledManifest = false) {
   return withFile(input, (fd, stat) => {
     if (stat.size > limit) fail('size-limit')
     const bytes = Buffer.alloc(stat.size)
     if (fs.readSync(fd, bytes, 0, bytes.length, 0) !== bytes.length) fail('input-changed')
     return bytes
-  })
+  }, bundledManifest)
 }
 
 function jsonBytes(bytes) {
@@ -70,7 +76,7 @@ function jsonBytes(bytes) {
 }
 
 function providerRegistry() {
-  const manifest = jsonBytes(readBytes(join(ROOT, 'preload/companion/provider-manifest.json'), LIMITS.metadata))
+  const manifest = jsonBytes(readBytes(PROVIDER_MANIFEST, LIMITS.metadata, true))
   if (!Array.isArray(manifest.order) || !record(manifest.providers)) fail('invalid-manifest')
   return manifest.order.map(id => {
     const row = manifest.providers[id]

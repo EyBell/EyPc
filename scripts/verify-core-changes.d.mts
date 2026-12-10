@@ -24,6 +24,11 @@ export interface VerificationResult {
   status: 'stale' | 'passed' | 'no-affected-checks' | 'failed'
   results: Array<{ id: string; passed: boolean; tests: number | null; checkedUnits: number | null; reason: string | null }>
 }
+export interface OutgoingVerificationResult extends VerificationResult {
+  plan: CorePlan
+  outgoing: { base: string; head: string; environment: string }
+  reused: boolean
+}
 export const root: string
 export const mapPath: string
 export function matches(file: string, pattern: string): boolean
@@ -33,5 +38,6 @@ export function selectChecks(map: CoreMap, files: string[], all?: boolean): Core
 export function inputDigest(repo: string, map: CoreMap, plan: CorePlan): string
 export const runCommand: Executor
 export function countVerifiedTests(report: TestReport, files: string[], testNames?: string[]): number
-export function executePlan(repo: string, map: CoreMap, plan: CorePlan, execute?: Executor): Promise<VerificationResult>
+export function executePlan(repo: string, map: CoreMap, plan: CorePlan, execute?: Executor, options?: { identityFirst?: boolean }): Promise<VerificationResult>
+export function verifyOutgoing(repo: string, map: CoreMap, base: string, options?: { receipt?: unknown; execute?: Executor }): Promise<OutgoingVerificationResult>
 export function main(args?: string[]): Promise<void>

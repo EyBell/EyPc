@@ -11,6 +11,7 @@ Codex外观映射选择外观组件、编辑会话回归与类型检查；映射
 导航入口与诊断覆盖固定上一／下一 → Command Gateway → Navigation 的双向连续按键合并、混合方向、operationId 去重、失败后尾随、普通任务命令串行；Preload 热态不强刷、冷启动及普通主入口仍恢复。`companionTaskKernel`、`companionNavigationBridge` 与 Bridge 两个明确入口用例共同执行。独立追踪另由 `freezeTrace` 检查 Renderer 定时器暂停、真实同步阻塞、断连/轮转/限流；仅记录固定操作名和数值，异步 pending 不自动归为阻塞根因。
 
 - `pnpm run verify` / `verify:changed`：[选测器](../../scripts/verify-core-changes.mjs#L1)读取HEAD到工作树的已暂存/未暂存和未跟踪路径；`--staged`仅选择暂存差异，但执行当前工作树；`--base REF`选择REF到HEAD的提交差异。重命名两侧与删除均纳入。需要提交内容专属证明时，在对应干净checkout执行，不能拿混合工作树结果代替。
+- 限定范围的提推在最终出站树完成构建与身份同步后，用 `node scripts/verify-core-changes.mjs --outgoing <远端提交ID> --output <回执路径>`。回执路径放在检出外或 Git 已忽略的目录。验证从干净的提交树选测，先查已选运行身份，再执行其余检查。主控在同一检出用 `--outgoing <远端提交ID> --reuse <回执路径>` 核对已通过的当轮回执。核对覆盖基础提交、出站提交、输入摘要、检查集和执行环境。[L-出站选测与核对](../../scripts/verify-core-changes.mjs#L194)
 - `pnpm run verify:plan`只展示需求、原因、检查与未验边界，状态为planned-not-run；`verify:core`显式执行已登记核心清单。未知受保护代码路径直接失败，要求补映射，不自动跑全库。
 - 映射、执行器、包/锁文件、测试配置、需求登记变化选择全部已登记核心；共享入口触发其全部已登记消费者。测试文件缺失、需求不再active、空用例、缺执行回执、失败、超时、执行中输入变化均不能通过。Node检查需正数回执；Vitest需每文件及每个指定名称实际通过。类型、工作树/HEAD镜像、runtime identity输入一致性和入口预算仍在选定链中，多个失败会完整列出。证据摘要覆盖执行源码、测试、配置、Git HEAD/index和需求authority，不含原始输出。
 - MQTT不自动运行；混合文件使用明确的正向用例名清单，命名消失或多运行用例均失败。正常入口不启动真实供应方CLI、宿主或账号操作。[CI](../../.github/workflows/core-regression.yml#L1)在PR/push/manual调用同入口，权限仅contents:read。仓内配置完成不代表远端已执行或已设为required。
