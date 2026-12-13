@@ -29,6 +29,8 @@ const discoveryModule = require('../../preload/codex/subagent-discovery.cjs') as
     codexObserveThreadSourceKind(threadId: string, kind: unknown): boolean
     codexIsInternalReviewThread(threadId: string): boolean
     codexIsMachineRunThread(threadId: string): boolean
+    codexReadRootCompletionReceipts(directory: string, ids: string[], isCurrent: () => boolean):
+      Promise<Map<string, { turnId: string; unread: boolean; requestedAt: number }> | null>
     codexReadSpawnEdges(directory: string, pairs: SpawnPair[], options: {
       targeted?: boolean; priorityPairs?: SpawnPair[]; isCurrent?: () => boolean
     }): Promise<SpawnReceipt>
@@ -65,6 +67,36 @@ function writeRollout(root: string, day: string, basename: string, mtimeMs: numb
 
 afterEach(() => {
   while (roots.length) rmSync(roots.pop()!, { recursive: true, force: true })
+})
+
+it('reads completion receipts only for requested, unarchived human roots', async () => {
+  const directory = sessionsRoot()
+  const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite')
+  const database = new DatabaseSync(join(directory, 'state_5.sqlite'))
+  const ids = Array.from({ length: 7 }, (_, index) => `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`)
+  const [unreadRoot, readRoot, archivedRoot, attachedSide, machineSide, spawnedUser, otherRoot] = ids
+  try {
+    database.exec(`CREATE TABLE threads(id TEXT PRIMARY KEY, thread_source TEXT, archived INTEGER, attached_thread_parent_id TEXT);
+      CREATE TABLE thread_spawn_edges(child_thread_id TEXT, parent_thread_id TEXT);
+      CREATE TABLE thread_read_receipts(thread_id TEXT PRIMARY KEY, last_published_turn TEXT, first_unread_turn TEXT);`)
+    const insertThread = database.prepare('INSERT INTO threads VALUES (?, ?, ?, ?)')
+    const insertReceipt = database.prepare('INSERT INTO thread_read_receipts VALUES (?, ?, ?)')
+    for (const [index, id] of ids.entries()) {
+      insertThread.run(id, id === machineSide ? 'subagent' : 'user', Number(id === archivedRoot), id === attachedSide ? unreadRoot : null)
+      insertReceipt.run(id, `turn-${index}`, id === readRoot ? null : `turn-${index}`)
+    }
+    database.prepare('INSERT INTO thread_spawn_edges VALUES (?, ?)').run(spawnedUser, unreadRoot)
+    const instance = discovery({ fs: { ...require('node:fs'), existsSync: () => false }, DatabaseSync })
+    const selected = ids.filter(id => id !== otherRoot)
+    const receipts = await instance.codexReadRootCompletionReceipts(directory, selected, () => true)
+    expect(receipts).toEqual(new Map([
+      [unreadRoot, { turnId: 'turn-0', unread: true, requestedAt: expect.any(Number) }],
+      [readRoot, { turnId: 'turn-1', unread: false, requestedAt: expect.any(Number) }]
+    ]))
+    expect(await instance.codexReadRootCompletionReceipts(directory, selected, () => false)).toBeNull()
+  } finally {
+    database.close()
+  }
 })
 
 describe('native spawn edge coverage', () => {

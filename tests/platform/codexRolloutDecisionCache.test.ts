@@ -1,26 +1,39 @@
 import fs from 'node:fs'
+import { createRequire } from 'node:module'
 import path from 'node:path'
 import vm from 'node:vm'
 import { describe, expect, it, vi } from 'vitest'
+
+const require = createRequire(import.meta.url)
 
 // Exercise the exact preload owner with content-free host doubles. The
 // integration suite independently guards waiting/Plan/runtime state semantics.
 function harness() {
   const source = fs.readFileSync(path.resolve('preload/index.js'), 'utf8')
+  const clearBegin = source.indexOf('function codexClearPublishedRolloutStart(')
+  const clearEnd = source.indexOf('\nfunction codexFinishRolloutObservation(', clearBegin)
   const begin = source.indexOf('function codexRefreshRolloutDecisionTracker(')
   const end = source.indexOf('\nfunction codexRefreshRolloutDecisionTrackers(', begin)
-  const known = { lastTurnId: 'first-turn' }
+  const known = { key: 'root', lastTurnId: 'first-turn' }
   const state = { input: { pending: true, correlations: new Set(['question']), turnId: known.lastTurnId },
     plan: { pending: false }, runtime: { phase: 'active' } }
   const tracker: any = { candidate: 'synthetic', signature: '100:1', size: 100, inputCorrelations: new Set() }
-  let stat = { isFile: () => true, size: 100, mtimeMs: 1 }
+  let stat = { isFile: () => true, size: 100, mtimeMs: 1, dev: 1, ino: 2 }
   const parse = vi.fn(() => state)
   const apply = vi.fn((..._args: any[]) => true)
+  const pendingStart = vi.fn()
+  const queueRead = vi.fn()
+  const getActivityCheckpoint = vi.fn()
   const sandbox: any = { fs: { statSync: () => stat }, codexRolloutDecisionTrackers: new Map([['thread', tracker]]),
     codexActivityInventory: new Map([['thread', known]]),
+    codexCausalDomain: 'test-domain', codexRolloutRuntimeState: { codexRolloutPendingRootStart: pendingStart },
+    companionTaskStateBridge: null, companionTaskKernel: { getActivityCheckpoint },
+    companionCausalKey: (_provider: string, key: string, turn: string) => `${key}/${turn}`,
+    codexDesktopRequestCorrelation: ({ id }: { id: string }) => id,
+    queueCodexTargetedInventoryRead: queueRead,
     codexTimestampMs: (value: number) => value, codexRolloutDecisionState: parse, codexApplyRolloutDecisionState: apply }
-  vm.runInNewContext(source.slice(begin, end), sandbox)
-  return { tracker, state, known, parse, apply, refresh: sandbox.codexRefreshRolloutDecisionTracker,
+  vm.runInNewContext(`${source.slice(clearBegin, clearEnd)}\n${source.slice(begin, end)}`, sandbox)
+  return { tracker, state, known, parse, apply, pendingStart, queueRead, getActivityCheckpoint, refresh: sandbox.codexRefreshRolloutDecisionTracker,
     stat(value: Partial<typeof stat>) { stat = { ...stat, ...value } } }
 }
 
@@ -57,7 +70,7 @@ describe('rollout decision cache', () => {
     h.parse.mockReturnValueOnce(next)
     h.refresh('thread', { emit: false })
     expect(h.parse).toHaveBeenCalledTimes(2)
-    expect(h.parse).toHaveBeenLastCalledWith('synthetic', expect.any(Object), undefined, 0, 'next-turn', undefined)
+    expect(h.parse).toHaveBeenLastCalledWith('synthetic', expect.any(Object), undefined, 0, 'next-turn', undefined, undefined)
     expect(h.tracker.inputTurnId).toBe('next-turn')
     expect(h.apply.mock.calls[1][1]).toBe(next)
     expect(h.refresh('thread')).toBe(false)
@@ -90,5 +103,62 @@ describe('rollout decision cache', () => {
     expect(h.parse).toHaveBeenCalledTimes(1)
     expect(h.apply.mock.calls[0][2]).toBe(false)
     expect(h.apply.mock.calls[0][3]).toMatchObject({observeRuntime:true})
+  })
+  it('retains an ambiguous append and replays the same file only with its ordered pair', () => {
+    const h = harness()
+    h.refresh('thread')
+    h.stat({ size: 120, mtimeMs: 2 })
+    h.pendingStart.mockReturnValueOnce({ turnId: 'next-turn', predecessorId: 'first-turn', edgeAt: 200 })
+    h.refresh('thread')
+    expect(h.queueRead).toHaveBeenCalledExactlyOnceWith('thread', undefined, expect.any(Number))
+    expect(h.refresh('thread', { orderedRootTurn: { id: 'next-turn', predecessorId: 'other-turn' } })).toBe(false)
+    expect(h.parse).toHaveBeenCalledTimes(2)
+
+    const pair = { id: 'next-turn', predecessorId: 'first-turn' }
+    const runtime = { phase: 'active', turnId: pair.id, predecessorId: pair.predecessorId }
+    h.parse.mockReturnValueOnce({ ...h.state, runtime })
+    h.apply.mockImplementationOnce(() => { h.known.lastTurnId = pair.id; return true })
+    expect(h.refresh('thread', { orderedRootTurn: pair, emit: false })).toBe(true)
+    expect(h.parse).toHaveBeenLastCalledWith('synthetic', expect.any(Object), expect.any(Set), 0, 'first-turn', undefined, pair)
+    expect(h.apply.mock.calls.at(-1)?.[1].runtime).toMatchObject({ ...runtime, appended: true, startAppended: true })
+    expect(h.tracker.rolloutPendingRootStart).toMatchObject({ turnId: pair.id, predecessorId: pair.predecessorId })
+    h.getActivityCheckpoint.mockReturnValue({ causalDomain: 'test-domain', causalKey: 'root/next-turn', phase: 'running' })
+    h.refresh('thread', { force: true })
+    expect(h.tracker.rolloutPendingRootStart).toBeUndefined()
+  })
+  it('keeps matching progress and the native start when a truncated same-second pair needs ordering', () => {
+    const { createCodexRolloutRuntimeState } = require('../../preload/codex/rollout-runtime-state.cjs')
+    const reader = createCodexRolloutRuntimeState({
+      record: (value: unknown) => value ?? {}, rolloutTimestampMs: (...stamps: number[]) => {
+        const stamp = stamps.find(value => Number.isFinite(value) && value > 0) || 0
+        return stamp < 10_000_000_000 ? stamp * 1000 : stamp
+      }
+    })
+    const epoch = 1_701_000_100_000
+    const a = { lastTurnId: 'first-turn', lastTurnStartedAt: epoch + 120, turnStartedAtPrecisionMs: 1 }
+    const b = { id: 'next-turn', predecessorId: a.lastTurnId, startedAt: epoch, turnStartedAtPrecisionMs: 1000 }
+    const event = (type: string, timestamp: number, turnId: string) =>
+      JSON.stringify({ type: 'event_msg', timestamp, payload: { type, turn_id: turnId } }) + '\n'
+    const truncated = event('task_complete', epoch / 1000, a.lastTurnId)
+    const append = event('task_started', epoch + 172, b.id) + event('item_completed', epoch + 1004, b.id)
+    const parse = (orderedTurn?: typeof b) =>
+      reader.codexRolloutRuntimeStateText(truncated + append, Buffer.byteLength(append), orderedTurn, b.id)
+    const ambiguous = parse()
+    expect(ambiguous).toMatchObject({ turnId: a.lastTurnId, phase: 'completed', observedTurnId: b.id, observedTurnProgressAt: epoch + 1004 })
+    expect(reader.codexRolloutPendingRootStart(ambiguous, a)).toMatchObject({ turnId: b.id, predecessorId: a.lastTurnId })
+
+    const resolved = parse(b)
+    expect(reader.codexRolloutRuntimeForTurn(resolved, { known: a, cachedTurn: b, appended: true }))
+      .toMatchObject({ turnId: b.id, predecessorId: a.lastTurnId, startedAt: epoch + 172, turnStartedAtPrecisionMs: 1 })
+    expect(reader.codexRolloutRuntimeForTurn({ ...resolved, startedAt: epoch, turnStartedAtPrecisionMs: 1000 }, { known: a, appended: true }))
+      .toMatchObject({ turnId: b.id, predecessorId: a.lastTurnId })
+  })
+  it('requires the exact member terminal kind when two outcomes share the stopped phase', () => {
+    const { createCodexInventoryTurnFields } = require('../../preload/codex/inventory-turn-fields.cjs')
+    const fields = createCodexInventoryTurnFields({ timestampMs: Number })
+    const before = { causalKey: 'turn', causalDomain: 'source', phase: 'running', phaseRevision: 1 }
+    const after = { ...before, phase: 'stopped', phaseRevision: 2 }
+    expect(fields.codexTargetedTurnAdmission({ status: 'interrupted' }, 'turn', 'source', before, after, true, 'turn-failed')).toBe('held')
+    expect(fields.codexTargetedTurnAdmission({ status: 'failed' }, 'turn', 'source', before, after, true, 'turn-failed')).toBe('admitted')
   })
 })

@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 // codex-unread-linkage task card and architecture owner, reviewed with the diff.
 export function checkCodexUnreadRoute(root = resolve(fileURLToPath(new URL('..', import.meta.url)))) {
   const owner = readFileSync(resolve(root, 'preload/codex/desktop-unread-evidence.cjs'))
-  const expected = '7588ded5641453c364e261882109eb8c00bc04ca574af62238c335ec214d100e'
+  const expected = '7c3732b25ebb0cbf725ec43cb0a86f52caf3a2477d20b2a3741d9d18fdc42a10'
   if (createHash('sha256').update(owner).digest('hex') !== expected) {
     throw new Error('Codex 未读通路基线改变：须审查原因、更新架构与验证记录后显式更新基线')
   }
@@ -19,6 +19,7 @@ export function checkCodexUnreadRoute(root = resolve(fileURLToPath(new URL('..',
       'this.unreadRecovery?.snapshotAccepted(', 'this.unreadRecovery?.notificationAccepted(',
       'this.unreadRecovery?.bindingChanged(', 'this.unreadRecovery?.persistenceFailed(', 'this.unreadRecovery?.clear(this)',
       'codexDesktopFalsyReadAction({', 'codexDesktopPersistedReadBinding(parsed, retainedBinding, requireOwner)',
+      'unreadStorage.loadIfMissing(unreadPath, codexDesktopUnreadReadGuard(unreadPath))',
       "this.unreadRecovery?.clear(this, process.platform === 'win32')"]) {
       if (!entry.includes(hook)) throw new Error(`${name}: Codex 未读通路缺少 ${hook}`)
     }

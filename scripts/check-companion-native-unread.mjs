@@ -8,6 +8,7 @@ import vm from 'node:vm'
 
 export function checkCompanionNativeUnread(assetRoot) {
   const require = createRequire(resolve(assetRoot, 'index.js'))
+  const { createCodexNativeStatePaths } = require('./codex/native-state-paths.cjs')
   const { parseCodexDesktopUnreadState: parse, codexReadStateContextBinding: bind,
     createCodexDesktopUnreadRecovery } = require('./codex/desktop-unread-evidence.cjs')
   const main = '12345678-1234-4234-8234-123456789abc'
@@ -254,22 +255,23 @@ export function checkCompanionNativeUnread(assetRoot) {
   const { createCodexSubagentDiscovery } = require('./codex/subagent-discovery.cjs')
   const discovery = createCodexSubagentDiscovery({ fs: { readdirSync: () => [] }, path: require('node:path'),
     validThreadId: value => [main, side].includes(value) })
-  discovery.codexObserveThreadRows([{ id: main, threadSource: 'vscode' }, { id: side, threadSource: 'subagent' }])
+  discovery.codexObserveThreadRows([{ id: main, threadSource: 'user' }, { id: side, threadSource: 'subagent' }])
   const known = { key: 'synthetic-root', lastTurnStatus: 'completed', lastTurnStartedAt: 500, connectorLastTurnStartedAt: 500, connectorLastTurnStatus: 'completed', connectorStatus: 'idle' }
   const projectionContext = vm.createContext({
     Set, crypto: { createHash }, codexCausalDomain: 'synthetic-source-domain',
     codexSubagentDiscovery: discovery, codexRuntimeDiagnostics: null,
     codexActivityInventory: new Map([[main, known]]), codexThreadTurnStatusCache: new Map(),
-    codexRolloutDecisionTrackers: new Map(), codexThreadPendingPlanCache: new Map(),
-    codexThreadPendingInputCache: new Map(), codexDesktopRequestProjection: null,
+    codexRolloutDecisionTrackers: new Map(), codexThreadPendingPlanCache: new Map(), codexThreadPendingInputCache: new Map(),
     codexSourceIdentityPublishes: new Map(),
-    codexDesktopActivityResolution: resolution, codexDesktopRequestCorrelation: projector.codexDesktopRequestCorrelation,
+    codexDesktopActivityResolution: resolution, codexDesktopRequestProjection: projector,
+    codexDesktopRequestCorrelation: projector.codexDesktopRequestCorrelation,
     validCodexThreadId: value => [main, side].includes(value),
     codexDesktopBridge: { shadows: new Map([[main, ownShadow]]), sideShadows: new Map([[side, member]]) },
     honorHostExternalProjection: (_id, _known, value) => value,
     codexDesktopShadowActivity: activity, codexAppServerActiveDominates: () => false, codexAppServerSideActivity: () => null,
     codexInventorySideBranchEvidence: new Map(), codexSideRootsIndex: null, codexInventoryRelationRevision: 0,
     codexInventorySideRelations: new Map(), codexDesktopSideRelations: new Map([[side, main]]),
+    codexDesktopOpenedReadAcknowledgements: new Map(),
     codexDesktopUnreadObservation: () => ({ hasUnreadTurn: false, unreadAuthority: 'desktop-live' }),
     codexInventorySnapshotLiveSequence: () => 0, codexhostDiscovery: null,
     codexReadPrivateBranchTerminal: (_parent, id) => terminals.get(id),
@@ -280,7 +282,7 @@ export function checkCompanionNativeUnread(assetRoot) {
   const projectionEnd = source.indexOf('\nfunction ', projectionStart + 1)
   assert(projectionStart >= 0 && projectionEnd > projectionStart)
   for (const name of ['codexSideParentThreadId', 'codexAllSideRelations', 'codexSideMembersForRoot',
-    'codexPrivateBranchTerminalKey', 'codexDesktopCompletionEvidence', 'companionCausalKey']) {
+    'codexPrivateBranchTerminalKey', 'codexDesktopCompletionEvidence', 'codexRootCompletionRead', 'companionCausalKey']) {
     const start = source.indexOf(`function ${name}(`)
     const end = source.indexOf('\nfunction ', start + 1)
     assert(start >= 0 && end > start, `private projection dependency ${name} is available`)
@@ -309,7 +311,61 @@ export function checkCompanionNativeUnread(assetRoot) {
   known.connectorLastTurnId = question.turnId
   assert.equal(projectionContext.codexPrivateBranchEvidence(main, known).branches.find(value => value.branchKind === 'main').questionCardRef,
     projector.codexDesktopRequestCorrelation({ id: question.itemId }), 'the completed member admits its matching rollout card')
+  const readFromDesktop = projectionContext.codexDesktopUnreadObservation
+  projectionContext.codexDesktopUnreadObservation = () => ({ hasUnreadTurn: false, unreadAuthority: 'unavailable' })
+  known.targetedCompletionRead = { turnId: question.turnId, unread: true, requestedAt: 510, domain: 'synthetic-source-domain' }
+  const mainBranch = () => projectionContext.codexPrivateBranchEvidence(main, known).branches.find(value => value.branchKind === 'main')
+  const candidate = 'synthetic-rollout'
+  const rollout = require('./codex/rollout-evidence.cjs').createCodexRolloutEvidence({ record: value => value || {}, timestampMs: Number })
+  const native = (at, payload) => JSON.stringify({ type: 'event_msg', timestamp: at, payload: { turn_id: question.turnId, ...payload } })
+  const opening = native(600, { type: 'item_completed', item: { type: 'AgentMessage', id: 'call_question_fixture', questions: [{}] } })
+  const plan = native(700, { type: 'item_completed', item: { type: 'Plan', id: 'plan-fixture' } })
+  const blocking = JSON.stringify({ type: 'response_item', timestamp: 710,
+    payload: { type: 'function_call', name: 'request_user_input', turn_id: question.turnId, call_id: 'blocking-fixture' } })
+  const stat = { dev: 1, ino: 2, size: 600_000, mtimeMs: 800 }
+  const reads = []
+  Object.assign(projectionContext, {
+    CODEX_ROLLOUT_PENDING_PLAN_TAIL_BYTES: [256 * 1024, 1024 * 1024, 4 * 1024 * 1024],
+    CODEX_ROLLOUT_PENDING_INPUT_TAIL_BYTES: 4 * 1024 * 1024,
+    codexNativeStatePathsModule: createCodexNativeStatePaths({ process, path: require('node:path'),
+      os: require('node:os'), fs: require('node:fs') }),
+    codexNextLiveEvidenceSequence: () => stat.mtimeMs,
+    codexRolloutEvidence: rollout, codexRolloutPendingPlanStateText: rollout.codexRolloutPendingPlanStateText,
+    codexRolloutPendingUserInputStateText: rollout.codexRolloutPendingUserInputStateText,
+    codexThreadRolloutCandidate: () => ({ candidate, stat }),
+    codexReadRolloutTail(_candidate, _stat, bytes, sample) {
+      reads.push(bytes)
+      if (sample) sample.start = sample.readStart = Math.max(0, stat.size - bytes)
+      return bytes < stat.size ? plan : [opening, plan, blocking].join('\n')
+    }
+  })
+  const inputStart = source.indexOf('function codexThreadPersistedInputEvidence(')
+  const inputEnd = source.indexOf('\nfunction codexCloseRolloutFileWatcher(', inputStart)
+  assert(inputStart >= 0 && inputEnd > inputStart)
+  vm.runInContext(source.slice(inputStart, inputEnd), projectionContext)
+  const readCold = () => projectionContext.codexThreadPersistedPlanLifecycle({ path: candidate }, { id: question.turnId, status: 'completed' })
+  assert.equal(readCold().planReady, true)
+  assert.equal(mainBranch().rolloutQuestionEdges?.[0]?.requestEdge, 'opened',
+    'a completed Turn recovers an async item before the first Plan tail')
+  assert.equal(readCold().planReady, true)
+  assert.deepEqual(reads, [256 * 1024, 4 * 1024 * 1024], 'repeat reads reuse the shared input and Plan caches')
+  assert.equal(projectionContext.codexThreadPersistedInputEvidence({ path: candidate }, { id: question.turnId, status: 'inProgress' }).pending,
+    true, 'a corrected Turn status still reads blocking evidence after a question-only cold sample')
+  assert.equal(mainBranch().hasUnreadTurn, true, 'the same completed Turn exposes its native unread before full inventory')
+  assert.equal(mainBranch().unreadKnown, true)
+  projectionContext.codexDesktopUnreadObservation = readFromDesktop
+  assert.equal(mainBranch().hasUnreadTurn, false, 'an exact Desktop read wins over the targeted fallback')
+  projectionContext.codexDesktopUnreadObservation = () => ({ hasUnreadTurn: false, unreadAuthority: 'desktop-persisted' })
+  assert.equal(mainBranch().hasUnreadTurn, false, 'bound Desktop non-membership wins over the backend completion receipt')
+  projectionContext.codexDesktopUnreadObservation = () => ({ hasUnreadTurn: false, unreadAuthority: 'unavailable' })
+  projectionContext.codexDesktopBridge.readStateBinding = {}
+  assert.equal(mainBranch().unreadKnown, false, 'a previous Desktop binding cannot contribute targeted read evidence')
+  delete projectionContext.codexDesktopBridge.readStateBinding
   known.connectorLastTurnId = 'another-turn'
+  assert.equal(mainBranch().rolloutQuestionEdges, undefined, 'a previous async item cannot supply a current request')
+  assert.equal(mainBranch().unreadKnown, false, 'an earlier completion receipt cannot set a new Turn read or unread')
+  projectionContext.codexDesktopUnreadObservation = readFromDesktop
+  delete known.targetedCompletionRead
   assert.equal(projectionContext.codexPrivateBranchEvidence(main, known).branches.find(value => value.branchKind === 'main').questionCardRef,
     undefined, 'a previous Turn cannot supply a Question card')
   delete known.connectorLastTurnId
@@ -362,7 +418,7 @@ export function checkCompanionNativeUnread(assetRoot) {
   assert.equal(queries[0].options.settleSnapshotTerminal, true)
   assert.equal(resolution.codexSnapshotTerminalReady({ startedAt: 100 }, 0, '', false, true), true, 'exact inactive member terminal can settle at first successful read')
   assert.equal(resolution.codexSnapshotTerminalReady({ startedAt: 100 }, 200, 'inProgress', true, true), false, 'idle cannot authorize an older member epoch')
-  return 54
+  return 67
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

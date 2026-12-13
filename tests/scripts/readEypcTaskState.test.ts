@@ -1130,6 +1130,13 @@ it('retains the first callback time and the first readback without echoing unsaf
           members: [{ memberRef: 'h:0000000000000002', turnRef: 'h:0000000000000003', taskRef: 'h:0000000000000004', connectionMode: 'normal',
             requestRef: 'a'.repeat(32), requestEdge: 'opened', requestData: 'private-request-payload' }] } })
       const hotFrame = await take()
+      bridge.recordReceipt({ event: 'codex-inventory-sample', outcome: 'sampled',
+        details: { reason: 'rollout-observation', segment: 'targeted', segmentIndex: 0, segmentCount: 1,
+          readCount: 1, totalCount: 1, truncated: false, coverage: 'unknown', emittedAt: 16020,
+          members: [{ memberRef: 'h:0000000000000002', turnRef: 'h:0000000000000003', admission: 'admitted',
+            nativeEventAt: 16000, callbackAt: 16010, parsedAt: 16020, decisionAt: 16030, packageRevision: 2,
+            nativeTurnId: 'thread-secret' }] } })
+      const rolloutFrame = await take()
       watch.destroy()
       const readback = await read()
       bridge.recordReceipt(sample(9000, 3, 3))
@@ -1143,7 +1150,7 @@ it('retains the first callback time and the first readback without echoing unsaf
         packageRevision: 2, details: { windowGeneration: 3, group: 'active', pinSource: 'native', pinned: true,
           continueTask: false, command: 'do-not-copy' } }, 'h:0000000000000001')
       const button = await read()
-      process.stdout.write(JSON.stringify({ subscribed, first, retained, watchedPackage, notice, hotFrame, readback, repeated, deferred, button }) + '\\n')
+      process.stdout.write(JSON.stringify({ subscribed, first, retained, watchedPackage, notice, hotFrame, rolloutFrame, readback, repeated, deferred, button }) + '\\n')
       bridge.close()
       process.exit(0)
     })().catch((error) => { process.stderr.write(String(error && error.stack || error)); process.exit(1) })
@@ -1162,6 +1169,10 @@ it('retains the first callback time and the first readback without echoing unsaf
     expect(body.notice.package).toBeUndefined()
     expect(body.hotFrame).toMatchObject({ type: 'inventory', inventory: { hotUpdateEvidence: { reason: 'stream-evidence', emittedAt: 15000, segment: 'targeted' } } })
     expect(body.hotFrame.inventory.hotUpdateEvidence.members[0]).toMatchObject({ requestRef: 'a'.repeat(32), requestEdge: 'opened' })
+    expect(body.rolloutFrame.inventory.hotUpdateEvidence).toMatchObject({ reason: 'rollout-observation', members: [
+      { turnRef: 'h:0000000000000003', admission: 'admitted', nativeEventAt: 16000, callbackAt: 16010,
+        parsedAt: 16020, decisionAt: 16030, packageRevision: 2 }
+    ] })
     expect(body.watchedPackage.package.tasks[0].codexMembers[0].openRequestRefs).toEqual(['a'.repeat(32)])
     expect(body.watchedPackage.package.views.badgeMembers.active).toEqual([refOf(1)])
     expect(body.hotFrame.inventory.firstReadbackAt).toBe(body.notice.inventory.firstReadbackAt)
@@ -1479,6 +1490,42 @@ it('scores distinct native transitions at publication in both connection modes',
   ]), replay)
   expect(duplicated.body).toMatchObject({ verdict: 'pending', reason: 'slo-insufficient', observed: 39, duplicates: 1,
     groups: { normal: { observed: 19, status: 'insufficient' }, disconnected: { observed: 20, status: 'pass' } } })
+}, 10_000)
+
+it('uses a targeted read for latency only when its admitted Turn reached the matching package', async () => {
+  const expectAt = origin + 1_000
+  const publishedAt = expectAt + 250
+  const transition = { id: 'targeted-admission', taskRef: refOf(1), memberRef: refOf(11), turnRef: refOf(31),
+    phase: 'running', turn: 'turn-running', expectAt, connectionMode: 'disconnected' }
+  const member = { ...transition, root: true, statusRequestedAt: expectAt + 10, statusReceivedAt: expectAt + 100 }
+  const task = { ...transitionTask(1, 1), codexMembers: [member], codexMemberTotal: 1 }
+  const baseline = transitionSnapshot(1, hostA, origin, [])
+  const snapshot = transitionSnapshot(7, hostA, publishedAt, [task])
+  snapshot.package.packageRevision = 7
+  const manifest = measurementManifest([transition], { hotUpdate: true })
+  const score = (admission: string, packageRevision?: number) => checkTransitions(manifest, [baseline, {
+    ...snapshot, inventory: { latest: { segment: 'targeted', observedAt: expectAt + 200,
+      members: [{ ...member, admission, packageRevision }] } }
+  }])
+  for (const [admission, revision] of [['held', 7], ['duplicate', 7], ['expired', 7], ['admitted', 6]] as const) {
+    const result = await score(admission, revision)
+    expect(result.body.items[0]).toMatchObject({ status: 'pending', reason: 'evidence-unverified' })
+  }
+  const missing = await score('admitted')
+  expect(missing.body.items[0]).toMatchObject({ status: 'pending', reason: 'evidence-unverified' })
+  const verified = await score('admitted', 7)
+  expect(verified.body.items[0]).toMatchObject({ status: 'timely', latencyMs: 250 })
+
+  const scoreRollout = (admission: string, packageRevision: number) => checkTransitions(manifest, [baseline, snapshot, {
+    schema: transitionSchema, hostGeneration: hostA, sequence: 8, type: 'inventory', inventory: { hotUpdateEvidence: {
+      segment: 'targeted', reason: 'rollout-observation', emittedAt: expectAt + 200,
+      members: [{ ...member, admission, packageRevision }]
+    } }
+  }])
+  const unrelatedRollout = await scoreRollout('admitted', 6)
+  expect(unrelatedRollout.body.items[0]).toMatchObject({ status: 'pending', reason: 'evidence-unverified' })
+  const admittedRollout = await scoreRollout('admitted', 7)
+  expect(admittedRollout.body.items[0]).toMatchObject({ status: 'timely', latencyMs: 250 })
 }, 10_000)
 
 it('checks the actual targeted dispatch deadline on the host wire format', async () => {
