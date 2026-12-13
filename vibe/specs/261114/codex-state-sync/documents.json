@@ -825,6 +825,50 @@
       "source_ref": "delivery.md#event-reopen-parity-build-261120",
       "documents": ["V7-DELIVERY", "V7-FIELD", "V7-PARITY", "V7-RULES"],
       "supersedes": []
+    },
+    {
+      "id": "V7-E25",
+      "occurred_at": "2026-12-13T11:08:36.061+08:00",
+      "recorded_at": "2026-12-13T11:11:35+08:00",
+      "summary": "新对话首轮延迟修复已构建，定向补读按目标核对项目归属。用户暂不安装，实载仍为 12 月 10 日版，同实例订阅与新包时延待核。",
+      "source_ref": "delivery.md#codex-new-thread-lag-261213",
+      "documents": [
+        "V7-DELIVERY"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "V7-E26",
+      "occurred_at": "2026-12-13T11:41:35.020+08:00",
+      "recorded_at": "2026-12-13T11:48:05+08:00",
+      "summary": "人工子对话漏计已复现并补上同轮活动核验。本地包已备份替换，uTools 另载 1.2.6，候选握手待核。",
+      "source_ref": "delivery.md#codex-attached-running-261213",
+      "documents": [
+        "V7-DELIVERY"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "V7-E27",
+      "occurred_at": "2026-12-13T11:50:00.283+08:00",
+      "recorded_at": "2026-12-13T11:53:10+08:00",
+      "summary": "用户重装 1.2.7，实载身份匹配，HE 四个成员终态已核。其他根仍有关系与轮次缺口，人工子对话开轮和新对话时延待验。",
+      "source_ref": "delivery.md#codex-attached-running-261213",
+      "documents": [
+        "V7-DELIVERY"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "V7-E28",
+      "occurred_at": "2026-12-13T12:06:17.871+08:00",
+      "recorded_at": "2026-12-13T12:08:41+08:00",
+      "summary": "已有对话新轮开始后 290 毫秒的包为运行，两个失败的机器子任务仍保留失败。新建对话与人工子轮首次可见时间待核。",
+      "source_ref": "delivery.md#codex-attached-running-261213",
+      "documents": [
+        "V7-DELIVERY"
+      ],
+      "supersedes": []
     }
   ]
 }

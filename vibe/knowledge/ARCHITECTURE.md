@@ -367,6 +367,7 @@ Orca状态感知（2026-10-22）：[orca/index.cjs](../../preload/orca/index.cjs
 
 - 2026-11-23：定向 owner 快照补读记录发起时的完成实例。即使原生流修订相同，实例已变化的 `read=false` 回读也只丢弃读态字段，保留其余有效快照内容。同实例、同代次且证据未推进时仍可结算原读态。静态基线校验唯一 owner、摘要和完成实例接线。[回放与验收](../specs/261105/codex-unread-linkage/task-card.md#completed-instance-recovery-261123)。
 
+- 2026-12-01：冷态定向回读先取本机 Desktop 持久读态。同一 SQLite 源的无缓存请求共用在途查询，已有快照直接复用。读取仍校验连接、绑定、来源代次与库文件身份。显式刷新可以启动新查询，较早结果按原序列保护丢弃。[检查与证据](../specs/261105/codex-unread-linkage/task-card.md#cold-sqlite-unread-read-261201)
 
 - 2026-11-16：原生集合刷新只撤销上一份成功集合中存在、本次明确移出的任务的实时未读证据；某任务始终不在持久集合中，不能因为另一任务被读而失去精确未读。CodexHost 外部会话不受官方集合清理；身份切换沿原通路清除集合基线，不跨绑定比较。源码修复及多任务人工待验见[续修记录](../specs/261105/codex-unread-linkage/task-card.md#2026-11-16-快捷跳转误清其他未读)。
 

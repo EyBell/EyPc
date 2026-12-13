@@ -21,8 +21,8 @@ Truth status: `single-owner / current-resolved / deterministic-freshness-gated`
 | 原始来源 | 71 documents / 356 ordered / 230 RAW-parent / 126 source-only |
 | 当前核心版本 | `EyPc V7`（`V7`） |
 | 当前统一运行合同 | `task-state-v12 / companion-provider-registry-v1 / companion-task-topology-v2 / companion-task-kernel-v7 / companion-task-snapshot-v7 / companion-task-command-v1 / companion-task-subscribe-v1 / companion-task-ack-v2` |
-| 当前构建产物 | `host-5d985c100eef7da1cffb / renderer-b650cb77e72ecbee7bf1` · `artifact-ready` |
-| 当前构建时间 | `2026/12/10 11:23:25`（`2026-12-10T03:23:25.406Z`） |
+| 当前构建产物 | `host-1dd4ffcb7ece60788cc3 / renderer-3a80ef03a29448ca9bc3` · `artifact-ready` |
+| 当前构建时间 | `2026/12/13 12:09:36`（`2026-12-13T04:09:36.644Z`） |
 | 新鲜度合同 | `deterministic-current-inputs; mismatch-fails-validate-requirements` |
 
 <details>
@@ -62,11 +62,11 @@ Truth status: `single-owner / current-resolved / deterministic-freshness-gated`
     "command": "companion-task-command-v1",
     "subscribe": "companion-task-subscribe-v1",
     "ack": "companion-task-ack-v2",
-    "host_asset": "host-5d985c100eef7da1cffb",
-    "renderer_asset": "renderer-b650cb77e72ecbee7bf1",
+    "host_asset": "host-1dd4ffcb7ece60788cc3",
+    "renderer_asset": "renderer-3a80ef03a29448ca9bc3",
     "artifact_state": "artifact-ready",
-    "built_at": "2026-12-10T03:23:25.406Z",
-    "built_at_local": "2026/12/10 11:23:25",
+    "built_at": "2026-12-13T04:09:36.644Z",
+    "built_at_local": "2026/12/13 12:09:36",
     "package_version": "0.1.0"
   },
   "content_digests": {
@@ -74,8 +74,8 @@ Truth status: `single-owner / current-resolved / deterministic-freshness-gated`
     "raw_sources": "4ac56d8edc3c83a513345ce470c3b7e5825d2f95e5af28ec57f4d7a764f75e00",
     "source_anchor_catalog": "75c5993c90ec2d03f22beadfce4424c18d33f4f590ba75f33e4dffb6082a26cd",
     "product_body": "a60921ad86389e38d0efb68d0e49e2fe531856c275fded37d62f3fa5d9dff855",
-    "architecture": "9a8c4563594899f352e6503bb65fc924953fee7b3ba19aa63f18f0522c37b2b2",
-    "runtime_contract": "450955be1590f531cfd6d5bce8a970a696dadca73f98173c2acd52e64fe18434"
+    "architecture": "78972ed49557a40955ddee7fac1fd690313555a0a1012bf8581a8833a81c7a27",
+    "runtime_contract": "abfea0797188f2ee673b4ceb58b2bee7d9280d9daba8bff06edadacfea3f3696"
   }
 }
 ```

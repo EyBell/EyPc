@@ -67,3 +67,11 @@ node scripts/read-eypc-task-state.mjs --check-transitions --expect=manifest.json
 6. 同包名单对账在清单加入 `roster`，由 `packageRevision`、`providers`、`groups` 和独立原生 `roots` 指定范围。每条根填写 `taskRef`、`provider` 及在该范围内的 `groups`，需要逐成员对账时填写 `memberRefs`。对账进行中角标可填写 `activeBadgeRefs`，沿动态窗、图钉和可打开资格计算。回放使用未筛选的完整包，报告缺项、多项、重复项和错组。范围或成员证据不齐时登记待核。
 7. 待输入热更新同时填写 `requestRef`、`memberRef` 和 `turnRef`。`requestEdge` 缺省为 `opened`，解除可填 `resolved`、`cancelled` 或 `execution-started`。已独立证实的开放时间用 `expectAt`，结束时间用 `requestClosedAt`。R6 允许已关的极短请求保留开闭和未入包记录，可发布期间仍开放却遗漏则单列漏收。Float 的继续按钮用同根 `turnRef` 和只读 `continueDispatchAllowed` 联合验收。采样或窗口回执早于发包时，时间结论待核。[本批交付](../specs/261114/codex-state-sync/delivery.md#v7-evidence-admission-261202)
 8. 开放窗内逐版核同一请求。完整包的漏收记录首个错版，缺开放字段或缺版则待核。`missingRevision` 给出第一处可能落入开放窗的缺版，`receiptBoundAt` 给出该版应用回执能确认的最早发包上界。原生解除后仍存在的请求记迟关，见到第一处正确关闭包时记录 `closePackageRevision` 和 `closeLatencyMs`。确认关闭后再次出现记复开。[L-开放窗回放](../specs/261114/codex-state-sync/delivery.md#async-question-continuity-261202)
+9. 新版定向回读及 `rollout-observation` 按匿名成员、Turn 和明确的结果配对。时延只采用 `admission=admitted` 且 `packageRevision` 等于首个正确包的观察。`held`、`expired`、`duplicate` 各保留自己的裁决。落盘观察提供 `nativeEventAt`、`callbackAt`、`parsedAt` 和 `decisionAt`，用同包时间和两窗回执继续核对。[L-换轮与补读回执](../specs/261114/codex-state-sync/reinstall-live-parity-261207.md#implementation-261207)
+10. 新对话延迟时，查看同一成员的 `targeted-dispatch`。有 `requestedAt` 才算已发出。`dispatchReason=registry-drift` 表示项目登记已变化，定向读取仍已发出。缺实发时间时可按 `dispatchReason` 区分超时、登记暂不可读、会话文件未就绪或轮次已变。已发出后仍未更新时，另查 `codex-task-sync` 的 `inventory-targeted-read`，其中 `held` 和 `project-unverified` 表示归属待核。旧包缺原因时不能据此推定超时。[L-新对话延迟记录](../specs/261114/codex-state-sync/delivery.md#codex-new-thread-lag-261213)
+
+<a id="codex-completion-notify-check"></a>
+
+### Codex 完成通知核验
+
+在 Codex 用户级 `notify` 串联 EyPc 转发器时，保留既有回调的参数。确认 `--check-version` 与候选相符，在已归组成员的原生轮次完成前启动 `--watch`。对照 `inventory.hotUpdateEvidence` 中 `reason` 为 `notify-wake` 的同成员、同 Turn 匿名引用、定向回读及完成包。轮次完成和读态由原生回读证据确认。`notify-wake` 只计为完成补读唤醒回执，正常组仍按该成员在事件发生时的可信订阅取样。[转发器](../../preload/codex/completion-notify.cjs#L1) · [接入与现场](../specs/261114/codex-state-sync/delivery.md#codex-completion-wake-261128)

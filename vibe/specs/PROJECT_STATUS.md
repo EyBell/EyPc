@@ -1,5 +1,21 @@
 # EyPc Project Status Hub
 
+<a id="codex-attached-running-261213"></a>
+
+- 2026/12/13 12:09:36，北京时间。主子任务同步修复，独立检出构建 V7 `host-1dd4ffcb7ece60788cc3` / `renderer-3a80ef03a29448ca9bc3`，builtAt `2026-12-13T04:09:36.644Z`。与本机 1.2.7 实载的宿主和界面内容一致。
+
+本节跟踪 EyPc 主子任务同步的发布与验收。
+
+| 序号 | 主题 | 修复 | 发布 | 验收 |
+| --- | --- | --- | --- | --- |
+| 1 | [主子任务同步](261114/codex-state-sync/delivery.md#codex-attached-running-261213) | 已实现 | 本机已安装，未对外发布 | 部分核实，见交付记录 |
+
+- 2026-12-13 11:35:47.351，北京时间。已核实人工子对话运行漏计。新包沿用本轮新对话修复，并为已核实的人工子对话补上同轮活动核验。当前构建 V7 `host-1dd4ffcb7ece60788cc3` / `renderer-3a80ef03a29448ca9bc3`，builtAt `2026-12-13T03:35:47.351Z`。11:41:35 本地 1.2.7 完成备份和换包，uTools 重开后另载旧版 1.2.6。用户用本次构建重装后，11:50:00.283 新宿主实载 1.2.7 匹配。HE 四个成员的终态与原生一致，人工子轮运行和新对话时延仍待实测。另四组有 2 条关系、3 条轮次缺口。[L-现场与换包回执](261114/codex-state-sync/delivery.md#codex-attached-running-261213)
+
+<a id="codex-new-thread-lag-261213"></a>
+
+- 2026-12-13 11:08:36.061，北京时间。新对话可在项目登记变化时独立核对归属并补读。当前工作区经 `closeout` 构建 V7 `host-477940ce1ce652500d46` / `renderer-1a46d72b7e7b81b9488e`，builtAt `2026-12-13T03:08:36.061Z`，108 组预加载镜像一致。本次最初仅构建，11:35:47 的后续构建合并了这项修复并已实载。同实例实时订阅、时延与双窗可见性见[重装记录](#codex-attached-running-261213)。[L-原因、实载与验收](261114/codex-state-sync/delivery.md#codex-new-thread-lag-261213) · [L-插件清单源文件](../../public/plugin.json#L1)
+
 <a id="small-batch-delivery-verification-261210"></a>
 
 - 2026-12-10 11:23:25，北京时间。本隔离出站树构建通过，并同步运行身份与需求真值。V7 `host-5d985c100eef7da1cffb` / `renderer-b650cb77e72ecbee7bf1`，构建时间 `2026-12-10T03:23:25.406Z`。资产标识与该树既有出站身份一致。主检出组合包 `host-14ab36a4dc5b4e0e2902` / `renderer-b8610381b51801ed1ede` 不是本包；103 项定向回归和 CLI smoke 仅作该组合的历史证据，本树未重跑。水球验收已登记上沿跟手、松手保存、重载恢复及原位展开收起。[L-出站选测](../knowledge/verification-map.md#变更触发与执行入口) · [L-浮窗验收](../rules/project-runtime.md#float-upper-edge-drag-acceptance)
