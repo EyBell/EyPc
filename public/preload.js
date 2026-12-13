@@ -1724,6 +1724,7 @@ const codexThreadFirstPromptCache = new Map()
 const codexThreadPendingInputCache = new Map()
 const codexThreadPendingPlanCache = new Map()
 const codexRolloutDecisionTrackers = new Map()
+const codexDeferredRolloutObservations = new Map()
 const codexRolloutFileWatchers = new Map()
 let codexRolloutProcessProbeTimer = null
 let codexRolloutProcessProbeInFlight = false
@@ -5025,14 +5026,15 @@ function codexRecordCompletedPlanArtifact(known) {
 
 function codexApplyCompletedTurnNotification(bridge, known, threadId, value, options = {}) {
   if (!bridge || !known || !validCodexThreadId(threadId)) return false
-  const evidence = options.targetedRead ? 'targeted-after-exit' : 'turn-completed'
-  if (options.targetedRead && !codexInventoryTurnFieldsModule?.codexTurnReadIsCurrent(value, known.statusReceivedAt)) return false
+  const evidence = options.evidence || (options.targetedRead ? 'targeted-after-exit' : 'turn-completed')
+  const independent = options.targetedRead && evidence === 'targeted-after-exit'
+  if (independent && !codexInventoryTurnFieldsModule?.codexTurnReadIsCurrent(value, known.statusReceivedAt)) return false
   const transition = codexInventoryTurnFieldsModule?.codexTerminalTurnTransition(known,
     options.targetedRead ? value : sanitizeCodexTurnStatus(value, { statusReceivedAt: options.receivedAt || Date.now() }),
     options.predecessorId)
   if (!transition) return false
   const { turn, order } = transition
-  if (options.targetedRead && codexDesktopActivityResolution?.codexDesktopTerminalConflictsWithOwner(
+  if (independent && codexDesktopActivityResolution?.codexDesktopTerminalConflictsWithOwner(
     turn, bridge.shadows?.get(threadId), codexDesktopRequestCorrelation({ id: turn.id }),
     codexDesktopRequestCorrelation({ id: turn.predecessorId })
   )) return false
@@ -5041,6 +5043,9 @@ function codexApplyCompletedTurnNotification(bridge, known, threadId, value, opt
   const currentStartedAt = codexTimestampMs(turn.startedAt)
   if (options.targetedRead && order === 'same' && known.lastTurnStatus === 'completed'
     && turn.status !== 'completed' && codexIsConfirmedTurnEvidence(known.lastTurnEvidence)) return false
+  if (options.targetedRead && order === 'same' && known.lastTurnStatus === turn.status
+    && codexIsConfirmedTurnEvidence(known.lastTurnEvidence)
+    && (turn.completedAt || turn.interruptedAt || 0) <= (previousCompletedAt || codexReadPrivateBranchTerminal(threadId, threadId)?.terminalAt || 0)) return false
   // An exact turn/completed notification is stronger than the local time at
   // which an active shadow was observed. Provider timestamps may be only
   // second-granular, and a task-switch replay can also observe active after the
@@ -5109,6 +5114,8 @@ function codexApplyCompletedTurnNotification(bridge, known, threadId, value, opt
   known.statusReceivedAt = turn.statusReceivedAt
   if (turn.id) known.lastTurnId = turn.id
   else if (turn.startedAt !== previousStartedAt) delete known.lastTurnId
+  if (turn.predecessorId) known.turnPredecessorId = turn.predecessorId
+  else if (order === 'newer') delete known.turnPredecessorId
   if (turn.status === 'completed' && turn.completedAt) known.lastTurnCompletedAt = turn.completedAt
   else delete known.lastTurnCompletedAt
   const terminalEvidenceSequence = codexMarkConfirmedTerminalEvidence(known, evidence)
@@ -5313,6 +5320,11 @@ function codexDesktopCompletionEvidence(threadId) {
 
 function codexDesktopCompletedInstance(threadId) {
   return codexDesktopCompletionEvidence(threadId)?.instance || ''
+}
+
+function codexRootCompletionRead(known, bridge) {
+  const receipt = known?.targetedCompletionRead
+  return receipt && receipt.domain === codexCausalDomain && receipt.binding === bridge?.readStateBinding ? receipt : undefined
 }
 
 function codexDesktopUnreadReadGuard(primary) {
@@ -6477,17 +6489,28 @@ class CodexDesktopCompanionBridge {
           finish(false)
           return
         }
-        const turn = codexDesktopActivityResolution?.codexDesktopTerminalConflictsWithOwner(
+        let turn = codexDesktopActivityResolution?.codexDesktopTerminalConflictsWithOwner(
           queriedTurn, ownerShadow, codexDesktopRequestCorrelation({ id: queriedTurn?.id }),
           codexDesktopRequestCorrelation({ id: queriedTurn?.predecessorId })) ? null : queriedTurn
-        if (turn?.status === 'interrupted' && !refresh.confirmCompletionEvent && !turn.interruptedAt) {
+        let terminalEvidence = 'targeted-after-exit'
+        if (!member && !refresh.confirmCompletionEvent && ['interrupted', 'failed'].includes(turn?.status)) {
+          const corroborated = codexTargetedRootTerminal({ id: queryThreadId,
+            path: codexRolloutDecisionTrackers.get(queryThreadId)?.candidate }, turn, known, this)
+          if (!corroborated) {
+            codexNoteActivityDecision('staleTurnDiscarded')
+            finish(false)
+            return
+          }
+          turn = corroborated.turn
+          terminalEvidence = corroborated.evidence
+        } else if (turn?.status === 'interrupted' && !refresh.confirmCompletionEvent && !turn.interruptedAt) {
           const connectorStatus = queryThreadId === threadId
             ? known.connectorStatus : codexInventorySideBranchEvidence.get(queryThreadId)?.status
           const idle = connectorStatus === 'idle' && this.parentLiveEvidenceSequence(threadId, queryThreadId) === 0
           if (!codexInventoryTerminalEvidence({
             status: { type: idle ? 'idle' : 'notLoaded' },
             path: codexRolloutDecisionTrackers.get(queryThreadId)?.candidate
-          }, turn)) {
+          }, turn, true)) {
             codexNoteActivityDecision('staleTurnDiscarded')
             finish(false)
             return
@@ -6554,6 +6577,8 @@ class CodexDesktopCompanionBridge {
           delete known.terminalAtPrecisionMs
           if (turn.id) known.lastTurnId = turn.id
           else delete known.lastTurnId
+          if (turn.predecessorId) known.turnPredecessorId = turn.predecessorId
+          else if (order === 'newer') delete known.turnPredecessorId
           delete known.lastTurnCompletedAt
           delete known.lastTurnEvidence
           delete known.terminalEvidenceSequence
@@ -6608,6 +6633,8 @@ class CodexDesktopCompanionBridge {
           known.statusReceivedAt = turn.statusReceivedAt
           if (turn.id) known.lastTurnId = turn.id
           else delete known.lastTurnId
+          if (turn.predecessorId) known.turnPredecessorId = turn.predecessorId
+          else if (order === 'newer') delete known.turnPredecessorId
           if (turn.status === 'completed' && turn.completedAt) known.lastTurnCompletedAt = turn.completedAt
           else delete known.lastTurnCompletedAt
           codexClearAppServerLiveActive(known)
@@ -6616,12 +6643,12 @@ class CodexDesktopCompanionBridge {
             known,
             threadId,
             turn,
-            refresh.confirmCompletionEvent ? 'turn-completed' : 'targeted-after-exit'
+            terminalEvidence
           )
           else {
-            const terminalEvidenceSequence = codexMarkConfirmedTerminalEvidence(known, 'targeted-after-exit')
+            const terminalEvidenceSequence = codexMarkConfirmedTerminalEvidence(known, terminalEvidence)
             const branchShadow = this.shadows.get(queryThreadId) || this.sideShadows.get(queryThreadId)
-            codexRememberPrivateBranchTerminal(threadId, queryThreadId, turn, 'targeted-after-exit', {
+            codexRememberPrivateBranchTerminal(threadId, queryThreadId, turn, terminalEvidence, {
               terminalEvidenceSequence,
               activeEvidenceSequence: branchShadow?.activityEventSequence || known.activeEvidenceSequence,
               idleConfirmed: codexPrivateBranchIdleConfirmed(threadId, queryThreadId, known)
@@ -8912,12 +8939,12 @@ function codexWakeNativeInventory() {
   wake.unref?.()
 }
 
-function queueCodexTargetedInventoryRead(threadId, hint, queuedAt = Date.now(), background = false) {
+function queueCodexTargetedInventoryRead(threadId, hint, queuedAt = Date.now(), background = false, registryRetry = false) {
   if (!validCodexThreadId(threadId) || !codexInventoryMembershipEnabled()
     || codexRetiredThreadIds.has(threadId) || codexSubagentDiscovery?.codexIsInternalReviewThread?.(threadId)) return false
   const pending = codexTargetedInventoryPending.get(threadId)
   const inFlight = [...codexTargetedInventoryReads.values()].find(targets => targets.has(threadId))?.get(threadId)
-  if (inFlight?.requestedAt >= queuedAt && codexSnapshotScopeCurrent(inFlight.scope)
+  if (!registryRetry && inFlight?.requestedAt >= queuedAt && codexSnapshotScopeCurrent(inFlight.scope)
     && (!hint || hint === inFlight.hint)) return true
   if (!pending && codexTargetedInventoryPending.size >= CODEX_WATCHED_ROLLOUT_LIMIT) {
     noteCodexInventorySample('targeted-inventory', 'capacity', { queuedAt })
@@ -8932,13 +8959,13 @@ function queueCodexTargetedInventoryRead(threadId, hint, queuedAt = Date.now(), 
     return true
   }
   const delayMs = Math.max(0, Date.now() - queuedAt)
-  const target = { hint, queuedAt, requestedAt: 0, background,
+  const target = { hint, queuedAt, requestedAt: 0, background, registryRetry,
     queuedMonotonicAt: (globalThis.performance?.now() ?? Date.now()) - delayMs }
   codexTargetedInventoryPending.set(threadId, target)
   const scope = { ...currentCodexInventoryScope(), listVersion: null }
   setTimeout(() => {
     if (target.requestedAt || target.settled || !codexSnapshotScopeCurrent(scope)) return
-    recordCodexTargetedInventoryDispatch(threadId, target, 0)
+    recordCodexTargetedInventoryDispatch(threadId, target, 0, 'queue-deadline')
   }, Math.max(0, CODEX_INVENTORY_RECHECK_DEADLINE_MS - delayMs)).unref?.()
   queueMicrotask(drainCodexTargetedInventoryReads)
   return true
@@ -8957,7 +8984,7 @@ function codexHotUpdateConnectionEvidence(bridge, threadId, shadow = bridge?.sha
   return { connectionMode: 'normal', connectionSince: Math.max(bridge.connectionStateSince, stream.trustedSince) }
 }
 
-function recordCodexTargetedInventoryDispatch(threadId, target, requestedAt) {
+function recordCodexTargetedInventoryDispatch(threadId, target, requestedAt, reason = '') {
   const parent = codexSideParentThreadId(threadId) || threadId
   const durationMs = Math.max(0, Math.round((globalThis.performance?.now() ?? Date.now()) - target.queuedMonotonicAt))
   if (requestedAt) {
@@ -8966,14 +8993,14 @@ function recordCodexTargetedInventoryDispatch(threadId, target, requestedAt) {
   } else target.expired = true
   recordCodexTaskSync(parent, 'inventory-targeted-read', {
     outcome: requestedAt ? 'requested' : 'expired', receivedAt: requestedAt || Date.now(),
-    queuedAt: target.queuedAt, requestedAt, durationMs
+    queuedAt: target.queuedAt, requestedAt, durationMs, reason
   }, threadId)
   if (companionTaskStateBridge && !target.background) {
     const memberKey = parent === threadId ? codexThreadKey(threadId) : `codex-child:${codexPrivateBranchRef(parent, threadId)}`
     noteCodexInventorySample('targeted-dispatch', 'sampled', {
       segment: 'targeted', segmentIndex: 1, segmentCount: 2, coverage: 'unknown',
       readCount: requestedAt ? 1 : 0, totalCount: 1, truncated: !requestedAt,
-      queuedAt: target.queuedAt, requestedAt, durationMs, emittedAt: requestedAt || Date.now(),
+      queuedAt: target.queuedAt, requestedAt, durationMs, emittedAt: requestedAt || Date.now(), dispatchReason: reason,
       taskRef: companionDiagnosticTaskRef('codex', codexThreadKey(parent)),
       members: [{ memberRef: companionDiagnosticTaskRef('codex', memberKey), root: parent === threadId }]
     })
@@ -9011,7 +9038,7 @@ function drainCodexTargetedInventoryReads() {
       for (const [id, target] of targets) {
         target.settled = true
         if (!target.requestedAt && !target.expired && codexSnapshotScopeCurrent(scope)) {
-          recordCodexTargetedInventoryDispatch(id, target, 0)
+          recordCodexTargetedInventoryDispatch(id, target, 0, target.dispatchReason || 'read-unavailable')
         }
       }
       drainCodexTargetedInventoryReads()
@@ -9205,12 +9232,19 @@ function ensureCodexInventoryMembershipWatchers(options = {}) {
     if (!codexInventoryMembershipWatchers.has(root) && typeof fs.watch === 'function') {
       let watcher = null
       const listener = (eventType, filename) => {
-        if (eventType !== 'rename') return
-        ensureCodexInventoryMembershipWatchers()
+        if (eventType !== 'rename' && eventType !== 'change') return
         const rolloutId = root === roots[0] && filename
           ? codexSubagentDiscovery?.codexRolloutFilenameThreadId?.(path.basename(String(filename))) : ''
         const unknownRollout = Boolean(rolloutId && !codexCompleteInventoryThreadIds?.has(rolloutId)
           && !codexVerifiedOfficialThreadIds?.has(rolloutId))
+        // A disconnected desktop may materialize a file with just a change
+        // event. Wake once for that new member, never for ordinary appends.
+        if (eventType === 'change') {
+          if (!unknownRollout || codexWatchedRolloutCandidates.has(rolloutId)
+            || !['failed', 'not-running', 'incompatible'].includes(codexDesktopBridge?.state)
+            || codexActivityInventory.has(rolloutId) || codexRolloutDecisionTrackers.has(rolloutId)
+            || codexRetiredThreadIds.has(rolloutId) || codexSideParentThreadId(rolloutId)) return
+        } else ensureCodexInventoryMembershipWatchers()
         const emptySide = Boolean(rolloutId && codexThreadTurnStatusCache.get(rolloutId)?.emptySideHistory)
         if (emptySide) markCodexThreadTurnStatusDirty(rolloutId)
         if (unknownRollout) {
@@ -10529,12 +10563,20 @@ function codexSyncInventorySideTopology(relations, depths, rowById, turns, unrea
     // in codexDesktopUnreadObservation, which the branch projection asks first.
     const unreadKnown = unreadIds instanceof Set
     const nativeAttachedParent = row.attachedToThreadId || ''
+    // An unloaded Desktop Side can have a weak, untimed interruption while
+    // its actual owner is still writing. Require a verified native attachment
+    // and a matching user row before applying the live rollout rules to it.
+    const verifiedAttachedParent = nativeAttachedParent && attached?.verified && !row.attachmentReadFailed
+      && attached.parents.get(threadId) === nativeAttachedParent && row.threadSource === 'user'
+      && codexSubagentDiscovery?.codexGetThreadSourceIdentity?.(threadId) === 'human'
+      ? nativeAttachedParent : ''
     const attachedRead = nativeAttachedParent && attached?.parents.get(threadId) === nativeAttachedParent
       ? attached.receipts.get(threadId) : null
     const evidence = {
       ...plan,
       parentThreadId,
       nativeAttachedParent,
+      verifiedAttachedParent,
       ...(attachedRead ? { attachedRead } : {}),
       ...(nativeAttachedParent ? { attachedMetadata: { id: threadId, threadSource: 'user',
         attachedToThreadId: nativeAttachedParent, ...(typeof row.path === 'string' ? { path: row.path } : {}) } } : {}),
@@ -10705,7 +10747,8 @@ function codexPrivateBranchEvidence(parentThreadId, known) {
     const goalEvidence = codexPrivateThreadGoalEvidence(row.threadId)
     const plan = row.threadId === parentThreadId ? known : row.inventoryEvidence
     const cachedTurn = codexThreadTurnStatusCache.get(row.threadId)?.turn
-    const liveSideTurn = row.appServerActivity?.turn || cachedTurn
+    const liveSideTurn = row.appServerActivity?.turn || (row.threadId === parentThreadId && known.turnPredecessorId
+      ? { id: known.lastTurnId, predecessorId: known.turnPredecessorId } : cachedTurn)
     const inventoryTurnRef = row.appServerActivity
       ? codexDesktopRequestCorrelation({ id: row.inventoryEvidence?.turnId }) : ''
     const branchTurnRef = codexDesktopRequestCorrelation({ id: row.lane === 'app-server'
@@ -10735,17 +10778,21 @@ function codexPrivateBranchEvidence(parentThreadId, known) {
       row.threadId, row.shadow, questionInput, turnFields.turnRef)
     const desktopUnread = codexDesktopUnreadObservation(bridge, row.threadId === parentThreadId ? known : null,
       row.threadId, row.shadow)
-    const attachedRead = sourceIdentity === 'human' && turnFields.lastTurnStatus === 'completed' && row.inventoryEvidence?.attachedRead
-    const receiptMatches = attachedRead && turnFields.turnRef
-      && turnFields.turnRef === codexDesktopRequestCorrelation({ id: attachedRead.turnId })
-    const opened = receiptMatches && codexDesktopOpenedReadAcknowledgements.get(row.threadId)?.turnId === attachedRead.turnId
+    const main = row.threadId === parentThreadId
+    const completionRead = sourceIdentity === 'human' && turnFields.lastTurnStatus === 'completed'
+      && (main ? codexRootCompletionRead(known, bridge)
+        : row.inventoryEvidence?.attachedRead)
+    const receiptMatches = completionRead && turnFields.turnRef
+      && turnFields.turnRef === codexDesktopRequestCorrelation({ id: completionRead.turnId })
+    const opened = receiptMatches && codexDesktopOpenedReadAcknowledgements.get(row.threadId)?.turnId === completionRead.turnId
     const directRead = receiptMatches && bridge?.state === 'connected' && bridge.liveUnread.get(row.threadId)
     let unread = desktopUnread
     if (opened) unread = { hasUnreadTurn: false, unreadAuthority: 'desktop-live' }
-    else if (directRead && directRead.turnRef === turnFields.turnRef && directRead.readObservedAt >= attachedRead.requestedAt) {
+    else if (directRead && directRead.turnRef === turnFields.turnRef && directRead.readObservedAt >= completionRead.requestedAt) {
       unread = { hasUnreadTurn: directRead.hasUnreadTurn === true, unreadAuthority: 'desktop-live' }
-    } else if (receiptMatches) unread = { hasUnreadTurn: attachedRead.unread, unreadAuthority: 'desktop-persisted' }
-    else if (unread.unreadAuthority === 'unavailable' && row.inventoryEvidence?.unreadKnown === true) {
+    } else if (receiptMatches && (!main || unread.unreadAuthority === 'unavailable')) {
+      unread = { hasUnreadTurn: completionRead.unread, unreadAuthority: 'desktop-persisted' }
+    } else if (unread.unreadAuthority === 'unavailable' && row.inventoryEvidence?.unreadKnown === true) {
       unread = { hasUnreadTurn: row.inventoryEvidence.hasUnreadTurn === true, unreadAuthority: 'desktop-persisted' }
     }
     const machineWithSpawn = sourceIdentity === 'machine' && row.inventoryEvidence?.parentThreadId === parentThreadId
@@ -11041,9 +11088,9 @@ function readCodexDesktopUnreadIdsInner() {
 
 // A failed load leaves the runtime phase unknown rather than misread: the
 // caller already widens its evidence search on an unknown result.
-function codexRolloutRuntimeStateText(text, appendedBytes) {
+function codexRolloutRuntimeStateText(text, appendedBytes, orderedTurn, observedTurnId) {
   return codexRolloutRuntimeState
-    ? codexRolloutRuntimeState.codexRolloutRuntimeStateText(text, appendedBytes)
+    ? codexRolloutRuntimeState.codexRolloutRuntimeStateText(text, appendedBytes, orderedTurn, observedTurnId)
     : { known: false, phase: 'unknown', edge: 'none', startedAt: 0, edgeAt: 0 }
 }
 
@@ -11097,25 +11144,51 @@ function codexThreadPersistedInputEvidence(thread, lastTurn, options = {}) {
     correlations: inputCurrent ? state.correlations : new Set(),
     requestCoverageRevision: codexNextLiveEvidenceSequence(),
     ...codexNativeStatePathsModule.rolloutInputSample(stat, sample, state, turnId, seed),
-    ...(needsRuntime ? { runtime: codexRolloutRuntimeStateText(text) } : {})
+    ...(needsRuntime ? { runtime: codexRolloutRuntimeStateText(text, 0, undefined, turnId) } : {})
   }
   codexThreadPendingInputCache.set(candidate, evidence)
   return evidence
 }
 
-function codexInventoryTerminalEvidence(thread, turn) {
+function codexInventoryTerminalEvidence(thread, turn, side = false) {
   if (turn.evidence) return turn.evidence
   if (turn.status === 'completed' && thread.codexhostExternal === true) return 'snapshot-corroborated'
-  if (turn.status === 'failed') return 'targeted-after-exit'
+  if (turn.status === 'failed' && (side || thread.codexhostExternal === true)) return 'targeted-after-exit'
   if (turn.status !== 'interrupted') return ''
-  // A detached App Server also labels its still-open historical Turns
-  // interrupted. Only an end edge or a loaded idle thread corroborates it.
-  if (thread.codexhostExternal === true || thread.status?.type === 'idle' || turn.interruptedAt > 0) {
+  if (thread.codexhostExternal === true || side && (thread.status?.type === 'idle' || turn.interruptedAt > 0)) {
     return 'targeted-after-exit'
+  }
+  if (!side) {
+    const terminal = codexTargetedRootTerminal(thread, turn)
+    return terminal?.turn.status === turn.status ? terminal.evidence : ''
   }
   const runtime = codexThreadPersistedInputEvidence(thread, turn)?.runtime
   const abort = codexDesktopActivityResolution?.codexDesktopUnloadedSideTerminal(turn, runtime)
   return abort?.id === turn.id && abort?.interruptedAt > 0 ? 'targeted-after-exit' : ''
+}
+
+function codexTargetedRootTerminal(thread, turn, known, bridge = codexDesktopBridge) {
+  if (!turn?.id || !['completed', 'interrupted', 'failed'].includes(turn.status)) return null
+  const owner = bridge?.shadows?.get(thread.id)
+  if (owner?.canonicalLatestComplete && codexHotUpdateConnectionEvidence(bridge, thread.id, owner)?.connectionMode === 'normal'
+    && owner.currentCanonicalTurn?.turnRef === codexDesktopRequestCorrelation({ id: turn.id })
+    && owner.currentCanonicalTurn.status === turn.status) return { turn, evidence: 'snapshot-corroborated' }
+  const rollout = codexRolloutProof(thread)
+  const cached = rollout && codexThreadPendingInputCache.get(rollout.candidate)
+  const runtime = cached?.runtime?.observedTurnId === turn.id && codexSameRolloutProof(rollout, { candidate: rollout.candidate, ...cached })
+    ? cached.runtime : rollout && codexRolloutRuntimeStateText(
+      codexReadRolloutTail(rollout.candidate, rollout, CODEX_ROLLOUT_PENDING_INPUT_TAIL_BYTES), 0, undefined, turn.id)
+  if (rollout && !codexSameRolloutProof(rollout, codexRolloutProof(thread))) return null
+  const terminal = codexRolloutRuntimeState?.codexRolloutTerminalForInventory?.(runtime, turn)
+  if (terminal) return { turn: terminal, evidence: 'turn-completed' }
+  // Detached history can reliably supply an already persisted completion,
+  // but idle/interrupted is also returned for a Turn still open in Desktop.
+  const progressAt = runtime?.observedTurnProgressAt || 0
+  if (turn.status !== 'completed' || !turn.completedAt
+    || runtime?.phase === 'active' && runtime.turnId === turn.id
+    || progressAt > turn.statusRequestedAt || progressAt >= turn.completedAt + (turn.terminalAtPrecisionMs || 1)
+    || known && !codexInventoryTurnFieldsModule?.codexTurnReadIsCurrent(turn, known.statusReceivedAt)) return null
+  return { turn, evidence: 'targeted-after-exit' }
 }
 
 function codexThreadPersistedPlanLifecycle(thread, lastTurn) {
@@ -11169,6 +11242,7 @@ function codexCloseRolloutFileWatcher(tracker) {
 
 function codexCloseRolloutDecisionTracker(tracker) {
   if (!tracker) return
+  codexDeferredRolloutObservations.delete(tracker)
   if (tracker.rolloutActivityTimer) clearTimeout(tracker.rolloutActivityTimer)
   tracker.rolloutActivityTimer = null
   codexCloseRolloutFileWatcher(tracker)
@@ -11191,7 +11265,7 @@ function codexClearRolloutDecisionTrackers() {
   codexRolloutDecisionTrackers.clear()
 }
 
-function codexRolloutDecisionState(candidate, stat, initialCorrelations, appendedBytes, knownTurnId, previousInput) {
+function codexRolloutDecisionState(candidate, stat, initialCorrelations, appendedBytes, knownTurnId, previousInput, orderedTurn) {
   const sample = {}
   const inputText = codexReadRolloutTail(candidate, stat, CODEX_ROLLOUT_PENDING_INPUT_TAIL_BYTES, sample)
   if (sample.start === undefined) return null
@@ -11201,7 +11275,7 @@ function codexRolloutDecisionState(candidate, stat, initialCorrelations, appende
   const seed = sample.start > 0 && (cached || (continuous ? previousInput : undefined))
   const input = codexRolloutPendingUserInputStateText(inputText, continuous ? initialCorrelations : undefined,
     knownTurnId, seed?.asyncQuestionEdges, seed?.asyncQuestionTerminal, seed?.asyncQuestionIdentityOverflow, seed?.asyncQuestionFinalAnswer)
-  const runtime = codexRolloutRuntimeStateText(inputText, appendedBytes)
+  const runtime = codexRolloutRuntimeStateText(inputText, appendedBytes, orderedTurn, knownTurnId)
   let plan = { known: false, pending: false, planReady: false, planLifecycleState: 'unknown', planLifecycleRevision: 0, planClearReason: '', turnMode: 'unknown' }
   let planRead = false
   for (const maximumBytes of CODEX_ROLLOUT_PENDING_PLAN_TAIL_BYTES) {
@@ -11240,19 +11314,27 @@ function codexRolloutDecisionState(candidate, stat, initialCorrelations, appende
 }
 
 function codexApplyRolloutLiveActive(tracker, known, runtime) {
-  const bridge = codexEnsureDesktopBridge()
-  if (tracker.rolloutLiveSequence
+  const previousTurnId = known.lastTurnId
+  const sameTurn = runtime.turnId ? previousTurnId === runtime.turnId : !previousTurnId && !runtime.startAppended
+  if (previousTurnId && !sameTurn && (!runtime.turnId || codexInventoryTurnFieldsModule?.compareInventoryTurns(known, {
+    id: runtime.turnId, startedAt: runtime.startedAt,
+    turnStartedAtPrecisionMs: runtime.turnStartedAtPrecisionMs, predecessorId: runtime.predecessorId
+  }) !== 'newer')) return false
+  const sameDomain = tracker.rolloutLiveDomain === codexCausalDomain
+  if (sameTurn && sameDomain && tracker.rolloutLiveSequence
     && tracker.rolloutLiveSequence === known.appServerLiveSequence
     && known.appServerLiveActive === true) return false
+  const bridge = codexEnsureDesktopBridge()
   codexForgetPrivateBranchTerminal(tracker.threadId, tracker.threadId)
   bridge.cancelWaitingEdgeRefresh(tracker.threadId)
   bridge.clearOrphanedPending(tracker.threadId)
   codexClearDesktopOpenedRead(bridge, tracker.threadId)
   const sequence = codexMarkAppServerLiveActive(
     known,
-    tracker.rolloutLiveSequence !== known.appServerLiveSequence
+    !sameTurn || !sameDomain || tracker.rolloutLiveSequence !== known.appServerLiveSequence
   )
   tracker.rolloutLiveSequence = sequence
+  tracker.rolloutLiveDomain = codexCausalDomain
   bridge.clearWaitingEvidence(
     tracker.threadId,
     ['waitingOnUserInput', 'waitingOnApproval'],
@@ -11273,7 +11355,10 @@ function codexApplyRolloutLiveActive(tracker, known, runtime) {
   } else delete known.lastTurnEvidence
   if (runtime.turnId) known.lastTurnId = runtime.turnId
   else delete known.lastTurnId
+  if (runtime.predecessorId && runtime.predecessorId !== runtime.turnId) known.turnPredecessorId = runtime.predecessorId
+  else if (!sameTurn) delete known.turnPredecessorId
   delete known.lastTurnCompletedAt
+  delete known.terminalAtPrecisionMs
   delete known.terminalEvidenceSequence
   known.idleConfirmed = false
   delete known.desktopActiveSince
@@ -11294,8 +11379,7 @@ function codexApplyRolloutTerminal(tracker, known, runtime) {
   if (!status || !startedAt) return false
   const endedAt = runtime.terminalAtPrecisionMs
     ? codexTimestampMs(status === 'interrupted' ? runtime.interruptedAt : runtime.edgeAt) : 0
-  tracker.rolloutLiveSequence = 0
-  return codexApplyCompletedTurnNotification(
+  const applied = codexApplyCompletedTurnNotification(
     codexEnsureDesktopBridge(),
     known,
     tracker.threadId,
@@ -11306,8 +11390,10 @@ function codexApplyRolloutTerminal(tracker, known, runtime) {
       ...(runtime.turnId ? { id: runtime.turnId } : {}),
       ...(endedAt > 0 ? { completedAt: endedAt, terminalAtPrecisionMs: runtime.terminalAtPrecisionMs } : {})
     },
-    { deferPublish: true }
+    { deferPublish: true, predecessorId: runtime.predecessorId }
   )
+  if (applied) tracker.rolloutLiveSequence = 0
+  return applied
 }
 
 function codexArmRolloutSideActivityExpiry(tracker, expiresAt) {
@@ -11342,7 +11428,8 @@ function codexApplyRolloutSideRuntime(tracker, state, emit, options) {
     const withdrawn = tracker.rolloutSettlingTurn
     if (!runtime.edgeAt || runtime.edgeAt > now || expiresAt <= now
       || side?.parentThreadId !== parentThreadId || side.status !== 'notLoaded'
-      || codexSubagentDiscovery?.codexIsMachineRunThread?.(threadId) !== true
+      || !side.verifiedAttachedParent && codexSubagentDiscovery?.codexIsMachineRunThread?.(threadId) !== true
+      || side.verifiedAttachedParent && (runtime.turnOrderUnclear || shadow?.ownerClientId && !shadow.ownerDisconnectedAt)
       || turn?.id !== runtime.turnId || !turn.startedAt || !['interrupted', 'inProgress'].includes(turn.status) || turn.interruptedAt
       || runtime.edgeAt < turn.startedAt
       || withdrawn?.id === runtime.turnId && (!options.appended || !runtime.appended || runtime.edgeAt <= withdrawn.rolloutActivityAt)
@@ -11468,28 +11555,29 @@ function codexRestoreRolloutFallback(tracker, emit = true) {
   codexClearAppServerLiveActive(known)
   codexRestoreConnectorActivity(known)
   known.activityEvidence = 'connector'
-  const lastTurnStatus = ['completed', 'interrupted', 'failed', 'inProgress'].includes(known.connectorLastTurnStatus)
-    ? known.connectorLastTurnStatus
-    : tracker.lastTurnStatus
-  const lastTurnStartedAt = codexTimestampMs(known.connectorLastTurnStartedAt)
-    || codexTimestampMs(tracker.lastTurnStartedAt)
+  const sameTrackerTurn = known.lastTurnId === tracker.lastTurnId
+  const sameConnectorTurn = known.lastTurnId === known.connectorLastTurnId
+  const lastTurnStatus = sameConnectorTurn && known.connectorLastTurnStatus || (sameTrackerTurn ? tracker.lastTurnStatus : '')
+  const lastTurnStartedAt = codexTimestampMs(sameConnectorTurn && known.connectorLastTurnStartedAt)
+    || codexTimestampMs(sameTrackerTurn && tracker.lastTurnStartedAt)
   if (lastTurnStatus && lastTurnStartedAt) {
     known.lastTurnStatus = lastTurnStatus
     known.lastTurnStartedAt = lastTurnStartedAt
-    if (lastTurnStatus === 'completed' && codexTimestampMs(tracker.lastTurnCompletedAt)) {
+    if (sameTrackerTurn && lastTurnStatus === 'completed' && codexTimestampMs(tracker.lastTurnCompletedAt)) {
       known.lastTurnCompletedAt = codexTimestampMs(tracker.lastTurnCompletedAt)
     } else delete known.lastTurnCompletedAt
-    if (codexIsConfirmedTurnEvidence(tracker.lastTurnEvidence)) {
+    if (sameTrackerTurn && tracker.lastTurnId && lastTurnStatus === tracker.lastTurnStatus
+      && codexIsConfirmedTurnEvidence(tracker.lastTurnEvidence)) {
       const terminalEvidenceSequence = codexMarkConfirmedTerminalEvidence(known, tracker.lastTurnEvidence)
       codexRememberPrivateBranchTerminal(
         tracker.threadId,
         tracker.threadId,
-        { status: lastTurnStatus, startedAt: lastTurnStartedAt, completedAt: tracker.lastTurnCompletedAt },
+        { id: tracker.lastTurnId, status: lastTurnStatus, startedAt: lastTurnStartedAt, completedAt: tracker.lastTurnCompletedAt },
         tracker.lastTurnEvidence,
         { terminalEvidenceSequence, idleConfirmed: tracker.idleConfirmed === true }
       )
     } else delete known.lastTurnEvidence
-  }
+  } else if (known.lastTurnId) queueCodexTargetedInventoryRead(tracker.threadId)
   const changed = before !== JSON.stringify(codexActivityPublicEntry(known))
   if (changed) emitCodexActivityDelta([known], false)
   return changed
@@ -11514,8 +11602,7 @@ function codexApplyRolloutDecisionState(tracker, state, emit = true, options = {
     codexApplyRolloutLiveActive(tracker, known, runtime)
   } else if (options.observeRuntime === true
     && ['completed', 'interrupted', 'failed'].includes(runtime?.phase)) {
-    completedRuntime = runtime.phase === 'completed'
-    codexApplyRolloutTerminal(tracker, known, runtime)
+    completedRuntime = codexApplyRolloutTerminal(tracker, known, runtime) && runtime.phase === 'completed'
   }
   const planClearPatch = codexRolloutEvidence?.codexRolloutPlanClearPatch(known, state.plan)
   if (planClearPatch) Object.assign(known, planClearPatch)
@@ -11585,6 +11672,7 @@ function codexApplyRolloutDecisionState(tracker, state, emit = true, options = {
         ? tracker.rolloutLiveSequence : 0
       const sequence = codexMarkAppServerLiveActive(known, true)
       tracker.rolloutLiveSequence = sequence
+      tracker.rolloutLiveDomain = codexCausalDomain
       bridge.clearWaitingEvidence(
         tracker.threadId,
         ['waitingOnUserInput'],
@@ -11622,9 +11710,41 @@ function codexApplyRolloutDecisionState(tracker, state, emit = true, options = {
   return changed
 }
 
+function codexClearPublishedRolloutStart(tracker, known) {
+  const pending = tracker?.rolloutPendingRootStart
+  if (!pending || known?.lastTurnId !== pending.turnId) return
+  const checkpoint = companionTaskKernel?.getActivityCheckpoint?.(known.key)
+  const key = companionCausalKey('codex', known.key, codexDesktopRequestCorrelation({ id: pending.turnId }))
+  if (checkpoint?.causalDomain === pending.domain && checkpoint.causalKey === key
+    && (checkpoint.phase === 'running' || codexHasConfirmedTerminalEvidence(known)
+      && ['completed', 'stopped'].includes(checkpoint.phase))) delete tracker.rolloutPendingRootStart
+}
+
+function codexFinishRolloutObservation(tracker, observation, published, waitForTurn = false) {
+  if (observation.domain !== codexCausalDomain) {
+    codexDeferredRolloutObservations.delete(tracker)
+    return
+  }
+  const { threadId } = tracker
+  const { key, ref, causalKey, turn, previousCheckpoint, previousRevision, callbackAt, observedAt, nativeEventAt } = observation
+  const checkpoint = companionTaskKernel?.getActivityCheckpoint?.(key)
+  const turnRef = companionDiagnosticTaskRef('codex', `turn:${causalKey}`)
+  const member = companionTaskKernel?.getCodexDiagnosticMembers?.(published)?.get(key)?.find(row => row.root && row.turnRef === turnRef)
+  const admission = codexInventoryTurnFieldsModule?.codexTargetedTurnAdmission?.(
+    turn, causalKey, observation.domain, previousCheckpoint, checkpoint, true, member?.turn || '') || 'held'
+  if (waitForTurn && admission === 'held') return
+  codexDeferredRolloutObservations.delete(tracker)
+  codexClearPublishedRolloutStart(tracker, codexActivityInventory.get(threadId))
+  recordCodexHotUpdateEvidence('rollout-observation', threadId, threadId, ref, observation.connection, observedAt, {
+    nativeEventAt, callbackAt, parsedAt: observedAt, decisionAt: Date.now(), admission,
+    ...(admission === 'admitted' && published?.packageRevision > previousRevision ? { packageRevision: published.packageRevision } : {})
+  })
+}
+
 function codexRefreshRolloutDecisionTracker(threadId, options = {}) {
   const tracker = codexRolloutDecisionTrackers.get(threadId)
   if (!tracker) return false
+  const callbackAt = Date.now()
   const known = codexActivityInventory.get(threadId)
   const knownTurnId = known?.lastTurnId || known?.connectorLastTurnId || tracker.lastTurnId || ''
   const previousQuestion = tracker.decisionState?.plan?.questionCard
@@ -11634,6 +11754,7 @@ function codexRefreshRolloutDecisionTracker(threadId, options = {}) {
   let appendedBytes = 0
   let writable = false
   let sameRolloutHistory = false
+  let orderedRootTurn
   try {
     const stat = fs.statSync(tracker.candidate)
     if (!stat?.isFile?.() || !Number.isFinite(stat.size) || stat.size <= 0) return false
@@ -11641,23 +11762,28 @@ function codexRefreshRolloutDecisionTracker(threadId, options = {}) {
     const sameFile = tracker.dev === stat.dev && tracker.ino === stat.ino
     const sameSample = sameFile && signature === tracker.signature
     const turnChanged = tracker.decisionState && tracker.sampledInputTurnId !== knownTurnId
+    sameRolloutHistory = sameFile && (sameSample || stat.size > tracker.size)
+    const pending = tracker.rolloutPendingRootStart
+    if (pending && (!sameRolloutHistory || pending.domain !== codexCausalDomain
+      || knownTurnId !== pending.predecessorId && knownTurnId !== pending.turnId)) delete tracker.rolloutPendingRootStart
+    const ordered = options.orderedRootTurn
+    if (tracker.rolloutPendingRootStart && ordered?.id === pending.turnId && ordered.predecessorId === pending.predecessorId) orderedRootTurn = ordered
     if (sameSample && tracker.decisionState && !turnChanged && options.force !== true
-      && (options.emit === false || !tracker.questionPublicationPending)) return false
+      && !orderedRootTurn && (options.emit === false || !tracker.questionPublicationPending)) return false
     appendedBytes = sameFile && Number.isFinite(tracker.size) ? Math.max(0, stat.size - tracker.size) : 0
     writable = Boolean(options.writableFile && options.writableFile.dev === stat.dev && options.writableFile.ino === stat.ino)
     const inputCorrelations = (sameSample || appendedBytes > 0) && tracker.inputTurnId === knownTurnId
       ? tracker.inputCorrelations : undefined
     const previousInput = appendedBytes > 0 && tracker.decisionState?.inputEvidence?.turnId === knownTurnId
       ? tracker.decisionState.inputEvidence : undefined
-    rollout = sameSample && !turnChanged && tracker.decisionState ? tracker.decisionState
-      : codexRolloutDecisionState(tracker.candidate, stat, inputCorrelations, appendedBytes, knownTurnId, previousInput)
+    rollout = sameSample && !turnChanged && !orderedRootTurn && tracker.decisionState ? tracker.decisionState
+      : codexRolloutDecisionState(tracker.candidate, stat, inputCorrelations, appendedBytes, knownTurnId, previousInput, orderedRootTurn)
     if (!rollout) return false
-    if (writable || appendedBytes || options.observeRuntime === true) {
+    if (writable || appendedBytes || orderedRootTurn || options.observeRuntime === true) {
       const current = fs.statSync(tracker.candidate)
       if (current.ino !== stat.ino || current.dev !== stat.dev
         || current.size !== stat.size || current.mtimeMs !== stat.mtimeMs) return false
     }
-    sameRolloutHistory = sameFile && (sameSample || appendedBytes > 0)
     if (rollout !== tracker.decisionState) {
       if (rollout.inputEvidence) codexThreadPendingInputCache.set(tracker.candidate, rollout.inputEvidence)
       if (rollout.planEvidence) codexThreadPendingPlanCache.set(tracker.candidate, rollout.planEvidence)
@@ -11675,17 +11801,35 @@ function codexRefreshRolloutDecisionTracker(threadId, options = {}) {
   tracker.inputCorrelations = rollout.input.correlations
   const observedAt = Date.now()
   const runtime = rollout.runtime
+  const pendingRoot = !tracker.parentThreadId && appendedBytes > 0
+    ? codexRolloutRuntimeState?.codexRolloutPendingRootStart?.(runtime, known) : null
+  if (pendingRoot && (tracker.rolloutPendingRootStart?.turnId !== pendingRoot.turnId
+    || tracker.rolloutPendingRootStart?.predecessorId !== pendingRoot.predecessorId)) {
+    tracker.rolloutPendingRootStart = { ...pendingRoot, domain: codexCausalDomain }
+    queueCodexTargetedInventoryRead(threadId, undefined, callbackAt)
+  }
+  const replayedRootStart = orderedRootTurn && runtime?.turnId === orderedRootTurn.id
+    && runtime.predecessorId === orderedRootTurn.predecessorId
+  if (replayedRootStart) rollout = { ...rollout, runtime: { ...runtime, appended: true, startAppended: true } }
+  const traceRoot = known?.key && !tracker.parentThreadId && companionTaskStateBridge?.isWatching?.()
+    && (pendingRoot || replayedRootStart || appendedBytes > 0 && runtime?.appended
+      && runtime.turnId && (runtime.startAppended || runtime.terminalAtPrecisionMs))
+  const previousCheckpoint = traceRoot && companionTaskKernel?.getActivityCheckpoint?.(known.key)
+  const previousRevision = traceRoot && companionTaskKernel?.getPackage?.()?.packageRevision
   const side = tracker.parentThreadId && codexInventorySideBranchEvidence.get(threadId)
   const matchingSide = side && side.parentThreadId === tracker.parentThreadId && tracker.sideDomain === codexCausalDomain
-    && codexSubagentDiscovery?.codexIsMachineRunThread?.(threadId) === true
-  const edgeParentId = side?.spawnEdgeParentId || tracker.parentThreadId
+    && (side.verifiedAttachedParent || codexSubagentDiscovery?.codexIsMachineRunThread?.(threadId) === true)
+  const edgeParentId = side?.verifiedAttachedParent || side?.spawnEdgeParentId || tracker.parentThreadId
   const sideTurn = matchingSide && runtime?.phase === 'active' && !runtime.turnOrderUnclear ? runtime.turnId : ''
   const previousItem = tracker.rolloutSuccessorItem
   if (previousItem && (!sameRolloutHistory || previousItem.turnId !== sideTurn || previousItem.edgeParentId !== edgeParentId
     || previousItem.at + CODEX_ROLLOUT_SIDE_ACTIVITY_MAX_AGE_MS <= observedAt)) {
     delete tracker.rolloutSuccessorItem
   }
-  const appendedItemAt = sideTurn && appendedBytes > 0 ? runtime.appendedTurnItemAt : 0
+  // The first new task_started can precede both the first item and the
+  // targeted read. Replay it only after that read verifies the same Turn.
+  const appendedItemAt = sideTurn && appendedBytes > 0
+    ? runtime.appendedTurnItemAt || (side.verifiedAttachedParent && runtime.startAppended ? runtime.startedAt : 0) : 0
   const itemAt = appendedItemAt > 0 && appendedItemAt <= observedAt
     && appendedItemAt + CODEX_ROLLOUT_SIDE_ACTIVITY_MAX_AGE_MS > observedAt ? appendedItemAt : 0
   const pendingItem = tracker.rolloutSuccessorItem
@@ -11720,9 +11864,21 @@ function codexRefreshRolloutDecisionTracker(threadId, options = {}) {
   }
   const changed = codexApplyRolloutDecisionState(
     tracker, rollout, options.emit !== false,
-    { observeRuntime: options.observeRuntime === true || writable || appendedBytes > 0, writable,
-      appended: appendedBytes > 0 || replayAt > 0 }
+    { observeRuntime: options.observeRuntime === true || writable || appendedBytes > 0 || replayedRootStart, writable,
+      appended: appendedBytes > 0 || replayAt > 0 || !!replayedRootStart }
   )
+  if (traceRoot) {
+    const candidate = pendingRoot || runtime
+    const ref = codexDesktopRequestCorrelation({ id: candidate.turnId })
+    const observation = { key: known.key, ref, causalKey: companionCausalKey('codex', known.key, ref), domain: codexCausalDomain,
+      turn: { status: pendingRoot || runtime.phase === 'active' ? 'inProgress' : runtime.phase },
+      previousCheckpoint, previousRevision: previousRevision || 0, callbackAt, observedAt,
+      nativeEventAt: pendingRoot?.edgeAt || (runtime.phase === 'active' ? runtime.startedAt : runtime.edgeAt),
+      connection: codexHotUpdateConnectionEvidence(codexDesktopBridge, threadId) }
+    if (changed && options.emit === false && !pendingRoot) codexDeferredRolloutObservations.set(tracker, observation)
+    else codexFinishRolloutObservation(tracker, observation, companionTaskKernel?.getPackage?.())
+  }
+  if (options.emit !== false && tracker.rolloutPendingRootStart) codexClearPublishedRolloutStart(tracker, known)
   const questionChanged = question?.itemId !== previousQuestion?.itemId || question?.turnId !== previousQuestion?.turnId
   const incompleteCoverageChanged = (rollout.inputEvidence?.asyncQuestionCovered === false) !== (previousQuestionCoverage === false)
   if (questionChanged || newQuestionEdges.length || incompleteCoverageChanged) tracker.questionPublicationPending = true
@@ -11814,15 +11970,17 @@ function codexProbeExternalRolloutProcesses(candidates, options = {}) {
   return visit(paths, budgetMs)
 }
 
-async function codexProbeColdRolloutActivity(rows, turns) {
+async function codexProbeColdRolloutActivity(rows, turns, sideRelations) {
   if (process.platform !== 'darwin' || typeof execFile !== 'function') return null
   const candidates = new Map()
   for (const thread of rows) {
     const turn = turns.latest.get(thread.id)
+    const detachedRootStop = turn?.status === 'interrupted' && sideRelations && !sideRelations.has(thread.id)
     if (thread.codexhostExternal === true || !turns.readSucceededIds.has(thread.id)
-      || !turn?.id || !turn.startedAt || turn.interruptedAt
+      || !turn?.id || !turn.startedAt || turn.interruptedAt && !detachedRootStop
       || !['inProgress', 'interrupted'].includes(turn.status)
-      || !['notLoaded', 'active'].includes(thread.status?.type) || thread.status?.activeFlags?.length) continue
+      || !(['notLoaded', 'active'].includes(thread.status?.type) || detachedRootStop && thread.status?.type === 'idle')
+      || thread.status?.activeFlags?.length) continue
     const rollout = codexThreadRolloutCandidate(thread)
     if (!rollout) continue
     candidates.set(thread.id, rollout)
@@ -11905,7 +12063,11 @@ function codexScheduleRolloutProcessProbe(delay = 0) {
             else if (missedAt - tracker.rolloutWriterMissingAt >= CODEX_ROLLOUT_PROCESS_PROBE_MS) {
               codexRestoreRolloutFallback(tracker)
             }
-          } else codexRestoreRolloutFallback(tracker)
+          } else {
+            codexRefreshRolloutDecisionTracker(tracker.threadId)
+            if (tracker.signature === sample.signature) codexRestoreRolloutFallback(tracker)
+            else codexRolloutProcessProbePending = true
+          }
         }
       }
     }
@@ -12024,10 +12186,11 @@ function codexSyncRolloutDecisionTrackers(rows, turns, coldRollouts, dirtySnapsh
       // Inventory refreshes and fs.watch callbacks race on the same rollout.
       // Reduce an unseen append before advancing the tracker's baseline, or the
       // refresh can consume the only live edge and leave stale terminal state.
-      codexRefreshRolloutDecisionTracker(thread.id, { emit: false })
+      codexRefreshRolloutDecisionTracker(thread.id, { emit: false,
+        orderedRootTurn: !parentThreadId && turns.readSucceededIds?.has(thread.id) ? lastTurn : undefined })
     }
     const lastTurnEvidence = ['interrupted', 'failed'].includes(lastTurn.status)
-      ? codexInventoryTerminalEvidence(thread, lastTurn) || 'inventory'
+      ? codexInventoryTerminalEvidence(thread, lastTurn, Boolean(parentThreadId)) || 'inventory'
       : 'inventory'
     const idleConfirmed = codexIsConfirmedTurnEvidence(lastTurnEvidence)
     if (!tracker) {
@@ -12074,7 +12237,7 @@ function codexSyncRolloutDecisionTrackers(rows, turns, coldRollouts, dirtySnapsh
     const warmSideRead = targets?.has(thread.id) && side?.status === 'notLoaded'
       && lastTurn.status === 'interrupted' && !lastTurn.interruptedAt
       && Date.now() - rollout.stat.mtimeMs < CODEX_ROLLOUT_SIDE_ACTIVITY_MAX_AGE_MS
-      && codexSubagentDiscovery?.codexIsMachineRunThread?.(thread.id) === true
+      && (side.verifiedAttachedParent || codexSubagentDiscovery?.codexIsMachineRunThread?.(thread.id) === true)
     const recheckRolloutTurn = side && turns.readSucceededIds?.has(thread.id)
       && (lastTurn.id === tracker.rolloutSuccessorItem?.turnId || warmSideRead) ? lastTurn.id : undefined
     if (verifySide || recheckRolloutTurn) {
@@ -12530,13 +12693,39 @@ async function recoverCodexTargetedInventory(targets, scope) {
   const directory = codexStateSqliteDirectory()
   const current = () => codexSnapshotScopeCurrent(scope) && directory === codexStateSqliteDirectory()
     && codexInventoryMembershipEnabled()
-  const registry = await readCodexNativeRegistry({ refresh: true })
-  if (!current()) return
-  if (codexActivitySourceFingerprint && codexActivitySourceFingerprint !== registry.fingerprint) {
+  const registryUnavailable = () => {
+    if (!current()) return
     scheduleCodexNativeInventoryCoverage()
-    return
+    for (const [id, target] of targets) {
+      target.dispatchReason = 'registry-unavailable'
+      if (target.requestedAt) recordCodexTaskSync(codexSideParentThreadId(id) || id, 'inventory-targeted-read', {
+        outcome: 'held', reason: target.dispatchReason, queuedAt: target.queuedAt, requestedAt: target.requestedAt
+      }, id)
+      if (!target.registryRetry && !target.background && (!target.hint || codexWatchedRolloutCandidates.get(id) === target.hint)) {
+        queueCodexTargetedInventoryRead(id, target.hint, Date.now(), false, true)
+      }
+    }
   }
+  let registry
+  try { registry = await readCodexNativeRegistry({ refresh: true }) } catch { return registryUnavailable() }
+  if (!current()) return
+  // A new thread itself changes the registry. Rebuild the global roster in
+  // the background without holding its first Turn behind the coverage timer.
+  const registryDrift = Boolean(codexActivitySourceFingerprint && codexActivitySourceFingerprint !== registry.fingerprint)
+  if (registryDrift) scheduleCodexNativeInventoryCoverage()
   const attachmentRead = readCodexAttachedSides(scope, directory)
+  const completionReadIds = [...targets.keys()].filter(id => {
+    const known = codexActivityInventory.get(id)
+    return !codexSideParentThreadId(id) && (!known || known.minimalMembership
+      || known.unreadAuthority === 'unavailable' || known.targetedCompletionRead)
+  })
+  const completionRead = completionReadIds.length
+    ? codexSubagentDiscovery?.codexReadRootCompletionReceipts?.(directory, completionReadIds, current) : null
+  const unreadStorage = codexDesktopOpenObservation?.unreadStorage
+  const unreadPath = completionReadIds.length && unreadStorage ? codexNativeStatePaths().primary : ''
+  const unreadBinding = codexDesktopBridge?.readStateBinding
+  const desktopUnread = unreadPath && !codexDesktopBridge?.inventory?.size
+    ? unreadStorage.loadIfMissing(unreadPath, codexDesktopUnreadReadGuard(unreadPath)) : null
   let attached
   const attachmentCurrent = () => ((codexSubagentDiscovery?.codexCurrentAttachedSides?.(directory) || attached)?.topologyRevision
     || 0) === (attached?.topologyRevision || 0)
@@ -12561,19 +12750,27 @@ async function recoverCodexTargetedInventory(targets, scope) {
     const guard = () => memberCurrent() && attachmentCurrent() && !attached?.retired.has(threadId)
     guards.set(threadId, guard)
     const operation = (async () => {
-      if (!memberCurrent() || hint && !hintedFile) return null
+      if (!memberCurrent() || hint && !hintedFile) {
+        if (target) target.dispatchReason = hint && !hintedFile ? 'rollout-unavailable' : 'member-changed'
+        return null
+      }
       if (target) {
+        target.dispatchReason = 'send-unavailable'
         const dirty = codexThreadTurnStatusDirty.get(threadId)
         const cached = codexThreadTurnStatusCache.get(threadId)
         const liveSequence = () => codexDesktopBridge?.parentLiveEvidenceSequence?.(parent || threadId, parent ? threadId : '') || 0
         const live = liveSequence()
-        const turnCurrent = () => memberCurrent() && codexThreadTurnStatusDirty.get(threadId) === dirty
-          && codexThreadTurnStatusCache.get(threadId) === cached && liveSequence() === live
+        const turnCurrent = () => {
+          const valid = memberCurrent() && codexThreadTurnStatusDirty.get(threadId) === dirty
+            && codexThreadTurnStatusCache.get(threadId) === cached && liveSequence() === live
+          if (!valid && !target.requestedAt) target.dispatchReason = 'turn-superseded'
+          return valid
+        }
         const observation = {
           onSent: requestedAt => {
             if (!current()) return
             target.statusRequestedAt = observation.statusRequestedAt
-            recordCodexTargetedInventoryDispatch(threadId, target, requestedAt)
+            recordCodexTargetedInventoryDispatch(threadId, target, requestedAt, registryDrift ? 'registry-drift' : '')
           }
         }
         const result = requestCodexRpc('thread/turns/list', {
@@ -12648,26 +12845,53 @@ async function recoverCodexTargetedInventory(targets, scope) {
   const validRows = [...rows.values()].filter(row => !topology.isolated.has(row.id)
     && (!directParent(row) || topology.relations.has(row.id)))
   const retainedRoots = codexActivitySourceFingerprint === registry.fingerprint ? codexActivityInventory : undefined
-  const { assignments, sideRelations } = codexInventoryProjectAssignments(validRows, registry, topology.relations, retainedRoots)
+  const initialProjects = codexInventoryProjectAssignments(validRows, registry, topology.relations, retainedRoots)
+  const { assignments, sideRelations } = initialProjects
   const eligibleRows = validRows.filter(row => assignments.has(row.id)
     && (sideRelations.has(row.id) || !directParent(row)))
   const dirty = new Map(eligibleRows.map(row => [row.id, codexThreadTurnStatusDirty.get(row.id)]))
   const dirtyIds = new Set(eligibleRows.filter(row => targets.has(row.id)
     || !codexThreadTurnStatusCache.has(row.id)).map(row => row.id))
   const turns = await readCodexThreadTurnStatuses(eligibleRows, dirtyIds, sideRelations, scope, pathCurrent, prefetchedTurns)
-  const [cold, attachmentCheck] = await Promise.all([
-    codexProbeColdRolloutActivity(eligibleRows.filter(row => !codexRolloutDecisionTrackers.has(row.id)), turns),
-    attached?.verified ? readCodexAttachedSides(scope, directory) : null
+  const [cold, attachmentCheck, completionReceipts] = await Promise.all([
+    codexProbeColdRolloutActivity(eligibleRows.filter(row => !codexRolloutDecisionTrackers.has(row.id)), turns, sideRelations),
+    attached?.verified ? readCodexAttachedSides(scope, directory) : null,
+    completionRead,
+    desktopUnread
   ])
   if (!current()) return
-  const currentRegistry = await readCodexNativeRegistry({ refresh: true })
-  if (!current() || registry.fingerprint !== currentRegistry.fingerprint) return
+  let currentRegistry
+  try { currentRegistry = await readCodexNativeRegistry({ refresh: true }) } catch { return registryUnavailable() }
+  if (!current()) return
   if (!attachmentCurrent() || attached?.verified && !attachmentCheck?.verified
     && (attachmentCheck?.readSequence || 0) <= attached.readSequence) {
     scheduleCodexNativeInventoryCoverage()
     return
   }
+  const changedDuringRead = registry.fingerprint !== currentRegistry.fingerprint
+  const baselineChanged = Boolean(codexActivitySourceFingerprint && codexActivitySourceFingerprint !== registry.fingerprint)
+  const finalProjects = changedDuringRead || (retainedRoots && baselineChanged)
+    ? codexInventoryProjectAssignments(validRows, currentRegistry, topology.relations) : initialProjects
+  const conflicts = registryDrift || changedDuringRead || baselineChanged
+    ? codexInventoryThreadTopologyModule.codexTargetedProjectConflicts(validRows, initialProjects, finalProjects, codexActivityInventory)
+    : null
+  if (changedDuringRead || (baselineChanged && !registryDrift)) scheduleCodexNativeInventoryCoverage()
+  for (const [id, target] of targets) {
+    const parent = topology.relations.get(id) || id
+    if (!conflicts?.has(id) && !conflicts?.has(parent)) continue
+    recordCodexTaskSync(parent, 'inventory-targeted-read', {
+      outcome: 'held', reason: 'project-unverified', queuedAt: target.queuedAt, requestedAt: target.requestedAt
+    }, id)
+    if (changedDuringRead && !target.registryRetry && pathCurrent(id)) {
+      queueCodexTargetedInventoryRead(id, target.hint, Date.now(), target.background, true)
+    }
+  }
+  let unreadIds = null
+  if (unreadPath && unreadPath === codexNativeStatePaths().primary) {
+    try { unreadIds = readCodexDesktopUnreadIds() } catch {}
+  }
   const stableRows = new Set(eligibleRows.filter(row => {
+    if (conflicts?.has(row.id)) return false
     if (dirty.get(row.id) !== codexThreadTurnStatusDirty.get(row.id)) return false
     const before = proofs.get(row.id)
     const after = codexRolloutProof(row)
@@ -12683,6 +12907,12 @@ async function recoverCodexTargetedInventory(targets, scope) {
   const retiredRoots = new Set()
   const roots = new Map()
   const removedMembers = []
+  const priorPackageRevision = companionTaskKernel?.getPackage?.()?.packageRevision || 0
+  const priorCheckpoints = new Map(liveRows.filter(row => targets.has(row.id)).map(row => {
+    const parent = sideRelations.get(row.id)
+    const key = parent ? `codex-child:${codexPrivateBranchRef(parent, row.id)}` : codexThreadKey(row.id)
+    return [row.id, companionTaskKernel?.getActivityCheckpoint?.(key)]
+  }))
   const targetedMembership = { parents: new Map(), replacements: new Map() }
   for (const row of liveRows) {
     if (sideRelations.has(row.id)) continue
@@ -12691,7 +12921,7 @@ async function recoverCodexTargetedInventory(targets, scope) {
     // still-minimal roots take their initial evidence from this read.
     const turn = turns.latest.get(row.id)
     if ((!known || known.minimalMembership) && turn) {
-      const [projection] = sanitizeCodexThreads([row], registry, assignments, turns.latest, null, turns.unresolvedIds)
+      const [projection] = sanitizeCodexThreads([row], currentRegistry, finalProjects.assignments, turns.latest, unreadIds, turns.unresolvedIds)
       if (!projection) continue
       const connector = sanitizeCodexActivityStatus(row.status)
       const activity = known || {}
@@ -12724,14 +12954,19 @@ async function recoverCodexTargetedInventory(targets, scope) {
       roots.set(row.id, activity)
     } else if (known) {
       if (targets.has(row.id) && turn?.id && turns.readSucceededIds.has(row.id)) {
+        const tracker = codexRolloutDecisionTrackers.get(row.id)
+        if (tracker?.rolloutPendingRootStart || ['completed', 'interrupted', 'failed'].includes(turn.status) && tracker) {
+          codexRefreshRolloutDecisionTracker(row.id, { emit: false, orderedRootTurn: turn })
+        }
         const turnIsCurrent = codexInventoryTurnFieldsModule?.codexTurnReadIsCurrent(turn, known.statusReceivedAt)
         const order = codexInventoryTurnFieldsModule?.compareInventoryTurns(known, turn)
         if (turnIsCurrent && row.status?.type === 'active' && turn.status === 'inProgress' && (order === 'newer' || !known.lastTurnId)
           && !row.status?.activeFlags?.length) {
           codexApplyStartedTurnNotification(codexDesktopBridge, known, row.id, turn, row.id, true)
-        } else if (turn.status === 'completed' && turn.completedAt || codexInventoryTerminalEvidence(row, turn)) {
-          codexApplyCompletedTurnNotification(codexDesktopBridge, known, row.id, turn, {
-            predecessorId: turn.predecessorId, deferPublish: true, targetedRead: true
+        } else {
+          const terminal = codexTargetedRootTerminal(row, turn, known)
+          if (terminal) codexApplyCompletedTurnNotification(codexDesktopBridge, known, row.id, terminal.turn, {
+            predecessorId: terminal.turn.predecessorId, deferPublish: true, targetedRead: true, evidence: terminal.evidence
           })
         }
       }
@@ -12739,6 +12974,15 @@ async function recoverCodexTargetedInventory(targets, scope) {
     }
     const root = roots.get(row.id)
     if (!root) continue
+    const nativeUnread = unreadIds && codexDesktopShadow?.codexApplyNativeConnectorUnread(root, row.id, unreadIds)
+    if (nativeUnread?.applied) codexDesktopBridge?.notePersistedUnread(row.id, nativeUnread.hasUnreadTurn)
+    const receipt = completionReceipts?.get(row.id)
+    if (row.threadSource === 'user' && row.codexhostExternal !== true && turn?.status === 'completed'
+      && turns.readSucceededIds.has(row.id) && receipt?.turnId === turn.id
+      && unreadBinding === codexDesktopBridge?.readStateBinding
+      && receipt.requestedAt >= (codexRootCompletionRead(root, codexDesktopBridge)?.requestedAt || 0)) {
+      root.targetedCompletionRead = { ...receipt, domain: scope.domain, binding: unreadBinding }
+    }
     targetedMembership.parents.set(root.key, '')
     const previousParent = codexSideParentThreadId(row.id)
     if (previousParent) {
@@ -12785,7 +13029,7 @@ async function recoverCodexTargetedInventory(targets, scope) {
     if (turn?.id) codexThreadPersistedInputEvidence(row, turn, { targeted: true })
   }
   if (trackedRows.length) codexSyncRolloutDecisionTrackers(trackedRows, turns, cold, dirty, false, targets)
-  if (!codexActivitySourceFingerprint && roots.size) codexActivitySourceFingerprint = registry.fingerprint
+  if (!codexActivitySourceFingerprint && roots.size) codexActivitySourceFingerprint = currentRegistry.fingerprint
   const verifiedTopology = codexAllSideRelations()
   const unresolved = attachmentCheck?.verified && codexSubagentDiscovery?.codexInventorySideCoverage?.(
     codexNativeInventorySample, new Set(roots.keys()), verifiedTopology, verifiedTopology)
@@ -12795,6 +13039,15 @@ async function recoverCodexTargetedInventory(targets, scope) {
   if (roots.size) emitCodexActivityDelta([...roots.values()], false, 'urgent', [...retiredRoots], {
     removedMemberKeys: removedMembers, allowWithoutFingerprint: true, forcePrivateEvidence: true, targetedMembership, relationCoverage
   })
+  const published = companionTaskKernel?.getPackage?.()
+  const publishedMembers = companionTaskKernel?.getCodexDiagnosticMembers?.(published)
+  for (const [id, root] of roots) {
+    const tracker = codexRolloutDecisionTrackers.get(id)
+    if (!tracker) continue
+    const observation = codexDeferredRolloutObservations.get(tracker)
+    if (observation) codexFinishRolloutObservation(tracker, observation, published)
+    if (tracker.rolloutPendingRootStart) codexClearPublishedRolloutStart(tracker, root)
+  }
   let admittedTargetCount = 0
   const nativeSamples = []
   for (const row of trackedRows) {
@@ -12802,32 +13055,48 @@ async function recoverCodexTargetedInventory(targets, scope) {
     const parent = relations.get(row.id) || row.id
     const memberKey = parent === row.id ? roots.get(row.id)?.key : `codex-child:${codexPrivateBranchRef(parent, row.id)}`
     const turn = turns.latest.get(row.id)
-    if (turn?.id && memberKey && typeof companionDiagnosticTaskRef === 'function') {
-      const nativeTurnRef = codexDesktopRequestCorrelation({ id: turn.id })
-      const turnKey = companionCausalKey('codex', memberKey, nativeTurnRef)
+    const turnKey = turn?.id && memberKey ? companionCausalKey('codex', memberKey, codexDesktopRequestCorrelation({ id: turn.id })) : ''
+    const checkpoint = companionTaskKernel?.getActivityCheckpoint?.(memberKey)
+    const runtime = codexRolloutDecisionTrackers.get(row.id)?.decisionState?.runtime
+    const nativeEnded = runtime?.turnId === turn?.id && runtime?.phase === turn?.status && runtime?.terminalAtPrecisionMs
+    const newerNativeProgress = !nativeEnded && ['interrupted', 'completed', 'failed'].includes(turn?.status)
+      && (runtime?.observedTurnId === turn.id && runtime.observedTurnProgressAt > turn.statusRequestedAt
+        || runtime?.phase === 'active' && runtime.turnId === turn.id && runtime.edgeAt > turn.statusRequestedAt)
+    const olderTurn = turn?.id && parent === row.id && codexInventoryTurnFieldsModule?.compareInventoryTurns(roots.get(row.id), turn) === 'older'
+    const memberRef = memberKey && typeof companionDiagnosticTaskRef === 'function' ? companionDiagnosticTaskRef('codex', memberKey) : ''
+    const turnRef = memberRef && turnKey ? companionDiagnosticTaskRef('codex', `turn:${turnKey}`) : ''
+    const member = publishedMembers?.get(codexThreadKey(parent))?.find(row => row.memberRef === memberRef && row.turnRef === turnRef)
+    const outcome = codexInventoryTurnFieldsModule?.codexTargetedTurnAdmission?.(
+      turn, turnKey, scope.domain, priorCheckpoints.get(row.id), checkpoint,
+      turns.readSucceededIds.has(row.id) && !newerNativeProgress && !olderTurn, member?.turn || '') || 'held'
+    const decisionAt = Date.now()
+    let packageRevision
+    if (turn?.id && memberRef) {
+      if (outcome === 'admitted' && published?.packageRevision > priorPackageRevision) packageRevision = published.packageRevision
       const terminalAt = turn.completedAt || turn.interruptedAt
       nativeSamples.push({
-        memberRef: companionDiagnosticTaskRef('codex', memberKey),
+        memberRef,
         taskRef: companionDiagnosticTaskRef('codex', codexThreadKey(parent)),
-        ...(turnKey ? { turnRef: companionDiagnosticTaskRef('codex', `turn:${turnKey}`) } : {}),
+        ...(turnRef ? { turnRef } : {}),
+        admission: outcome, decisionAt, packageRevision,
         statusRequestedAt: turn.statusRequestedAt,
         statusReceivedAt: turn.statusReceivedAt,
         ...(turns.readSucceededIds.has(row.id) && turn.statusRequestedAt === targets.get(row.id).statusRequestedAt
           ? targets.get(row.id).connectionEvidence : {}),
         root: parent === row.id,
-        turn: { inProgress: 'turn-running', completed: 'turn-completed', interrupted: 'turn-interrupted', failed: 'turn-failed' }[turn.status],
+        turn: codexInventoryTurnFieldsModule?.codexDiagnosticTurnKind?.(turn),
         ...(turn.startedAt ? turn.turnStartedAtPrecisionMs === 1_000
           ? { turnStartedSecond: Math.floor(turn.startedAt / 1_000) } : { turnStartedAt: turn.startedAt } : {}),
         ...(terminalAt ? turn.terminalAtPrecisionMs === 1_000
           ? { terminalSecond: Math.floor(terminalAt / 1_000) } : { terminalAt } : {})
       })
     }
-    const admitted = Boolean(companionTaskKernel?.getActivityCheckpoint?.(memberKey))
     recordCodexTaskSync(parent, 'inventory-targeted-read', {
-      outcome: admitted ? 'admitted' : 'held', receivedAt: Date.now(), durationMs: Date.now() - startedAt,
-      turnStartedAt: turns.latest.get(row.id)?.startedAt, packageRevision: companionTaskKernel?.getPackage?.()?.packageRevision
+      outcome, receivedAt: turn?.statusReceivedAt || decisionAt, durationMs: decisionAt - startedAt,
+      turnStartedAt: turn?.startedAt, packageRevision,
+      queuedAt: targets.get(row.id).queuedAt, requestedAt: turn?.statusRequestedAt
     }, row.id)
-    if (!admitted) {
+    if (!checkpoint) {
       scheduleCodexNativeInventoryCoverage()
       continue
     }
@@ -13162,7 +13431,12 @@ async function readCodexThreadTurnStatuses(rows, dirtyThreadIds = new Set(), sid
         }
       }
     }
-    const previousTurn = startedCache?.turn
+    const pendingStart = !parentThreadId && codexRolloutDecisionTrackers.get(thread.id)?.rolloutPendingRootStart
+    const rootTurn = pendingStart?.domain === codexCausalDomain ? codexActivityInventory.get(thread.id) : null
+    const previousTurn = rootTurn?.lastTurnId === pendingStart?.predecessorId && rootTurn
+      ? { id: rootTurn.lastTurnId, status: rootTurn.lastTurnStatus, startedAt: rootTurn.lastTurnStartedAt,
+        turnStartedAtPrecisionMs: rootTurn.turnStartedAtPrecisionMs, predecessorId: rootTurn.turnPredecessorId }
+      : rootTurn && rootTurn.lastTurnId === pendingStart.turnId ? { id: pendingStart.predecessorId } : startedCache?.turn
     const order = previousTurn?.id && turn.id
       ? codexInventoryTurnFieldsModule?.compareInventoryTurns(previousTurn, turn)
       : 'unknown'
@@ -13173,7 +13447,9 @@ async function readCodexThreadTurnStatuses(rows, dirtyThreadIds = new Set(), sid
     if (order === 'same' && previousTurn.predecessorId) {
       turn = { ...turn, predecessorId: previousTurn.predecessorId }
     }
-    if (previousTurn?.id && turn.id && previousTurn.id !== turn.id && order === 'unknown') {
+    if (previousTurn?.id && turn.id && previousTurn.id !== turn.id
+      && (order === 'unknown' || order === 'newer' && pendingStart?.turnId === turn.id
+        && pendingStart.predecessorId === previousTurn.id)) {
       let ordered = pageSource.data.length >= 2 ? pageSource : null
       const pairObservation = ordered ? observation : {}
       try {
@@ -13236,8 +13512,9 @@ function sanitizeCodexThreads(rows, registry, assignments, turnStatuses = new Ma
     const verifyingTurn = unresolvedIds.has(thread.id)
     const independentTurn = turnStatuses.get(thread.id) || (verifyingTurn ? {} : null)
     if (!independentTurn) continue
+    const known = codexActivityInventory.get(thread.id)
     const lastTurn = codexDesktopActivityResolution?.codexDesktopInventoryTurnCandidate(independentTurn,
-      codexDesktopBridge?.shadows.get(thread.id), codexActivityInventory.get(thread.id), codexDesktopRequestCorrelation({ id: independentTurn.id })) || independentTurn
+      codexDesktopBridge?.shadows.get(thread.id), known, codexDesktopRequestCorrelation({ id: independentTurn.id })) || independentTurn
     if (lastTurn !== independentTurn) codexThreadTurnStatusCache.delete(thread.id)
     const persistedInput = connectorStatus !== 'active' && lastTurn.status !== 'completed'
       ? codexThreadPersistedInputEvidence(thread, lastTurn) : null
@@ -13567,7 +13844,7 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
             && (sideRelations.has(thread.id)
               ? codexSubagentDiscovery?.codexIsMachineRunThread?.(thread.id) === true || dirtySnapshot.has(thread.id)
               : !codexActivityInventory.has(thread.id)))
-        const coldRollouts = coldRows.length ? await codexProbeColdRolloutActivity(coldRows, turns) : null
+        const coldRollouts = coldRows.length ? await codexProbeColdRolloutActivity(coldRows, turns, sideRelations) : null
         stages.coldMs = Date.now() - coldStarted
         stages.coldCount = coldRollouts ? [...coldRollouts.values()].filter((rollout) => rollout.writable).length : 0
         return { turns, coldRollouts }
@@ -13678,7 +13955,9 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
       turns,
       unreadIds,
       orphanCount,
-      latestAttached,
+      // The cache carries the newest receipts but no read-verification flag.
+      // Its topology revision was checked against this scan's actual read.
+      attached?.verified && latestAttached ? { ...latestAttached, verified: true } : latestAttached,
       completeRelations
     )
     // An archive that landed during the turn reads already left the Host roster; do not republish that row.
@@ -13751,6 +14030,7 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
       const lastTurnId = turnFields.lastTurnId || (latestTurnMatchesProjection && latestTurn?.id
         ? latestTurn.id
         : previousTurnMatchesProjection ? previousActivity?.lastTurnId || '' : '')
+      const completionRead = codexRootCompletionRead(previousActivity, codexDesktopBridge)
       const inventoryReadSucceeded = turns.readSucceededIds?.has(thread.id) === true
       const goal = codexThreadGoalCache.get(thread.id)
       const needsVerifiedCompletion = goal?.goalFreshness === 'fresh' && ['paused', 'blocked'].includes(goal.goalStatus)
@@ -13878,6 +14158,8 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
         connectorHasUnreadTurn: projection?.hasUnreadTurn === true,
         connectorUnreadAuthority: projection?.unreadAuthority || 'unavailable',
         unreadAuthority: projection?.unreadAuthority || 'unavailable',
+        ...(completionRead?.turnId === lastTurnId && turnFields.lastTurnStatus === 'completed'
+          ? { targetedCompletionRead: completionRead } : {}),
         ...(lastTurnId ? { lastTurnId } : {}),
         ...turnFields
       })
@@ -16967,9 +17249,22 @@ if (process.type === 'renderer' && globalThis.utools && companionTaskKernel) {
       artifact: runtimeIdentityArtifact,
       sessionId: runtimeDiagnostics.snapshot().sessionId,
       taskRef: companionDiagnosticTaskRef,
+      codexHome: () => codexNativeStatePaths().codexHome,
+      onCodexCompletion: ({ threadId, turnId }, receivedAt) => {
+        if (!queueCodexTargetedInventoryRead(threadId, undefined, receivedAt)) return false
+        const parent = codexSideParentThreadId(threadId) || threadId
+        if (codexActivityInventory.has(parent)) recordCodexHotUpdateEvidence('notify-wake', parent, threadId,
+          codexDesktopRequestCorrelation({ id: turnId }), undefined, receivedAt)
+        return true
+      },
       report: (outcome, code) => runtimeDiagnostics.record({
         level: code ? 'error' : 'info', scope: 'task-state-bridge', event: 'local-endpoint', outcome, ...(code ? { code } : {})
       })
+    })
+    companionTaskKernel.onPackage((published) => {
+      for (const [tracker, observation] of codexDeferredRolloutObservations) {
+        codexFinishRolloutObservation(tracker, observation, published, true)
+      }
     })
   } catch {
     runtimeDiagnostics.record({ level: 'error', scope: 'task-state-bridge', event: 'local-endpoint', outcome: 'unavailable' })

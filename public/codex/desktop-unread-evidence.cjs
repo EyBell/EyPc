@@ -84,7 +84,7 @@ function createCodexDesktopUnreadStorage({ fs, execFile, sqliteBin, DatabaseSync
     const keys = DESKTOP_UNREAD_SETTINGS.map(key => `'${key}'`).join(',')
     const sql = `SELECT key, CASE WHEN length(value) <= ${limit} THEN value END AS value
       FROM settings WHERE scope = 'global' AND key IN (${keys})`
-    return Promise.resolve().then(async () => {
+    const operation = Promise.resolve().then(async () => {
       if (!accepts()) return null
       const bin = resolveSqliteBin(fs, sqliteBin)
       let rows
@@ -105,11 +105,20 @@ function createCodexDesktopUnreadStorage({ fs, execFile, sqliteBin, DatabaseSync
       if (!accepts()) return null
       source.value = value
       return value
+    }).finally(() => {
+      if (source.reading === operation) source.reading = null
     })
+    source.reading = operation
+    return operation
   }
 
   return {
     refresh,
+    loadIfMissing(primary, isCurrent) {
+      const source = current(primary)
+      if (!source?.identity || source.value) return null
+      return source.reading || refresh(primary, isCurrent)
+    },
     snapshot(primary) { return current(primary)?.value },
     watchPaths(primary) {
       const file = databasePath(primary)

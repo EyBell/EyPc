@@ -35,7 +35,7 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
     throw new TypeError('codex rollout runtime state requires record and rolloutTimestampMs')
   }
 
-  function codexRolloutRuntimeStateText(text, appendedBytes = 0) {
+  function codexRolloutRuntimeStateText(text, appendedBytes = 0, orderedTurn, observedTurnId = '') {
     const state = {
       known: false,
       phase: 'unknown',
@@ -45,6 +45,7 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
       edgeAt: 0
     }
     if (typeof text !== 'string' || !text) return state
+    if (observedTurnId) state.observedTurnId = observedTurnId
     const liveEventTypes = new Set([
       'agent_message',
       'agent_reasoning',
@@ -69,6 +70,7 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
     let sawTurnBoundary = false
     let identifiedItemAt = 0
     let retainedTerminal = null
+    let pendingStartEnd = -1
     let failedTurnId = ''
     const noteAmbiguous = (turnId) => {
       if (!turnId || !state.turnId || turnId === state.turnId) return
@@ -115,12 +117,41 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
         payload.started_at,
         payload.completed_at
       )
+      // A truncated prefix can leave the active phase undecided. An item
+      // naming the observed Turn still supplies its own progress clock.
+      if (turnId && turnId === observedTurnId && observedAt > 0 && (source.type === 'event_msg'
+        && (payload.type === 'item_completed' || liveEventTypes.has(payload.type))
+        || source.type === 'response_item' && liveResponseTypes.has(payload.type))) {
+        state.observedTurnProgressAt = Math.max(state.observedTurnProgressAt || 0, observedAt)
+      }
       if (source.type === 'event_msg' && payload.type === 'task_started') {
         const start = codexRolloutTurnStart(rolloutTimestampMs, source.timestamp, payload.timestamp, payload.started_at)
-        const startedRelation = foreignTurnOrder(turnId, start, retainedTerminal)
+        const orderedSuccessor = turnId && turnId === orderedTurn?.id && orderedTurn.predecessorId
+          && (!state.turnId || state.turnId === orderedTurn.predecessorId)
+        const naturalOrder = foreignTurnOrder(turnId, start, retainedTerminal)
+        const followsTerminal = turnId && retainedTerminal?.precision && start.precision && state.turnId
+          && state.turnId !== turnId && compareCodexTurnOrder({
+            causalDomain: 'codex-rollout-turn', causalKey: state.turnId,
+            turnStartedAt: retainedTerminal.at, turnStartedAtPrecisionMs: retainedTerminal.precision
+          }, { causalDomain: 'codex-rollout-turn', causalKey: turnId,
+            turnStartedAt: start.at, turnStartedAtPrecisionMs: start.precision }) === 'newer'
+        const startedRelation = (orderedSuccessor || followsTerminal) && naturalOrder !== 'older' ? 'newer' : naturalOrder
         if (startedRelation === 'older' || startedRelation === 'unknown') {
-          if (startedRelation === 'unknown') noteAmbiguous(turnId)
+          if (startedRelation === 'unknown') {
+            noteAmbiguous(turnId)
+            if (start.at && turnId && state.turnId && turnId !== state.turnId) {
+              state.pendingStart = { turnId, startedAt: start.at, turnStartedAtPrecisionMs: start.precision, edgeAt: observedAt }
+              pendingStartEnd = lineEnd
+            }
+          }
           continue
+        }
+        if (startedRelation === 'newer') {
+          // An ordered end/start pair belongs to this rollout, even when the
+          // retained Host start came from a second-granular inventory row.
+          if (orderedSuccessor || followsTerminal) state.predecessorId = orderedSuccessor ? orderedTurn.predecessorId : state.turnId
+          else delete state.predecessorId
+          delete state.pendingStart
         }
         failedTurnId = ''
         retainedTerminal = null
@@ -172,7 +203,11 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
           state.turnId = turnId
         }
         state.edgeAt = observedAt
-        if (completeRelation === 'newer') delete state.turnOrderUnclear
+        if (completeRelation === 'newer') {
+          delete state.turnOrderUnclear
+          delete state.predecessorId
+          delete state.pendingStart
+        }
         continue
       }
       if (source.type === 'event_msg' && payload.type === 'turn_aborted') {
@@ -203,7 +238,11 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
           state.turnId = turnId
         }
         state.edgeAt = observedAt
-        if (abortRelation === 'newer') delete state.turnOrderUnclear
+        if (abortRelation === 'newer') {
+          delete state.turnOrderUnclear
+          delete state.predecessorId
+          delete state.pendingStart
+        }
         continue
       }
       const identifiedItem = source.type === 'event_msg' && payload.type === 'item_completed'
@@ -230,6 +269,9 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
     if (!sawTurnBoundary && identifiedItemAt > 0) state.turnActivityAt = identifiedItemAt
     if (state.phase === 'active' && itemAt > 0) state.latestTurnItemAt = itemAt
     if (state.edge === 'turn-aborted' && interruptedAt > 0) state.interruptedAt = interruptedAt
+    if (state.pendingStart && appendedBytes > 0 && Buffer.byteLength(text.slice(pendingStartEnd)) < appendedBytes) {
+      state.pendingStart.appended = true
+    }
     if (retainedTerminal?.at === state.edgeAt && retainedTerminal?.precision) {
       state.terminalAtPrecisionMs = retainedTerminal.precision
     }
@@ -252,6 +294,7 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
       ? owner.currentCanonicalTurn : null
     const known = input.known
     const sameTurn = Boolean(runtime.turnId) && known?.lastTurnId === runtime.turnId
+    const orderedSuccessor = Boolean(runtime.predecessorId) && runtime.predecessorId === known?.lastTurnId
     if (runtime.phase === 'active') {
       const knownStart = Number(known?.lastTurnStartedAt) || 0
       if (runtime.turnActivityAt > 0 && (!sameTurn || !knownStart || runtime.turnActivityAt < knownStart)) return null
@@ -262,8 +305,9 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
       } else if (input.confirmedTerminal || known?.lastTurnStatus === 'completed') {
         const terminalAt = Math.max(Number(known?.lastTurnCompletedAt) || 0, Number(known?.lastTurnStartedAt) || 0,
           input.cachedTurn?.id === known?.lastTurnId ? Number(input.cachedTurn?.interruptedAt) || 0 : 0)
-        if (!runtime.startAppended || runtime.startedAt <= terminalAt) return null
-      } else if (!sameTurn && (!runtime.startedAt || runtime.startedAt < (Number(known?.lastTurnStartedAt) || 0))) {
+        if (!runtime.startAppended || !orderedSuccessor && runtime.startedAt <= terminalAt) return null
+      } else if (!sameTurn && (!runtime.startedAt
+        || !orderedSuccessor && runtime.startedAt < (Number(known?.lastTurnStartedAt) || 0))) {
         return null
       }
     } else if (!appended && (!input.writable || !sameTurn || !runtime.edgeAt || currentOwner
@@ -278,7 +322,9 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
       : input.cachedTurn?.id === runtime.turnId ? input.cachedTurn
         : sameTurn ? { startedAt: known.lastTurnStartedAt, turnStartedAtPrecisionMs: known.turnStartedAtPrecisionMs } : null
     const startedAt = Number(baseline?.startedAt) || 0
-    if (!startedAt) return runtime
+    const retainExactStart = runtime.phase === 'active' && runtime.turnStartedAtPrecisionMs === 1
+      && baseline?.turnStartedAtPrecisionMs === 1000 && Math.floor(runtime.startedAt / 1000) * 1000 === startedAt
+    if (!startedAt || retainExactStart) return runtime
     return {
       ...runtime, startedAt,
       turnStartedAtPrecisionMs: baseline.turnStartedAtPrecisionMs
@@ -286,10 +332,38 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
     }
   }
 
+  function codexRolloutPendingRootStart(runtime, known) {
+    const predecessorId = known?.lastTurnId
+    const parserPending = runtime?.pendingStart?.appended === true
+    const candidate = parserPending ? runtime.pendingStart
+      : runtime?.phase === 'active' && runtime.startAppended ? runtime : null
+    if (!predecessorId || !candidate?.turnId || candidate.turnId === predecessorId || candidate.predecessorId === predecessorId) return null
+    const previous = { causalDomain: 'codex-rollout-turn', causalKey: predecessorId,
+      turnStartedAt: known.lastTurnStartedAt, turnStartedAtPrecisionMs: known.turnStartedAtPrecisionMs }
+    const next = { causalDomain: previous.causalDomain, causalKey: candidate.turnId,
+      turnStartedAt: candidate.startedAt, turnStartedAtPrecisionMs: candidate.turnStartedAtPrecisionMs }
+    const order = compareCodexTurnOrder(previous, next)
+    if (order !== 'unknown' && !(parserPending && order === 'newer')) return null
+    return { turnId: candidate.turnId, predecessorId, edgeAt: candidate.edgeAt }
+  }
+
+  function codexRolloutTerminalForInventory(runtime, turn) {
+    if (!turn?.id || runtime?.turnId !== turn.id || runtime.turnOrderUnclear || !runtime.terminalAtPrecisionMs
+      || !['turn-aborted', 'task-complete'].includes(runtime.edge)) return null
+    const startedAt = runtime.startedAt || turn.startedAt
+    const terminalAt = runtime.edge === 'turn-aborted' ? runtime.interruptedAt : runtime.edgeAt
+    if (!(startedAt > 0) || !(terminalAt >= startedAt)) return null
+    return { ...turn, startedAt, turnStartedAtPrecisionMs: runtime.turnStartedAtPrecisionMs || turn.turnStartedAtPrecisionMs,
+      status: runtime.phase, completedAt: terminalAt, interruptedAt: runtime.phase === 'interrupted' ? terminalAt : undefined,
+      terminalAtPrecisionMs: runtime.terminalAtPrecisionMs }
+  }
+
   return {
     revision: CODEX_ROLLOUT_RUNTIME_STATE_REVISION,
     codexRolloutRuntimeStateText,
-    codexRolloutRuntimeForTurn
+    codexRolloutRuntimeForTurn,
+    codexRolloutPendingRootStart,
+    codexRolloutTerminalForInventory
   }
 }
 

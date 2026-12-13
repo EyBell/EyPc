@@ -6,7 +6,8 @@ const http = require('node:http')
 const os = require('node:os')
 const path = require('node:path')
 const { isKnownTaskPhase, isManualTaskPhase } = require('../task-phase.cjs')
-const { codexDesktopAdmissionReason } = require('../codex/runtime-diagnostics.cjs')
+const { CODEX_COMPLETION_NOTIFY_PATH, createCodexCompletionReceiver } = require('../codex/completion-notify.cjs')
+const { codexDesktopAdmissionReason, codexTargetedReadReason } = require('../codex/runtime-diagnostics.cjs')
 
 const SCHEMA = 'eypc-task-state-v1'
 const HOST = '127.0.0.1'
@@ -30,6 +31,7 @@ const ROW_GROUPS = new Set(['pinned', 'input', 'active', 'unknown', 'stopped', '
 const MEMBER_TURNS = new Set(['not-started', 'turn-running', 'turn-completed', 'turn-interrupted', 'turn-failed', 'unknown'])
 const MEMBER_GOALS = new Set(['', 'unknown', 'none', 'active', 'paused', 'blocked', 'usageLimited', 'budgetLimited', 'complete'])
 const MEMBER_THREADS = new Set(['unknown', 'active', 'idle', 'notLoaded', 'systemError'])
+const TURN_ADMISSIONS = new Set(['admitted', 'held', 'expired', 'duplicate'])
 const CONNECTION_MODES = new Set(['normal', 'disconnected'])
 const SPAWN_STATES = new Set(['open', 'closed', 'absent', 'unknown'])
 const MEMBER_REASONS = new Set(['child-missing', 'child-archived', 'source-changed', 'parent-missing', 'parent-archived',
@@ -280,6 +282,8 @@ function acceptSampleMember(value) {
   const statusRequestedAt = safeWhole(value.statusRequestedAt, Number.MAX_SAFE_INTEGER)
   const statusReceivedAt = safeWhole(value.statusReceivedAt, Number.MAX_SAFE_INTEGER)
   const connectionSince = safeWhole(value.connectionSince, Number.MAX_SAFE_INTEGER)
+  const observationClocks = Object.fromEntries(['nativeEventAt', 'callbackAt', 'parsedAt', 'decisionAt', 'packageRevision']
+    .filter(key => safeWhole(value[key], Number.MAX_SAFE_INTEGER) > 0).map(key => [key, value[key]]))
   return {
     ...(memberRef ? { memberRef } : {}),
     ...(taskRef ? { taskRef } : {}),
@@ -287,6 +291,8 @@ function acceptSampleMember(value) {
     ...(REQUEST_REF.test(value.requestRef) && REQUEST_EDGES.has(value.requestEdge)
       ? { requestRef: value.requestRef, requestEdge: value.requestEdge } : {}),
     ...(MEMBER_TURNS.has(value.turn) ? { turn: value.turn } : {}),
+    ...(TURN_ADMISSIONS.has(value.admission) ? { admission: value.admission } : {}),
+    ...observationClocks,
     ...(typeof value.root === 'boolean' ? { root: value.root } : {}),
     ...(statusRequestedAt > 0 && statusReceivedAt >= statusRequestedAt ? { statusRequestedAt, statusReceivedAt } : {}),
     ...(CONNECTION_MODES.has(value.connectionMode) ? {
@@ -336,6 +342,8 @@ function acceptInventory(event, observedAt) {
   if (durationMs !== null) sample.durationMs = durationMs
   if (INVENTORY_DISPOSITIONS.has(details.disposition)) sample.disposition = details.disposition
   if (INVENTORY_REASON.test(details.reason)) sample.reason = details.reason
+  const dispatchReason = sample.reason === 'targeted-dispatch' && codexTargetedReadReason(details.dispatchReason)
+  if (dispatchReason) sample.dispatchReason = dispatchReason
   const stage = INVENTORY_STAGES.includes(details.stage) ? details.stage
     : details.segment === 'full' ? INVENTORY_STAGES[segmentIndex] || '' : ''
   if (stage) sample.stage = stage
@@ -353,7 +361,7 @@ function acceptInventory(event, observedAt) {
 }
 
 function startCompanionTaskStateBridge({
-  kernel, artifact, sessionId, taskRef,
+  kernel, artifact, sessionId, taskRef, codexHome, onCodexCompletion,
   directory = taskStateDirectory(), report = () => {}
 }) {
   const startedAt = Date.now()
@@ -375,6 +383,9 @@ function startCompanionTaskStateBridge({
   let captureArmed = false
   let heartbeat = null
   let closed = false
+  const receiveCompletion = typeof onCodexCompletion === 'function' && typeof codexHome === 'function'
+    ? createCodexCompletionReceiver({ codexHome, onCompletion: (event, receivedAt) => !closed && onCodexCompletion(event, receivedAt) })
+    : null
   let unsubscribe = () => {}
   let host = {
     sessionId,
@@ -482,7 +493,7 @@ function startCompanionTaskStateBridge({
     if (event.event === 'codex-inventory-sample') {
       const sample = acceptInventory(event, Date.now())
       if (!sample) return
-      if (['stream-evidence', 'rollout-evidence'].includes(sample.reason)) {
+      if (['stream-evidence', 'rollout-evidence', 'rollout-observation', 'notify-wake'].includes(sample.reason)) {
         if (!watchers.size) return
         const inventory = { ...inventoryView(), hotUpdateEvidence: publicInventorySample(sample) }
         enqueue(() => ({ type: 'inventory', inventory }))
@@ -540,13 +551,19 @@ function startCompanionTaskStateBridge({
   }
 
   const server = http.createServer({ maxHeaderSize: 4096, headersTimeout: 3000, requestTimeout: 3000 }, (request, response) => {
-    if (closed || request.method !== 'GET' || ![SNAPSHOT_PATH, WATCH_PATH].includes(request.url)) {
+    const completion = receiveCompletion && request.method === 'POST' && request.url === CODEX_COMPLETION_NOTIFY_PATH
+    const state = request.method === 'GET' && [SNAPSHOT_PATH, WATCH_PATH].includes(request.url)
+    if (closed || !completion && !state) {
       response.writeHead(404, { Connection: 'close' }).end()
       return
     }
     const provided = Buffer.from(request.headers.authorization || '')
     if (provided.length !== credential.length || !crypto.timingSafeEqual(provided, credential)) {
       response.writeHead(403, { Connection: 'close' }).end()
+      return
+    }
+    if (completion) {
+      void receiveCompletion(request, response)
       return
     }
     const watch = request.url === WATCH_PATH

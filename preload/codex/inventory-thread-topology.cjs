@@ -18,6 +18,25 @@ const { isSubAgentThreadSource } = require('./subagent-discovery.cjs')
 
 const CODEX_INVENTORY_THREAD_TOPOLOGY_REVISION = 'codex-inventory-thread-topology-v1'
 
+// A registry revision includes other conversations, selection and sort order.
+// Check the specific root and its assignment on both sides of the read. A
+// changed binding is left to a fresh read, never inferred from the old group.
+function codexTargetedProjectConflicts(rows, before, after, inventory) {
+  const conflicts = new Set()
+  for (const { id } of rows) {
+    const first = before.assignments.get(id)?.project
+    const last = after.assignments.get(id)?.project
+    const root = before.sideRelations.get(id) || id
+    const known = inventory.get(root)
+    if (root !== (after.sideRelations.get(id) || id) || !first?.key || !last?.key
+      || first.key !== last.key || first.id !== last.id
+      || (known && !known.minimalMembership && known.projectKey && known.projectKey !== last.key)) {
+      conflicts.add(id)
+    }
+  }
+  return conflicts
+}
+
 function codexRecoverableDesktopRoots(shadows, known, listed, since, isActive) {
   const roots = []
   for (const [id, shadow] of shadows || []) {
@@ -194,6 +213,7 @@ function createCodexInventoryThreadTopology(dependencies = {}) {
 
   return {
     revision: CODEX_INVENTORY_THREAD_TOPOLOGY_REVISION,
+    codexTargetedProjectConflicts,
     codexAttachedSideParentsForRoots,
     codexRecoverableDesktopRoots,
     codexInventoryDirectParent,

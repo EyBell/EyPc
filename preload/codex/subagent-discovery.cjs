@@ -792,6 +792,29 @@ function createCodexSubagentDiscovery(dependencies = {}) {
     return attachedSideSample?.directory === directory ? attachedSideSample : null
   }
 
+  async function codexReadRootCompletionReceipts(directory, threadIds, isCurrent) {
+    const generation = scopeGeneration
+    const ids = [...new Set(threadIds.filter(id => NATIVE_THREAD_ID.test(id)))].slice(0, SPAWN_EDGE_BATCH_SIZE)
+    if (!ids.length) return new Map()
+    const requestedAt = Date.now()
+    const { value } = await readNativeState(directory, async (query, file) => {
+      const identity = spawnDatabaseIdentity(file)
+      if (!identity) return null
+      const rows = await query(`SELECT t.id, r.last_published_turn AS turnId, r.first_unread_turn IS NOT NULL AS unread
+        FROM threads AS t JOIN thread_read_receipts AS r ON r.thread_id = t.id
+        WHERE t.id IN (${ids.map(id => `'${id}'`).join(',')}) AND t.archived = 0 AND t.thread_source = 'user'
+          AND t.attached_thread_parent_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM thread_spawn_edges AS edge WHERE edge.child_thread_id = t.id)`)
+      return nativeStateFile(directory) === file && spawnDatabaseIdentity(file) === identity ? rows : null
+    }, 64 * 1024)
+    if (!value || generation !== scopeGeneration || isCurrent?.() === false) return null
+    const requested = new Set(ids)
+    return new Map(value.filter(({ id, turnId, unread }) =>
+      requested.has(id) && typeof turnId === 'string' && turnId.length > 0 && turnId.length <= 200
+      && (unread === 0 || unread === 1)
+    ).map(({ id, turnId, unread }) => [id, { turnId, unread: unread === 1, requestedAt }]))
+  }
+
   async function codexReadInventoryIndex(directory, isCurrent, { rosterWitness = false } = {}) {
     const generation = scopeGeneration
     const { value } = await readNativeState(directory, async (query, file) => {
@@ -955,6 +978,7 @@ function createCodexSubagentDiscovery(dependencies = {}) {
     codexIsMachineRunThread,
     codexReadAttachedSides,
     codexCurrentAttachedSides,
+    codexReadRootCompletionReceipts,
     codexReadInventoryIndex,
     codexInventorySideCoverage,
     codexReadSpawnEdges,

@@ -1,5 +1,8 @@
 'use strict'
 
+const { setTimeout, clearTimeout } = require('node:timers')
+const CONNECT_TIMEOUT_MS = 2_000
+
 function createCodexDesktopIpcConnection(dependencies = {}) {
   const host = dependencies.process || process
   const fs = dependencies.fs || require('node:fs')
@@ -63,12 +66,31 @@ function createCodexDesktopIpcConnection(dependencies = {}) {
       return
     }
     bridge.socket = socket
-    socket.on('connect', () => { if (!bridge.closed && bridge.socket === socket) bridge.initialize() })
+    // initialize() owns the handshake deadline, but cannot run while the
+    // transport is stuck connecting. Let close drive the existing backoff.
+    let connecting = true
+    const deadline = setTimeout(() => {
+      if (!connecting || bridge.closed || bridge.socket !== socket) return
+      connecting = false
+      bridge.lastSocketError = 'ETIMEDOUT'
+      socket.destroy()
+    }, CONNECT_TIMEOUT_MS)
+    deadline.unref?.()
+    socket.on('connect', () => {
+      if (!connecting) return
+      connecting = false
+      clearTimeout(deadline)
+      if (!bridge.closed && bridge.socket === socket) bridge.initialize()
+    })
     socket.on('data', (chunk) => { if (!bridge.closed && bridge.socket === socket) bridge.handleData(chunk) })
     socket.on('error', (error) => {
       if (!bridge.closed && bridge.socket === socket) bridge.lastSocketError = String(error?.code || '')
     })
-    socket.on('close', () => bridge.handleClose(socket))
+    socket.on('close', () => {
+      connecting = false
+      clearTimeout(deadline)
+      bridge.handleClose(socket)
+    })
   }
 
   return { ensure, noteState }

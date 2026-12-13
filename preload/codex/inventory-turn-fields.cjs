@@ -114,6 +114,19 @@ function createCodexInventoryTurnFields(dependencies = {}) {
     return compareCodexTurnOrder(turnOrderShape(previous), turnOrderShape(incoming))
   }
 
+  function codexDiagnosticTurnKind(turn) {
+    return { inProgress: 'turn-running', completed: 'turn-completed', interrupted: 'turn-interrupted', failed: 'turn-failed' }[turn?.status]
+  }
+
+  function codexTargetedTurnAdmission(turn, causalKey, domain, before, after, readSucceeded, memberTurn) {
+    if (!readSucceeded) return turn ? 'expired' : 'held'
+    const phase = { inProgress: 'running', completed: 'completed', interrupted: 'stopped', failed: 'stopped' }[turn?.status]
+    if (memberTurn !== undefined && memberTurn !== codexDiagnosticTurnKind(turn)) return 'held'
+    if (!phase || !causalKey || after?.causalKey !== causalKey || after.causalDomain !== domain || after.phase !== phase) return 'held'
+    return before?.causalKey === after.causalKey && before.causalDomain === after.causalDomain
+      && before.phase === after.phase && before.phaseRevision === after.phaseRevision ? 'duplicate' : 'admitted'
+  }
+
   function codexOrderedTurnPair(previous, incoming, page, observation) {
     const previousId = turnOrderShape(previous).causalKey
     const incomingId = turnOrderShape(incoming).causalKey
@@ -331,6 +344,8 @@ function createCodexInventoryTurnFields(dependencies = {}) {
   return {
     revision: CODEX_INVENTORY_TURN_FIELDS_REVISION,
     compareInventoryTurns,
+    codexDiagnosticTurnKind,
+    codexTargetedTurnAdmission,
     codexOrderedTurnPair,
     codexExactEmptyTurnPage,
     codexAlignCompletedTurnStart,

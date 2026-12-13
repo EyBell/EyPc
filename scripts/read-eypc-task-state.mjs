@@ -1467,12 +1467,17 @@ function projectSampleMember(member) {
   if (!memberRef && !taskRef) return null
   const statusRequestedAt = positiveClock(member.statusRequestedAt)
   const statusReceivedAt = positiveClock(member.statusReceivedAt)
+  const decisionAt = positiveClock(member.decisionAt)
+  const packageRevision = positiveClock(member.packageRevision)
   const paired = statusRequestedAt !== null && statusReceivedAt !== null && statusReceivedAt >= statusRequestedAt
   return {
     ...(memberRef ? { memberRef } : {}),
     ...(taskRef ? { taskRef } : {}),
     ...(REF.test(member.turnRef) ? { turnRef: member.turnRef } : {}),
     ...(paired ? { statusRequestedAt, statusReceivedAt } : {}),
+    ...(['admitted', 'held', 'expired', 'duplicate'].includes(member.admission) ? { admission: member.admission } : {}),
+    ...(decisionAt !== null ? { decisionAt } : {}),
+    ...(packageRevision !== null ? { packageRevision } : {}),
     ...(CONNECTION_MODES.has(member.connectionMode) ? { connectionMode: member.connectionMode } : {})
   }
 }
@@ -1484,7 +1489,7 @@ function targetedSamples(inventory) {
   return raw.filter((sample) => sample?.segment === 'targeted' || sample?.segment === 'targeted-dispatch')
 }
 
-const LIVE_REASONS = new Set(['stream-evidence', 'rollout-evidence'])
+const LIVE_REASONS = new Set(['stream-evidence', 'rollout-evidence', 'rollout-observation'])
 
 function hotEvidenceSamples(inventory) {
   const value = inventory?.hotUpdateEvidence
@@ -1504,10 +1509,13 @@ function modeEvidenceCounts(sample, member, packageEvent, expected) {
   if (publishedAt === null) return false
   const expectAt = expected.expectAt
   if (LIVE_REASONS.has(sample?.reason)) {
+    if (sample.reason === 'rollout-observation' && (member?.admission !== 'admitted'
+      || member.packageRevision !== packageEvent.package.packageRevision)) return false
     const emittedAt = positiveClock(sample.emittedAt)
     const sourceMode = sample.reason === 'stream-evidence' ? 'normal' : 'disconnected'
     return member?.connectionMode === sourceMode && emittedAt !== null && emittedAt >= expectAt && emittedAt <= publishedAt
   }
+  if (Object.hasOwn(member, 'admission') && member.packageRevision !== packageEvent.package.packageRevision) return false
   const receivedAt = positiveClock(member?.statusReceivedAt)
   if (receivedAt !== null) return receivedAt >= expectAt && receivedAt <= publishedAt
   const revision = Number.isSafeInteger(sample?.packageRevision) && sample.packageRevision >= 0 ? sample.packageRevision : null
@@ -1588,7 +1596,8 @@ function segmentProof(events, host, expected, packageEvent = null) {
       const member = projectSampleMember(raw)
       if (!member || !bound.members.some((item) => sameMember(member, item))) continue
       if (expected.requestRef && (raw.requestRef !== expected.requestRef || raw.requestEdge !== requestEdge(expected))) continue
-      if (wantsMode && (!packageEvent || modeEvidenceCounts(sample, raw, packageEvent, expected) && connectionSinceCounts(raw, expected, packageEvent))) {
+      const admitted = !Object.hasOwn(raw, 'admission') || raw.admission === 'admitted'
+      if (wantsMode && admitted && (!packageEvent || modeEvidenceCounts(sample, raw, packageEvent, expected) && connectionSinceCounts(raw, expected, packageEvent))) {
         mode = preferProof(mode, member.connectionMode === undefined ? 'unverified' : member.connectionMode === expected.connectionMode ? 'match' : 'mismatch')
       }
       if (wantsClock && !live) clocks = preferProof(clocks, clockProof(member, expected))

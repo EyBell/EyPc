@@ -211,14 +211,21 @@ const BUDGET = Object.freeze({
   // durable Question items. Parsing and instance tracking stay in their owners.
   // The continuity follow-up moves shared tail sampling and cache into
   // native-state-paths.cjs and assembles Question evidence in desktop-request-projection.cjs.
-  lines: 19367,
+  // 2026-12-07: wire the verified root Turn and terminal decisions into the
+  // existing watcher, targeted read, and V7 observation receipts.
+  // 2026-12-13: +50 lines for the per-member registry checks, bounded
+  // requeue and disconnected discovery. Project comparisons live in
+  // inventory-thread-topology.cjs. No new top-level state or functions.
+  // 2026-12-13: +14 lines to verify attached user conversations and
+  // pair their first persisted start with the matching targeted read.
+  lines: 19662,
   // Top-level `function` declarations whose name contains `odex` (case-sensitive
   // infix match, not a prefix: same-domain functions are commonly named by verb
   // first -- `activateCodexFloat`, `installCodexFloatIpc` -- and a prefix filter
   // silently undercounts them by more than half.
   // 2026-09-03: +2 for setCodexhostPath / clearCodexhostPath (manual codexhost location).
   // 2026-09-08 (RAW-218): +1 for codexNativeConnectorLiveTurn.
-  codexFunctions: 360,
+  codexFunctions: 364,
   // Module-level mutable state: top-level `let`/`var` plus top-level `const`
   // bindings holding a fresh `Map`/`Set`. These are the bindings a closure
   // rewrite has to either move or inject, so they measure coupling rather than
@@ -229,7 +236,7 @@ const BUDGET = Object.freeze({
   // provider order, inventory disposer.
   // 2026-10-02: +1 for codexChatgptProjectIndex.
   // One cached continue executor; per-target locks remain module-owned.
-  mutableBindings: 208
+  mutableBindings: 209
 })
 
 const root = resolve(import.meta.dirname, '..')

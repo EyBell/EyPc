@@ -7,7 +7,7 @@ const SYNC_STAGES = new Set([
 ])
 const SYNC_OUTCOMES = new Set([
   'snapshot', 'patches', 'held', 'admitted', 'replayed', 'queued', 'requested',
-  'targeted', 'discarded', 'expired', 'unavailable', 'started', 'completed',
+  'targeted', 'discarded', 'expired', 'duplicate', 'unavailable', 'started', 'completed',
   'unread', 'read', 'published'
 ])
 const SYNC_PHASES = new Set([
@@ -23,6 +23,15 @@ const OWNER_RESOLUTION_REASONS = new Set([
   'queue-deadline', 'response-deadline', 'background-backoff', 'connection-changed', 'target-changed',
   'stream-current', 'superseded', 'send-unavailable', 'owner-unavailable', 'invalid-response'
 ])
+const TARGETED_READ_REASONS = new Set([
+  'queue-deadline', 'registry-unavailable', 'registry-drift',
+  'rollout-unavailable', 'member-changed', 'turn-superseded', 'send-unavailable',
+  'read-unavailable', 'project-unverified'
+])
+
+function codexTargetedReadReason(reason) {
+  return TARGETED_READ_REASONS.has(reason) ? reason : ''
+}
 const STREAM_PARTIAL_REASONS = new Set([
   'request-unsupported', 'runtime-flag-unsupported', 'request-and-runtime-unsupported'
 ])
@@ -66,7 +75,8 @@ function createCodexRuntimeDiagnostics(dependencies) {
     const admissionReason = codexDesktopAdmissionReason(stage, details.reason)
     const allowedReasons = stage === 'owner-resolved' ? OWNER_RESOLUTION_REASONS
       : stage === 'side-terminal-read' ? SIDE_TERMINAL_REASONS : null
-    const reason = admissionReason || (allowedReasons?.has(details.reason) ? details.reason : '')
+    const reason = targetedRead ? codexTargetedReadReason(details.reason)
+      : admissionReason || (allowedReasons?.has(details.reason) ? details.reason : '')
     const ownerStage = stage.startsWith('owner-')
     const priority = ownerStage && ['targeted', 'background'].includes(details.priority) ? details.priority : ''
     let target = syncTargets.get(taskRef)
@@ -351,4 +361,4 @@ function createCodexRuntimeDiagnostics(dependencies) {
     } }
 }
 
-module.exports = { createCodexRuntimeDiagnostics, codexDesktopAdmissionReason }
+module.exports = { createCodexRuntimeDiagnostics, codexDesktopAdmissionReason, codexTargetedReadReason }
