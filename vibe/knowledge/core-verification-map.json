@@ -120,7 +120,8 @@
         "scripts/utools-preload-assets.mjs",
         "scripts/utools-runtime-identity.mjs",
         "scripts/utools-runtime-identity.d.mts",
-        "tests/platform/runtimeIdentity.test.ts"
+        "tests/platform/runtimeIdentity.test.ts",
+        "tests/domain/companionPresentation.test.ts"
       ],
       "checks": [
         "core",
@@ -133,7 +134,8 @@
         "entry-budget",
         "working-mirrors",
         "runtime-identity",
-        "identity-canaries"
+        "identity-canaries",
+        "companion-presentation"
       ],
       "boundary": "离线证据归约、主/成员、归档与原生未读；不覆盖真实宿主时序、像素或所有Bridge场景。"
     },
@@ -185,7 +187,8 @@
         "tests/platform/codexRolloutDecisionCache.test.ts",
         "tests/platform/providerEvidenceAdapterV7.test.ts",
         "tests/platform/codexSubagentDiscovery.test.ts",
-        "tests/scripts/providerContractDrift.test.ts"
+        "tests/scripts/providerContractDrift.test.ts",
+        "tests/platform/orcaWake.test.ts"
       ],
       "checks": [
         "core",
@@ -203,7 +206,8 @@
         "mirrors",
         "working-mirrors",
         "runtime-identity",
-        "identity-canaries"
+        "identity-canaries",
+        "orca-wake"
       ],
       "boundary": "四来源共用接纳与生命周期；现有Bridge全文件3项历史失败仍另列，不以本门禁覆盖声明替代。 Orca成功信封缺数组/错误类型必须返回schema-mismatch，合法空数组仍ready。"
     },
@@ -225,14 +229,20 @@
         "tests/domain/recordListSelection.test.ts",
         "tests/runtime/commandCatalog.test.ts",
         "tests/runtime/keybinding.test.ts",
-        "tests/runtime/keybindingIndex.test.ts"
+        "tests/runtime/keybindingIndex.test.ts",
+        "src/domain/shortcuts.ts",
+        "src/runtime/keyboardEvent.ts",
+        "src/ui/contextMenuKeyboard.ts",
+        "tests/runtime/keyboardEvent.test.ts",
+        "tests/ui/contextMenuKeyboard.test.ts"
       ],
       "checks": [
         "interaction",
         "keybindings",
         "types",
         "runtime-identity",
-        "identity-canaries"
+        "identity-canaries",
+        "keyboard-input"
       ],
       "boundary": "命令身份、选择与快捷键纯逻辑；不代表真实焦点与系统热键。"
     },
@@ -403,11 +413,14 @@
         "src/domain/companionQuota.ts",
         "src/styles/float.css",
         "tests/ui/codexCompanion.test.ts",
-        "tests/ui/operationTooltip.test.ts"
+        "tests/ui/operationTooltip.test.ts",
+        "src/domain/magpieQuota.ts",
+        "tests/domain/magpieQuota.test.ts"
       ],
       "checks": [
         "float-card-presentation",
-        "operation-tooltip"
+        "operation-tooltip",
+        "magpie-quota"
       ],
       "boundary": "展开卡额度与分组展示、页签搜索与拖拽、悬停和聚焦提示。实际 uTools 尺寸和交互由手测验收。"
     },
@@ -445,6 +458,72 @@
         "task-state-readback"
       ],
       "boundary": "只读 CLI 对匿名任务包、来源健康和回放判据的离线核对；不证明真实宿主时延、像素或已加载插件。"
+    },
+    {
+      "id": "companion-runtime",
+      "sources": [
+        "source-only:vibe/knowledge/ARCHITECTURE.md#Verification"
+      ],
+      "paths": [
+        "tests/platform/codexActionRuntime.test.ts",
+        "tests/runtime/action.test.ts",
+        "tests/runtime/claudeCompanionController.test.ts",
+        "tests/runtime/codexController.test.ts"
+      ],
+      "checks": [
+        "companion-runtime",
+        "types"
+      ],
+      "boundary": "运行时动作、Codex/Claude 控制器和任务同步回调的离线行为；不证明真实宿主进程或跨应用可见性。"
+    },
+    {
+      "id": "resource-performance",
+      "sources": [
+        "source-only:vibe/knowledge/ARCHITECTURE.md#Verification"
+      ],
+      "paths": [
+        "scripts/bench-codex-sync-cost.mjs",
+        "scripts/bench-task-kernel-noop.mjs",
+        "tests/platform/codexCpuHotPaths.test.ts"
+      ],
+      "checks": [
+        "resource-performance",
+        "types"
+      ],
+      "boundary": "任务同步热路径的离线等价性与性能回归用例；基准脚本使用合成数据，不代表真实运行负载。"
+    },
+    {
+      "id": "ui-shell",
+      "sources": [
+        "source-only:vibe/knowledge/ARCHITECTURE.md#Verification"
+      ],
+      "paths": [
+        "src/ActionApp.vue",
+        "src/App.vue",
+        "src/components/CodexCardColorDialog.vue",
+        "src/components/CodexWaterBall.vue",
+        "src/components/FavoriteTree.vue",
+        "src/components/FocusScope.vue",
+        "src/pages/FavoritesPage.vue",
+        "src/pages/PortsPage.vue",
+        "src/pages/QuickFavoritesPage.vue",
+        "src/pages/SettingsPage.vue",
+        "src/pages/WindowsPage.vue",
+        "tests/ui/actionRunner.test.ts",
+        "tests/ui/commandHints.test.ts",
+        "tests/ui/contextMenuKeyboard.test.ts",
+        "tests/ui/dialogShell.test.ts",
+        "tests/ui/favoritesBehavior.test.ts",
+        "tests/ui/mainQuickJump.test.ts",
+        "tests/ui/portGroupContextMenu.test.ts",
+        "tests/ui/settingsLayout.test.ts",
+        "tests/ui/windowsDiagnostics.test.ts"
+      ],
+      "checks": [
+        "ui-shell",
+        "types"
+      ],
+      "boundary": "主窗口、动作窗口、设置和收藏等界面的键盘消费与状态呈现；不证明真实 uTools 焦点、像素或系统热键。"
     }
   ],
   "checks": [
@@ -892,6 +971,66 @@
       "kind": "vitest",
       "files": [
         "tests/scripts/readEypcTaskState.test.ts"
+      ]
+    },
+    {
+      "id": "keyboard-input",
+      "kind": "vitest",
+      "files": [
+        "tests/runtime/keyboardEvent.test.ts"
+      ]
+    },
+    {
+      "id": "companion-presentation",
+      "kind": "vitest",
+      "files": [
+        "tests/domain/companionPresentation.test.ts"
+      ]
+    },
+    {
+      "id": "magpie-quota",
+      "kind": "vitest",
+      "files": [
+        "tests/domain/magpieQuota.test.ts"
+      ]
+    },
+    {
+      "id": "companion-runtime",
+      "kind": "vitest",
+      "files": [
+        "tests/platform/codexActionRuntime.test.ts",
+        "tests/runtime/action.test.ts",
+        "tests/runtime/claudeCompanionController.test.ts",
+        "tests/runtime/codexController.test.ts"
+      ]
+    },
+    {
+      "id": "orca-wake",
+      "kind": "vitest",
+      "files": [
+        "tests/platform/orcaWake.test.ts"
+      ]
+    },
+    {
+      "id": "resource-performance",
+      "kind": "vitest",
+      "files": [
+        "tests/platform/codexCpuHotPaths.test.ts"
+      ]
+    },
+    {
+      "id": "ui-shell",
+      "kind": "vitest",
+      "files": [
+        "tests/ui/actionRunner.test.ts",
+        "tests/ui/commandHints.test.ts",
+        "tests/ui/contextMenuKeyboard.test.ts",
+        "tests/ui/dialogShell.test.ts",
+        "tests/ui/favoritesBehavior.test.ts",
+        "tests/ui/mainQuickJump.test.ts",
+        "tests/ui/portGroupContextMenu.test.ts",
+        "tests/ui/settingsLayout.test.ts",
+        "tests/ui/windowsDiagnostics.test.ts"
       ]
     }
   ]
