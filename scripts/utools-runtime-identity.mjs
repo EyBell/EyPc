@@ -62,6 +62,19 @@ export function formatEyPcBuildStamp(date = new Date()) {
   }).format(date)
 }
 
+export function readUtoolsPackageVersion(root) {
+  let manifest
+  try {
+    manifest = JSON.parse(readFileSync(resolve(root, 'public/plugin.json'), 'utf8'))
+  } catch (error) {
+    throw new Error(`cannot read uTools manifest version: ${error.message}`)
+  }
+  if (typeof manifest.version !== 'string' || manifest.version.trim() === '') {
+    throw new Error('public/plugin.json version must be a non-empty string')
+  }
+  return manifest.version
+}
+
 export function withArtifactMetadata(identity, options = {}) {
   const builtAt = options.builtAt ?? new Date()
   const packageVersion = options.packageVersion ?? ''

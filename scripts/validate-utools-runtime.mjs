@@ -340,6 +340,8 @@ assert(rendererJavaScript.includes(actualRuntimeIdentity.ackRevision), 'Renderer
 const pluginJson = readJson('plugin.json')
 const distPackageJson = readJson('package.json')
 assert(distPackageJson.type === 'commonjs', 'dist package.json type must be commonjs')
+assert(typeof pluginJson.version === 'string' && pluginJson.version.length > 0, 'plugin.json version must be a non-empty string')
+assert(actualRuntimeIdentity.packageVersion === pluginJson.version, 'runtime identity packageVersion must match plugin.json version')
 assertRelativeFile(pluginJson, 'main')
 assertRelativeFile(pluginJson, 'logo')
 assertRelativeFile(pluginJson, 'preload')

@@ -5,6 +5,7 @@ import { syncUtoolsPreloads } from './utools-preload-assets.mjs'
 import {
   buildUtoolsRuntimeIdentity,
   printEyPcBuildSummary,
+  readUtoolsPackageVersion,
   runtimeIdentityCommonJs,
   withArtifactMetadata
 } from './utools-runtime-identity.mjs'
@@ -17,7 +18,9 @@ const distPlugin = resolve(distDir, 'plugin.json')
 const distPackageJson = resolve(distDir, 'package.json')
 const commonJsPackageScope = `${JSON.stringify({ type: 'commonjs' }, null, 2)}\n`
 const developmentMode = process.argv.includes('--development')
-const packageVersion = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8')).version
+// The shipped uTools package version is owned by plugin.json. The repository
+// package.json version describes the build workspace and may differ.
+const packageVersion = readUtoolsPackageVersion(root)
 const runtimeIdentity = buildUtoolsRuntimeIdentity(root)
 const artifactIdentity = withArtifactMetadata(runtimeIdentity, { packageVersion })
 const runtimeIdentitySource = runtimeIdentityCommonJs(artifactIdentity)

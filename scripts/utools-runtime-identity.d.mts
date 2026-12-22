@@ -29,6 +29,7 @@ export const COMPANION_TASK_COMMAND_REVISION: UtoolsRuntimeIdentityV1['commandRe
 export const COMPANION_TASK_SUBSCRIBE_REVISION: UtoolsRuntimeIdentityV1['subscribeRevision']
 export const COMPANION_TASK_ACK_REVISION: UtoolsRuntimeIdentityV1['ackRevision']
 export function formatEyPcBuildStamp(date?: Date): string
+export function readUtoolsPackageVersion(root: string): string
 export function withArtifactMetadata(
   identity: UtoolsRuntimeIdentityV1,
   options?: { builtAt?: Date; packageVersion?: string }

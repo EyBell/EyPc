@@ -16,6 +16,8 @@
     "sync:preloads": "npm run generate:contracts && node scripts/sync-utools-preloads.mjs",
     "verify": "npm run verify:changed",
     "validate:utools": "node scripts/validate-utools-runtime.mjs",
+    "package:utools": "node scripts/package-utools-asar.mjs",
+    "verify:utools-asar": "node scripts/package-utools-asar.mjs --verify",
     "validate:codex-environment": "node scripts/validate-codex-environment.mjs",
     "validate:mirrors": "node scripts/validate-committed-preload-mirrors.mjs",
     "validate:entry-budget": "node scripts/validate-preload-entry-budget.mjs",

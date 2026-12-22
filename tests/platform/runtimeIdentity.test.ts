@@ -1,10 +1,11 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, resolve } from 'node:path'
+import { createRequire } from 'node:module'
 import vm from 'node:vm'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { UTOOLS_PRELOAD_ASSETS, UTOOLS_PRELOAD_MODULE_ASSETS } from '../../scripts/utools-preload-assets.mjs'
-import { buildUtoolsRuntimeIdentity } from '../../scripts/utools-runtime-identity.mjs'
+import { buildUtoolsRuntimeIdentity, readUtoolsPackageVersion } from '../../scripts/utools-runtime-identity.mjs'
 import { getPlatform } from '../../src/platform/eypcPlatform'
 
 const expectation = {
@@ -18,6 +19,7 @@ const expectation = {
   subscribeRevision: __EYPC_COMPANION_TASK_SUBSCRIBE_REVISION__,
   ackRevision: __EYPC_COMPANION_TASK_ACK_REVISION__
 }
+const requireFromTest = createRequire(import.meta.url)
 
 function rawPlatform(overrides: Record<string, unknown> = {}) {
   return {
@@ -82,6 +84,13 @@ afterEach(() => {
 })
 
 describe('uTools runtime identity', () => {
+  it('uses the uTools manifest version as the shipped Runtime Identity package version', () => {
+    const manifest = JSON.parse(readFileSync(resolve(process.cwd(), 'public/plugin.json'), 'utf8')) as { version?: string }
+    const identity = requireFromTest(resolve(process.cwd(), 'public/runtime-identity.cjs')) as { packageVersion?: string }
+    expect(readUtoolsPackageVersion(process.cwd())).toBe(manifest.version)
+    expect(identity.packageVersion).toBe(manifest.version)
+  })
+
   it('ignores OS metadata in source identity while retaining actual source changes', () => {
     const root = mkdtempSync(resolve(tmpdir(), 'eypc-runtime-identity-'))
     const write = (relativePath: string, content = relativePath) => {

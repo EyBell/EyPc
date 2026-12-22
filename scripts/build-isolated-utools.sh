@@ -10,6 +10,6 @@ ln -s "$root/node_modules" "$stage/node_modules"
 cd "$stage"
 npm run build
 node scripts/validate-requirements.mjs --write-current-truth
-pnpm dlx @electron/asar@4.3.1 pack "$stage/dist" "$stage/eypc.asar" --unpack '*.node'
+node scripts/package-utools-asar.mjs --output "$stage/eypc.asar"
 printf 'ARTIFACT %s/dist/plugin.json\n' "$stage"
 printf 'ASAR %s/eypc.asar\n' "$stage"
