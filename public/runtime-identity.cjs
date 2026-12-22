@@ -14,7 +14,7 @@ module.exports = Object.freeze({
   "subscribeRevision": "companion-task-subscribe-v1",
   "ackRevision": "companion-task-ack-v2",
   "artifactState": "artifact-ready",
-  "builtAt": "2026-12-22T07:20:48.745Z",
-  "builtAtLocal": "2026/12/22 15:20:48",
+  "builtAt": "2026-12-22T07:26:53.996Z",
+  "builtAtLocal": "2026/12/22 15:26:53",
   "packageVersion": "1.2.7"
 })

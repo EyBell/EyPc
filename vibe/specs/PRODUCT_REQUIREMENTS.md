@@ -22,7 +22,7 @@ Truth status: `single-owner / current-resolved / deterministic-freshness-gated`
 | 当前核心版本 | `EyPc V7`（`V7`） |
 | 当前统一运行合同 | `task-state-v12 / companion-provider-registry-v1 / companion-task-topology-v2 / companion-task-kernel-v7 / companion-task-snapshot-v7 / companion-task-command-v1 / companion-task-subscribe-v1 / companion-task-ack-v2` |
 | 当前构建产物 | `host-b2e8611bf3bbcbaaac00 / renderer-71955ca9ae25fabd3408` · `artifact-ready` |
-| 当前构建时间 | `2026/12/22 15:20:48`（`2026-12-22T07:20:48.745Z`） |
+| 当前构建时间 | `2026/12/22 15:26:53`（`2026-12-22T07:26:53.996Z`） |
 | 新鲜度合同 | `deterministic-current-inputs; mismatch-fails-validate-requirements` |
 
 <details>
@@ -65,8 +65,8 @@ Truth status: `single-owner / current-resolved / deterministic-freshness-gated`
     "host_asset": "host-b2e8611bf3bbcbaaac00",
     "renderer_asset": "renderer-71955ca9ae25fabd3408",
     "artifact_state": "artifact-ready",
-    "built_at": "2026-12-22T07:20:48.745Z",
-    "built_at_local": "2026/12/22 15:20:48",
+    "built_at": "2026-12-22T07:26:53.996Z",
+    "built_at_local": "2026/12/22 15:26:53",
     "package_version": "1.2.7"
   },
   "content_digests": {
@@ -75,7 +75,7 @@ Truth status: `single-owner / current-resolved / deterministic-freshness-gated`
     "source_anchor_catalog": "75c5993c90ec2d03f22beadfce4424c18d33f4f590ba75f33e4dffb6082a26cd",
     "product_body": "5c547b43de339a3d820d8441dbef259b57027e5389bcbbd3c61bcf0f16018dc1",
     "architecture": "78972ed49557a40955ddee7fac1fd690313555a0a1012bf8581a8833a81c7a27",
-    "runtime_contract": "73e0b8d5e41d919726bacd231044d99586c0fb2ada980657dab9f82002b298b2"
+    "runtime_contract": "c48516d78c10c68e10a7bae93a6af9f2cf63ade628b25966a91dd094fcc79e50"
   }
 }
 ```
