@@ -1,10 +1,28 @@
 export interface ShortcutEventLike {
   key: string
   code?: string
+  type?: string
+  defaultPrevented?: boolean
+  isComposing?: boolean
+  keyCode?: number
+  getModifierState?: (key: string) => boolean
   ctrlKey?: boolean
   metaKey?: boolean
   altKey?: boolean
   shiftKey?: boolean
+}
+
+// A physical code can survive an IME conversion or a dead key. Never use it to
+// turn composition input into an application shortcut.
+export function isComposingKey(event: ShortcutEventLike): boolean {
+  return Boolean(event.isComposing || event.keyCode === 229 || ['Dead', 'Process', 'Compose', 'Unidentified'].includes(event.key))
+}
+
+const NON_TERMINAL_KEY = /^(?:ctrl|ctl|control|meta|cmd|command|os|alt|option|opt|altgraph|shift|fn|fnlock|capslock|numlock|scrolllock|hyper|super|symbol|symbollock|dead|process|compose|unidentified)$/i
+
+export function isCompleteShortcutId(normalized: string): boolean {
+  const key = normalized.slice(normalized.lastIndexOf('+') + 1)
+  return Boolean(key && key !== '*' && !NON_TERMINAL_KEY.test(key))
 }
 
 const MODIFIER_ORDER = ['Ctrl', 'Alt', 'Shift'] as const
@@ -96,6 +114,15 @@ export function normalizeShortcutId(value: string): string {
 }
 
 export function shortcutFromEvent(event: ShortcutEventLike): string {
+  if ((event.type && event.type !== 'keydown') || event.defaultPrevented || isComposingKey(event)) return ''
+  if (!event.key || NON_TERMINAL_KEY.test(event.key)) return ''
+  // Cmd and Ctrl are aliases in the profile. Holding both is a different chord.
+  if (event.ctrlKey && event.metaKey) return ''
+  const codeKey = event.code?.match(/^Key([A-Z])$/)?.[1] || event.code?.match(/^Digit(\d)$/)?.[1]
+  // Some hosts also report AltGraph for ordinary Ctrl+Alt. Leave translated
+  // characters to the editor without losing Ctrl+Alt+K or Ctrl+Alt+Enter.
+  if (event.ctrlKey && event.getModifierState?.('AltGraph') && event.key.length === 1
+    && (!event.altKey || event.key.toUpperCase() !== codeKey)) return ''
   const parts: string[] = []
   if (event.ctrlKey || event.metaKey) parts.push('Ctrl')
   if (event.altKey) parts.push('Alt')
@@ -114,9 +141,9 @@ export function shortcutFromEvent(event: ShortcutEventLike): string {
     Delete: 'Delete',
     Backspace: 'Backspace'
   }
-  const codeKey = event.code?.match(/^Key([A-Z])$/)?.[1] || event.code?.match(/^Digit(\d)$/)?.[1]
   const key = keyMap[event.key] || codeKey || (event.key.length === 1 ? event.key.toUpperCase() : event.key)
-  return normalizeShortcutId([...parts, key].join('+'))
+  const shortcut = normalizeShortcutId([...parts, key].join('+'))
+  return isCompleteShortcutId(shortcut) ? shortcut : ''
 }
 
 export function formatShortcutLabel(value: string): string {

@@ -1128,9 +1128,9 @@ button.float-search-glyph { cursor: pointer; }
 }
 .float-counter.active { top: auto; right: 0; bottom: 23px; background: var(--codex-counter-active); }
 .float-counter.unread { top: auto; right: 0; bottom: 0; background: var(--codex-counter-unread); }
-.card-shell .float-counter.input { top: auto; bottom: -2px; left: -2px; }
-.card-shell .float-counter.active { top: auto; right: -2px; bottom: 21px; }
-.card-shell .float-counter.unread { top: auto; right: -2px; bottom: -2px; }
+.card-shell .float-counter.input { top: auto; bottom: 0; left: 0; }
+.card-shell .float-counter.active { top: auto; right: 0; bottom: 23px; }
+.card-shell .float-counter.unread { top: auto; right: 0; bottom: 0; }
 .float-counter:focus-visible { outline: 2px solid var(--codex-focus); outline-offset: 1px; }
 .float-expanded-card > .float-task-tabs { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 
@@ -1214,6 +1214,24 @@ button.float-search-glyph { cursor: pointer; }
   gap: 4px;
 }
 .task-title-line > .task-title-button { flex: 1 1 auto; width: auto; min-width: 0; }
+.task-pending-reply {
+  flex: none;
+  max-width: 4.5em;
+  overflow: hidden;
+  padding: 0 4px;
+  border: 1px solid color-mix(in srgb, var(--codex-warning) 58%, transparent);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--codex-warning) 14%, var(--codex-surface));
+  color: var(--codex-warning);
+  font-size: 9px;
+  font-weight: 750;
+  line-height: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@container (max-width: 330px) {
+  .task-pending-reply { padding-inline: 2px; font-size: 8px; line-height: 12px; }
+}
 .task-quick-index,
 .status-quick-index {
   z-index: 3;
@@ -1608,6 +1626,7 @@ button.float-search-glyph { cursor: pointer; }
   .float-project-provider-tabs button.active,
   .task-provider-marker,
   .project-provider-marker { border-color: CanvasText; color: CanvasText; forced-color-adjust: auto; }
+  .task-pending-reply { border-color: CanvasText; background: Canvas; color: CanvasText; forced-color-adjust: none; }
   .float-task-row.provider-codex,
   .float-task-row.provider-claude,
   .float-task-row.provider-cursor,

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { companionResetAccessibleText, type CompanionResetButton } from '../domain/companionPresentation'
 import { COMPANION_QUOTA_CATEGORY_CODES } from '../domain/companionQuota'
+import { consumeLocalShortcut } from '../runtime/keyboardEvent'
 
 defineProps<{ items: readonly CompanionResetButton[]; compact?: boolean }>()
 const emit = defineEmits<{ hint: [event: Event, text: string]; clear: []; refresh: []; activate: [] }>()
@@ -31,8 +32,7 @@ function hintText(item: CompanionResetButton) {
       @focus="emit('hint', $event, hintText(item))"
       @blur="emit('clear')"
       @click="emit('refresh')"
-      @keydown.enter.prevent="emit('refresh')"
-      @keydown.space.prevent="emit('refresh')"
+      @keydown="consumeLocalShortcut($event, 'Enter', 'Space') && emit('refresh')"
     >
       <b class="companion-reset-name">{{ item.label }}</b>
       <b v-if="compact" class="companion-reset-short-name" aria-hidden="true">{{ COMPANION_QUOTA_CATEGORY_CODES[item.category].toUpperCase() }}</b>

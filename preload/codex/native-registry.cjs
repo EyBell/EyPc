@@ -71,13 +71,13 @@ function createCodexNativeRegistry(dependencies = {}) {
 
   function codexNativeStringList(value, maximum = CODEX_NATIVE_MAX_ASSIGNMENTS, field = '') {
     if (!Array.isArray(value) || value.length > maximum) throw invalid(field)
-    const result = []
+    const result = new Set()
     for (const item of value) {
       const normalized = codexNativeString(item)
       if (!normalized) throw invalid(field)
-      if (!result.includes(normalized)) result.push(normalized)
+      result.add(normalized)
     }
-    return result
+    return [...result]
   }
 
   /**
@@ -156,7 +156,9 @@ function createCodexNativeRegistry(dependencies = {}) {
       assignments.set(threadId, projectId)
     }
     const nativeProjection = {
-      projects: projects.map((project) => ({ id: project.id, name: project.name, roots: [...project.roots].sort() })),
+      // The first root determines the default cwd. Reordering auxiliary roots
+      // changes neither the project key nor the binding used by a scan.
+      projects: projects.map(({ id, name, roots }) => ({ id, name, roots: [roots[0], ...roots.slice(1).sort()] })),
       projectOrder,
       pinnedProjectIds,
       selectedProjectId,
@@ -226,8 +228,7 @@ function createCodexNativeRegistry(dependencies = {}) {
       try { value[row.key] = JSON.parse(row.value) } catch { throw invalid(row.key) }
     }
     const text = JSON.stringify(value)
-    parseCodexNativeRegistryText(text, { includeThreadPins: false })
-    return text
+    return { text, registry: parseCodexNativeRegistryText(text, { includeThreadPins: false }) }
   }
 
   async function refreshSqliteProjectState(primary) {
@@ -243,19 +244,35 @@ function createCodexNativeRegistry(dependencies = {}) {
         projectRead = { signature: database.signature, operation }
       }
       const request = projectRead
-      let text
-      try { text = await request.operation } finally {
+      let snapshot
+      try { snapshot = await request.operation } finally {
         if (projectRead === request) projectRead = undefined
       }
       if (projectDatabase(primary)?.signature !== database.signature) continue
-      projectState = { ...database, text }
-      return text
+      projectState = { ...database, text: snapshot?.text ?? null, registry: snapshot?.registry }
+      return projectState.text
     }
     throw invalid('', 'Codex native project database changed during the read')
   }
 
   function cachedSqliteProjectState(primary) {
     return projectState && projectDatabase(primary)?.identity === projectState.identity ? projectState.text : null
+  }
+
+  function registryFromSnapshot(text, includeThreadPins) {
+    // Validation already built this exact projection. Preserve the original
+    // per-read ownership of collections, projects and their root arrays.
+    const cached = projectState?.text === text && projectState?.registry
+    if (!cached || includeThreadPins) return parseCodexNativeRegistryText(text, { includeThreadPins })
+    const projects = cached.projects.map(project => ({ ...project, roots: [...project.roots] }))
+    return {
+      ...cached,
+      projects,
+      projectById: new Map(projects.map(project => [project.id, project])),
+      assignments: new Map(cached.assignments),
+      projectlessThreadIds: new Set(cached.projectlessThreadIds),
+      pinnedThreadOrder: new Map(cached.pinnedThreadOrder)
+    }
   }
 
   function readCodexNativeRegistry(options = { includeThreadPins: false }) {
@@ -266,12 +283,12 @@ function createCodexNativeRegistry(dependencies = {}) {
         if (primary !== getPrimaryPath()) {
           throw codexError('inventory-superseded', 'Codex native project state changed during the read')
         }
-        return text ? parseCodexNativeRegistryText(text, { includeThreadPins })
+        return text ? registryFromSnapshot(text, includeThreadPins)
           : readCodexNativeRegistry({ includeThreadPins })
       })
     }
     const sqliteProjectState = cachedSqliteProjectState(primary)
-    if (sqliteProjectState) return parseCodexNativeRegistryText(sqliteProjectState, { includeThreadPins })
+    if (sqliteProjectState) return registryFromSnapshot(sqliteProjectState, includeThreadPins)
     let lastError = null
     for (const candidate of [primary, `${primary}.bak`]) {
       try {

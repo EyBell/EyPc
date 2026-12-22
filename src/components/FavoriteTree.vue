@@ -5,6 +5,7 @@ import { favoriteTreeMoveTarget } from '../domain/favorites'
 import type { FavoriteNode, FavoriteTreeNode } from '../domain/types'
 import type { FavoriteTreeDropPosition } from '../domain/favorites'
 import type { FavoriteDraft } from '../runtime/appRuntime'
+import { canUseShortcutFallback, consumeLocalShortcut } from '../runtime/keyboardEvent'
 import { quickJumpCommandTargetV7, useQuickJumpTargetV7 } from '../ui/quickJumpRegistry'
 
 const vQuickJumpTarget = useQuickJumpTargetV7()
@@ -151,8 +152,8 @@ function isRenaming(id: string) {
           aria-label="重命名收藏"
           @click.stop
           @input="emit('updateRename', ($event.target as HTMLInputElement).value)"
-          @keydown.enter.prevent.stop="emit('saveRename')"
-          @keydown.escape.prevent.stop="emit('cancelRename')"
+          @keydown.enter="consumeLocalShortcut($event, 'Enter') && emit('saveRename')"
+          @keydown.escape="canUseShortcutFallback($event) && consumeLocalShortcut($event, 'Escape') && emit('cancelRename')"
         />
         <span v-else>{{ row.node.name }}</span>
       </span>

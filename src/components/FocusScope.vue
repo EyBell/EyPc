@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { canUseShortcutFallback, consumeLocalShortcut } from '../runtime/keyboardEvent'
 
 const props = withDefaults(defineProps<{
   as?: string
@@ -22,12 +23,11 @@ function focusableItems(): HTMLElement[] {
 
 function trapFocus(event: KeyboardEvent): void {
   const items = focusableItems()
-  if (!items.length) return
+  if (!items.length || !consumeLocalShortcut(event, 'Tab', 'Shift+Tab')) return
   const current = items.indexOf(document.activeElement as HTMLElement)
   const next = event.shiftKey
     ? (current <= 0 ? items.length - 1 : current - 1)
     : (current < 0 || current === items.length - 1 ? 0 : current + 1)
-  event.preventDefault()
   items[next]?.focus()
 }
 
@@ -71,7 +71,7 @@ onBeforeUnmount(() => nextTick(() => {
     :is="props.as"
     ref="root"
     @keydown.tab="trapFocus"
-    @keydown.escape.prevent.stop="emit('escape')"
+    @keydown.escape="canUseShortcutFallback($event) && consumeLocalShortcut($event, 'Escape') && emit('escape')"
   >
     <slot />
   </component>

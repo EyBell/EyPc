@@ -758,7 +758,7 @@ describe('CompanionTaskKernel', () => {
 
     expect(kernelSource).toContain('function derivedCycleTier(task)')
     expect(kernelSource).toContain('function derivedDynamicGroup(task)')
-    expect(kernelSource).toContain('function buildViews(tasks)')
+    expect(kernelSource).toContain('function buildViews(tasks, counts)')
     expect(kernelSource).toMatch(/function reduceActivityCandidatesV7\(activity\b/)
     expect(kernelSource).toContain('const activityCandidate = reduceActivityCandidatesV7(activity,')
     expect(kernelSource).not.toContain('function reduceCodexTaskEvidenceV4(')
@@ -776,7 +776,7 @@ describe('CompanionTaskKernel', () => {
     expect(controllerSource).not.toContain('cycleOrderedTasks')
     expect(controllerSource).not.toContain('runDirectTaskCommand')
     expect(floatSource).toContain('const statusGroups = dynamicStatus.value.groups')
-    const floatSelectors = [...floatSource.matchAll(/\b(cycleTier|dynamicGroup|cycleKeys)\s*:\s*([^,}]+)/g)]
+    const floatSelectors = [...floatSource.matchAll(/(?<![.\w])(cycleTier|dynamicGroup|cycleKeys)\s*:\s*([^,}]+)/g)]
     expect(floatSelectors.map(([, field, value]) => [field, value.trim()])).toEqual([['dynamicGroup', 'group.key']])
     expect(hostSource).not.toContain('function companionCycleTier(')
     expect(hostSource).not.toContain('function companionDynamicGroup(')
@@ -5696,10 +5696,13 @@ describe('shortcut opens clear a completion only after read is confirmed', () =>
     key: `${provider}-shortcut`, provider, kind: kinds[provider], actionAlias: `${provider}-shortcut`,
     phase: 'completed', unread: true, terminalAt: 100, turnStartedAt: 50, ...overrides
   })
-  function setup(open: (target?: any) => Promise<any> = async () => ({ outcome: 'dispatched' })) {
+  function setup(open: (target?: any, request?: any) => Promise<any> = async () => ({ outcome: 'dispatched' })) {
     const preflight = vi.fn()
     const kernel = createCompanionTaskKernel({
       adapters: Object.fromEntries(Object.keys(providers).map(provider => [provider, { open }])),
+      captureOrcaShortcutCompletion: (paneKey: string) => ({
+        paneKey, stateStartedAt: 50, completionId: 'orca-confirmed-turn'
+      }),
       preflight, initialConfiguration: { enabled: true, providers }
     })
     const lease = kernel.attach({ enabled: true, providers }).lease
@@ -5723,15 +5726,39 @@ describe('shortcut opens clear a completion only after read is confirmed', () =>
   })
 
   it.each(Object.keys(providers))('clears only the confirmed %s completion without rereading providers', async provider => {
-    const { kernel, publish, preflight } = setup(async () => nativeOpened(true))
-    publish([row(provider), row(provider, { key: 'other', actionAlias: 'other' })])
+    const commit = vi.fn(() => true)
+    const { kernel, publish, preflight } = setup(async (_target, request) => {
+      if (provider === 'orca' && request?.shortcutCompletion?.completionId === 'orca-confirmed-turn') {
+        request.onShortcutView(commit)
+      }
+      return nativeOpened(true)
+    })
+    publish([row(provider, provider === 'orca' ? { causalKey: 'orca-confirmed-turn' } : {}), row(provider, { key: 'other', actionAlias: 'other' })])
     await Promise.resolve()
     const readsBeforeOpen = preflight.mock.calls.length
     const result = await kernel.dispatch({ action: 'open', key: `${provider}-shortcut`, source: 'global-shortcut' })
     expect(result).toMatchObject({ outcome: 'opened', confirmsRead: true })
+    expect(commit).toHaveBeenCalledTimes(provider === 'orca' ? 1 : 0)
     expect(kernel.getLatest().tasks.find((task: any) => task.key === `${provider}-shortcut`)).toMatchObject({ phase: 'completed', unread: false })
     expect(kernel.getLatest().tasks.find((task: any) => task.key === 'other').unread).toBe(true)
     expect(preflight).toHaveBeenCalledTimes(readsBeforeOpen)
+    kernel.close()
+  })
+
+  it.each(['missing-identity', 'no-foreground', 'stale-before-commit'])('keeps Orca unread despite a native handoff with %s', async mode => {
+    const commit = vi.fn(() => false)
+    const { kernel, publish, preflight } = setup(async (_target, request) => {
+      if (request?.shortcutCompletion && mode !== 'no-foreground') request.onShortcutView(commit)
+      return nativeOpened(true)
+    })
+    publish([row('orca', mode === 'missing-identity' ? {} : { causalKey: 'orca-confirmed-turn' })])
+    await Promise.resolve()
+    const reads = preflight.mock.calls.length
+    const result = await kernel.dispatch({ action: 'open', key: 'orca-shortcut', source: 'global-shortcut' })
+    expect(result).toMatchObject({ outcome: 'opened', confirmsRead: true })
+    expect(commit).toHaveBeenCalledTimes(mode === 'stale-before-commit' ? 1 : 0)
+    expect(kernel.getLatest().tasks[0]).toMatchObject({ phase: 'completed', unread: true })
+    expect(preflight).toHaveBeenCalledTimes(reads)
     kernel.close()
   })
 
@@ -6880,6 +6907,147 @@ describe('dynamic window default one week', () => {
     kernel.configure({ lease, enabled: true, providers: { codex: true, claude: false }, dynamicTaskWindowHours: 72 })
     expect(records.filter(e => e.event === 'root-state-resolution').at(-1).details.dynamicWindowHours).toBe(72)
     kernel.close()
+  })
+})
+
+describe('host no-op publication', () => {
+  const providers = codexOnlyProviders
+  const delta = (row: Record<string, any>, revision: number, generation: number) => {
+    const input = draft([row], revision, {
+      providers, sourceGenerations: { codex: generation },
+      sourceLaneGenerations: { codex: { activity: generation, unread: generation } }
+    })
+    input.evidenceBatches.codex.nodes[0].metadata.partial = true
+    return input
+  }
+
+  it('retains per-member watermarks without regenerating cold diagnostic refs', () => {
+    const ref = vi.fn((_provider: string, key: string) => key)
+    const kernel = createCompanionTaskKernel({ initialConfiguration: { enabled: true, providers }, diagnosticTaskRef: ref })
+    try {
+      const hot = task()
+      const cold = task({ key: 'cold' })
+      const first = publishInitialHostSnapshot(kernel, [hot, cold])
+      const original = kernel.getCodexDiagnosticMembers(first)
+      ref.mockClear()
+      const advanced = kernel.publishEvidence(delta(hot, 2, 12))
+      const replay = kernel.publishEvidence(delta(hot, 3, 12))
+      for (const pkg of [advanced, replay]) {
+        expect(pkg.packageRevision).toBe(first.packageRevision)
+        expect(pkg.publishedAt).toBe(first.publishedAt)
+        expect(pkg.tasks).toBe(first.tasks)
+        expect(pkg.views).toBe(first.views)
+        expect(pkg.sourceGenerations.codex).toBe(12)
+        expect(pkg.sourceLaneGenerations.codex).toMatchObject({ membership: 1, activity: 12, unread: 12 })
+        expect(pkg.providerHealth.codex.generation).toBe(12)
+        expect(kernel.getCodexDiagnosticMembers(pkg)).toBe(original)
+      }
+      expect(ref).not.toHaveBeenCalledWith('codex', cold.key)
+      const completed = { phase: 'completed', phaseRevision: 200, terminalAt: 200, unread: true }
+      expect(kernel.publishEvidence(delta(task(completed), 3, 20))).toBe(replay)
+      const stale = kernel.publishEvidence(delta(task(completed), 4, 10))
+      expect(stale.packageRevision).toBe(first.packageRevision)
+      expect(kernel.getActivityCheckpoint(hot.key).phase).toBe('running')
+      // A lane which is stale for the hot member is still new for the other one.
+      const other = kernel.publishEvidence(delta({ ...cold, ...completed }, 5, 10))
+      expect(other.packageRevision).toBe(first.packageRevision + 1)
+      expect(other.tasks.find((row: any) => row.key === cold.key)).toMatchObject({ phase: 'completed', unread: true })
+      expect(other.tasks.find((row: any) => row.key === hot.key)).toMatchObject({ phase: 'running', unread: false })
+      const fresh = kernel.publishEvidence(delta(task(completed), 6, 13))
+      expect(fresh.views.counts.unread).toBe(2)
+      expect(original.get(hot.key)[0].phase).toBe('running')
+      expect(kernel.getCodexDiagnosticMembers(fresh).get(hot.key)[0].phase).toBe('completed')
+    } finally { kernel.close() }
+  })
+
+  it('publishes the first turn identity and handles request-only deltas on a cached member', () => {
+    const kernel = createCompanionTaskKernel({ initialConfiguration: { enabled: true, providers },
+      diagnosticTaskRef: (_provider: string, key: string) => key })
+    try {
+      const first = publishInitialHostSnapshot(kernel, [task()])
+      const identified = kernel.publishEvidence(delta(task({ causalKey: 'turn-a' }), 2, 2))
+      expect(identified.tasks).toBe(first.tasks)
+      expect(identified.packageRevision).toBe(first.packageRevision + 1)
+      const row = (pkg: any) => kernel.getCodexDiagnosticMembers(pkg).get('codex-a')[0]
+      expect(row(first).turnRef).toBe('')
+      expect(row(identified).turnRef).toBe('turn:turn-a')
+      const send = (revision: number, request: Record<string, any>) =>
+        kernel.publishEvidence(draft([], revision, { providers, interactions: [request] }))
+      const opened = interaction({ sequence: 101 })
+      const waiting = send(3, opened)
+      expect(waiting.tasks[0].phase).toBe('waiting-input')
+      expect(row(waiting).openRequestRefs).toEqual([opened.interactionRef])
+      const resolved = send(4, interaction({ state: 'resolved', sequence: 102 }))
+      expect(resolved.tasks[0].phase).toBe('running')
+      expect(row(resolved).openRequestRefs).toEqual([])
+      expect(send(5, opened).packageRevision).toBe(resolved.packageRevision)
+      expect(row(waiting).openRequestRefs).toEqual([opened.interactionRef])
+    } finally { kernel.close() }
+  })
+
+  it('tracks child request identity and coverage even when the waiting root is unchanged', () => {
+    const kernel = createCompanionTaskKernel({ initialConfiguration: { enabled: true, providers } })
+    try {
+      const family = 'codex:family'
+      const root = task({ family, phase: 'completed' })
+      const child = task({ key: 'side', kind: 'topology-child', family, role: 'child', phase: 'completed' })
+      const relations = [{ childKey: child.key, parentKey: root.key, provider: 'codex', family,
+        relation: 'side-thread', authority: 'fixture', exact: true, generation: 1 }]
+      const publish = (revision: number, ref: string, coverage: number, incomplete: boolean) =>
+        kernel.publishEvidence(draft([...(revision === 1 ? [root] : []),
+          { ...child, requestCoverageRevision: coverage, requestCoverageIncomplete: incomplete }
+        ], revision, { providers, relations: revision === 1 ? relations : [],
+          interactions: [interaction({ taskKey: child.key, branchRef: 'child', interactionRef: ref })] }))
+      const refs = (pkg: any) => kernel.getCodexDiagnosticMembers(pkg).get(root.key)
+        .find((member: any) => !member.root).openRequestRefs
+      const a = 'a'.repeat(32)
+      const b = 'b'.repeat(32)
+      const first = publish(1, a, 10, false)
+      expect(first.tasks).toMatchObject([{ phase: 'waiting-input', topology: { memberCount: 2 } }])
+      const same = publish(2, a, 11, false)
+      expect(same.packageRevision).toBe(first.packageRevision)
+      const hidden = publish(3, a, 12, true)
+      expect(hidden.packageRevision).toBe(first.packageRevision + 1)
+      expect(refs(hidden)).toBeUndefined()
+      const swapped = publish(4, b, 12, true)
+      expect(swapped.packageRevision).toBe(hidden.packageRevision + 1)
+      expect(swapped.tasks).toBe(first.tasks)
+      expect(refs(swapped)).toBeUndefined()
+      const late = publish(5, b, 11, false)
+      expect(late.packageRevision).toBe(swapped.packageRevision)
+      const restored = publish(6, b, 13, false)
+      expect(restored.packageRevision).toBe(swapped.packageRevision + 1)
+      expect(refs(restored)).toEqual([b])
+      expect(refs(first)).toEqual([a])
+      expect(refs(hidden)).toBeUndefined()
+    } finally { kernel.close() }
+  })
+
+  it('rechecks health and the visibility deadline on repeated evidence before the timer fires', () => {
+    let clock = 1_000
+    const kernel = createCompanionTaskKernel({ now: () => clock, setTimeout: () => null,
+      initialConfiguration: { enabled: true, providers, dynamicTaskWindowHours: 1 } })
+    try {
+      const first = publishInitialHostSnapshot(kernel, [task()])
+      const publish = (revision: number, errorCode: string) => {
+        const input = delta(task(), revision, 2)
+        input.providerHealth.codex = { status: 'degraded', generation: 2, errorCode }
+        return kernel.publishEvidence(input)
+      }
+      const degraded = publish(2, 'offline')
+      expect(degraded.packageRevision).toBe(first.packageRevision + 1)
+      const changed = publish(3, 'timeout')
+      expect(changed.packageRevision).toBe(degraded.packageRevision + 1)
+      expect(changed.providerHealth.codex.errorCode).toBe('timeout')
+      clock = 3_600_099
+      expect(publish(4, 'timeout').packageRevision).toBe(changed.packageRevision)
+      clock++
+      const expired = publish(5, 'timeout')
+      expect(expired.packageRevision).toBe(changed.packageRevision + 1)
+      expect(expired.views.groups.active).toEqual([])
+      expect(expired.tasks[0].dynamicEligible).toBe(false)
+      expect(kernel.diagnostics().nextVisibilityTransitionAt).toBe(0)
+    } finally { kernel.close() }
   })
 })
 

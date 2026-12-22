@@ -9,7 +9,7 @@ Tool: codex
 - 现场反馈为重载后水球只能在屏幕下半区移动。实载为 V7 `host-5896dadcccb944fd7d7e`，诊断记录确认拖动到达、原生移动和落点保存，未记录逐帧坐标。
 - 在桥接层模拟 macOS 限制原生窗口上沿。旧逻辑按原生窗实际位移更新水球，透明预留窗到菜单栏下沿后，水球仍保留原来的窗内偏移。目标纵坐标为 90 时，旧实现把水球停在 298、卡片停在 310。预留窗起始已贴上沿的用例也复现无法上移。[Electron 窗口原生边界](https://www.electronjs.org/docs/latest/api/browser-window/#wingetbounds)
 - 紧凑水球和卡片现在按剩余指针位移更新窗内位置，以原生窗上沿为界。仅窗内位置移动时也保存自由落点。回归覆盖水球、卡片、原生窗位置不变时保存落点，以及窗口重建后恢复并原位展开收起。旧实现三例均失败，修复后四个定向测试文件共 93 项通过。[L-拖动逻辑](../../../../preload/codex/float-bridge.cjs#L2091) · [L-回归用例](../../../../tests/platform/codexFloatWindowBridge.test.ts#L1218) · [L-自由落点要求](../../requirements/codex-raw-223.md)
-- 北京时间 2026-12-10 10:31:30.585，主检出组合构建通过，实包为 V7 `host-14ab36a4dc5b4e0e2902` / `renderer-b8610381b51801ed1ede`。该组合含并行改动，不是本次只提交拖动修复的出站树。108 组预加载源码、公共镜像和制品一致，构建输入摘要及成功回执匹配。10:37:54.359 握手实载与该组合包 match，用户确认可以拖动。松手停留、重载恢复和原位展开没有逐项现场回执，这三项已由自动回归覆盖。[L-实载核对](../../../rules/project-runtime.md#loaded-core-version-check)
+- 北京时间 10:31:30.585，主检出组合包构建通过，版本为 V7 `host-14ab36a4dc5b4e0e2902` / `renderer-b8610381b51801ed1ede`，包含本检出的并行改动。108 组预加载源码、公共镜像和制品一致，构建输入摘要及成功回执匹配。10:37:54.359 握手确认 uTools 实载该版本，用户确认水球可正常拖动。松手保存、重载恢复和原位展开收起有自动回归证据，逐项现场回执待核。[L-当前构建](../../../../dist/plugin.json) · [L-实载核对](../../../rules/project-runtime.md#loaded-core-version-check)
 
 - 后续改动预留窗口、坐标、拖动、落点保存或展开方式时，按项目验收规则逐项验证上沿拖动、松手落点、重载恢复和原位展开收起。[L-上沿拖动验收](../../../rules/project-runtime.md#float-upper-edge-drag-acceptance)
 

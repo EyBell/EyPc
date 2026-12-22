@@ -108,6 +108,8 @@ export interface CompanionCanonicalTaskV4 {
   provider: CompanionProviderId
   kind: CompanionTaskKind
   phase: CompanionTaskPhase
+  /** Root-only. Meaningful for the row marker only when strictly true, provider is codex, and phase is running. */
+  pendingReply?: boolean
   cycleTier: CompanionTaskCycleTier
   dynamicGroup: CompanionTaskDynamicGroup
   actionAlias: string
@@ -343,6 +345,19 @@ export function emptyCompanionTaskPackage(
   }
 }
 
+
+/** Row marker for a non-blocking question that does not leave the running group. */
+export function companionTaskShowsPendingReply(task: {
+  pendingReply?: boolean
+  provider?: CompanionProviderId | null
+  phase?: string
+  companionPhase?: string
+} | null | undefined): boolean {
+  if (!task || task.pendingReply !== true) return false
+  if (task.provider !== 'codex') return false
+  return (task.companionPhase ?? task.phase) === 'running'
+}
+
 function projectedLegacyState(
   phase: CompanionTaskPhase,
   unread: boolean
@@ -458,6 +473,8 @@ function projectCanonicalCard(
   if (task.phase === 'waiting-input') next.activeFlags = ['waitingOnUserInput']
   else if (task.phase === 'waiting-approval') next.activeFlags = ['waitingOnApproval']
   else delete next.activeFlags
+  if (companionTaskShowsPendingReply(task)) next.pendingReply = true
+  else delete next.pendingReply
   if (isCompanionAttentionState(task.phase) && task.planImplementation) {
     next.planImplementationOnly = true
   } else delete next.planImplementationOnly
@@ -536,6 +553,11 @@ function projectCardsForProject(
   }
 }
 
+// Pinned tasks have their own rows. Keep full membership on the inventory project.
+function projectSectionCard(project: CodexProjectCard): CodexProjectCard {
+  return { ...project, tasks: project.tasks.filter((task) => !task.pinSource) }
+}
+
 function projectSection(
   section: CodexProjectSection,
   tasksByKey: ReadonlyMap<string, CodexTaskCard>,
@@ -544,10 +566,10 @@ function projectSection(
   const entries = section.entries.map((entry): CodexProjectEntry | null => {
     if (entry.kind === 'task') {
       const task = tasksByKey.get(entry.task.key)
-      return task && !task.isHidden ? { ...entry, task } : null
+      return task?.pinSource && !task.isHidden ? { ...entry, task, pinSource: task.pinSource } : null
     }
     const project = projectsByKey.get(entry.project.key)
-    return project ? { ...entry, project } : null
+    return project ? { ...entry, project: projectSectionCard(project) } : null
   }).filter((entry): entry is CodexProjectEntry => Boolean(entry))
   return { ...section, entries }
 }
@@ -610,7 +632,7 @@ function projectConversationSnapshot(
   ensureSection('pinned', 'Pinned').entries.push(...pinnedTasks.map((task) => ({ kind: 'task' as const, task, pinSource: task.pinSource === 'native' ? 'native' as const : 'local' as const })))
   for (const project of missingProjects) {
     ensureSection(project.kind === 'chats' ? 'chats' : 'projects', project.kind === 'chats' ? 'Chats' : 'Projects')
-      .entries.push({ kind: 'project', project })
+      .entries.push({ kind: 'project', project: projectSectionCard(project) })
   }
   return {
     ...conversations,

@@ -18,6 +18,7 @@ function loadPreload(dbPath: string, legacyArchive: unknown = null, legacySecret
   const sandbox = {
     window: {},
     console,
+    setTimeout, clearTimeout, setImmediate, clearImmediate, queueMicrotask,
     process: {
       platform: process.platform,
       env: { EYPC_MQTT_DB_PATH: dbPath },

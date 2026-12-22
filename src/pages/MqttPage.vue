@@ -39,6 +39,7 @@ import type { MqttConnectionGroup, MqttMessageRecord, MqttPublishDraftHistoryEnt
 import { DEFAULT_MQTT_TOPIC_COLORS, buildMqttWebSocketUrl, mqttEndpointHostPortLabel, mqttPublishTemplateOperationTime, mqttTopicVisualForMessage, normalizeMqttTopicColor } from '../domain/mqtt'
 import { buildMqttInlinePayloadPreviewSegments, buildMqttPayloadPreviewSegments } from '../domain/mqttPayloadPreview'
 import { layoutShortcutHints } from '../domain/shortcutHintLayout'
+import { canUseShortcutFallback, consumeLocalShortcut, shortcutFromEvent } from '../runtime/keyboardEvent'
 import type { ShortcutHintAnchor, ShortcutHintPlacement } from '../domain/shortcutHintLayout'
 import MqttPublishRecordList from '../components/MqttPublishRecordList.vue'
 import SearchSuggestBox from '../components/SearchSuggestBox.vue'
@@ -726,7 +727,14 @@ function isPlainEscape(event: KeyboardEvent, key: string) {
   return key === 'escape' && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey
 }
 
+function isEditorShortcut(event: KeyboardEvent) {
+  return canUseShortcutFallback(event) && [
+    'Ctrl+S', 'Ctrl+Enter', 'Escape', 'Tab', 'Shift+Tab', 'ArrowUp', 'ArrowDown', 'Ctrl+Delete', 'Ctrl+Backspace'
+  ].includes(shortcutFromEvent(event))
+}
+
 function handleSubscriptionEditorKeydown(event: KeyboardEvent) {
+  if (!isEditorShortcut(event)) return
   const key = event.key.toLowerCase()
   const command = event.ctrlKey || event.metaKey
   if (command && (key === 's' || key === 'enter')) {
@@ -770,6 +778,7 @@ function updatePublishDraftHistoryEditDraft(input: Partial<Pick<MqttPublishDraft
 }
 
 function handleRecordEditorKeydown(event: KeyboardEvent) {
+  if (!isEditorShortcut(event)) return
   const key = event.key.toLowerCase()
   const command = event.ctrlKey || event.metaKey
   if (command && (key === 's' || key === 'enter')) {
@@ -793,6 +802,7 @@ function handleRecordEditorKeydown(event: KeyboardEvent) {
 }
 
 function handlePublishDraftHistoryEditorKeydown(event: KeyboardEvent) {
+  if (!isEditorShortcut(event)) return
   const key = event.key.toLowerCase()
   const command = event.ctrlKey || event.metaKey
   if (command && (key === 's' || key === 'enter')) {
@@ -836,6 +846,7 @@ function handleConfigRowKeydown(event: KeyboardEvent, key: string, command: bool
 }
 
 function handleConfigEditorKeydown(event: KeyboardEvent) {
+  if (!isEditorShortcut(event)) return
   const key = event.key.toLowerCase()
   const command = event.ctrlKey || event.metaKey
   if (command && (key === 's' || key === 'enter')) {
@@ -860,6 +871,7 @@ function handleConfigEditorKeydown(event: KeyboardEvent) {
 }
 
 function handleConnectionGroupEditorKeydown(event: KeyboardEvent) {
+  if (!isEditorShortcut(event)) return
   const key = event.key.toLowerCase()
   const command = event.ctrlKey || event.metaKey
   if (command && (key === 's' || key === 'enter')) {
@@ -882,17 +894,28 @@ function handleConnectionGroupEditorKeydown(event: KeyboardEvent) {
 }
 
 function handleConnectionGroupInlineRenameKeydown(event: KeyboardEvent) {
-  const key = event.key.toLowerCase()
-  const command = event.ctrlKey || event.metaKey
-  if (event.shiftKey && !command && !event.altKey && key === 'escape') return
-  if (!command && !event.altKey && !event.shiftKey && key === 'enter') {
-    event.preventDefault()
-    event.stopPropagation()
+  if (consumeLocalShortcut(event, 'Enter')) {
     emit('dispatch', 'mqtt.connectionGroup.save')
     return
   }
   handleConnectionGroupEditorKeydown(event)
-  event.stopPropagation()
+}
+
+function handleConnectionRowKeydown(event: KeyboardEvent, row: MqttConnectionRow) {
+  if (event.target !== event.currentTarget || !canUseShortcutFallback(event)) return
+  if (row.kind === 'config' && consumeLocalShortcut(event, 'Space')) toggleConnectionSelection(row.id)
+  else if (consumeLocalShortcut(event, 'Delete', 'Backspace')) {
+    emit('dispatch', row.kind === 'group' ? 'mqtt.connectionGroup.delete' : 'mqtt.connection.delete', connectionRowArgs(row))
+  } else if (row.kind === 'group' && consumeLocalShortcut(event, 'ArrowLeft', 'ArrowRight')) {
+    emit('dispatch', event.key === 'ArrowLeft' ? 'mqtt.connectionGroup.collapse' : 'mqtt.connectionGroup.expand', connectionRowArgs(row))
+  }
+}
+
+function handleSubscriptionKeydown(event: KeyboardEvent) {
+  if (!canUseShortcutFallback(event) || !(event.target instanceof Element) || !event.target.matches('[data-role="mqtt-subscriptions"]')) return
+  if (consumeLocalShortcut(event, 'Space')) emit('dispatch', 'mqtt.subscription.toggleSelect')
+  else if (consumeLocalShortcut(event, 'Enter')) emit('dispatch', 'mqtt.subscription.applyFilter')
+  else if (consumeLocalShortcut(event, 'Delete', 'Backspace')) emit('dispatch', 'mqtt.subscription.delete')
 }
 
 function statusLabel(state: MqttRuntimeSliceV7['mqttConnectionStatus']['state']) {
@@ -2030,11 +2053,7 @@ onUnmounted(() => {
           @dragleave="connectionTreeDropTarget = null"
           @drop="dropConnectionTreeRow($event, row)"
           @dragend="clearConnectionTreeDragState"
-          @keydown.space.prevent.stop="row.kind === 'config' && toggleConnectionSelection(row.id)"
-          @keydown.delete.prevent.stop="emit('dispatch', row.kind === 'group' ? 'mqtt.connectionGroup.delete' : 'mqtt.connection.delete', connectionRowArgs(row))"
-          @keydown.backspace.prevent.stop="emit('dispatch', row.kind === 'group' ? 'mqtt.connectionGroup.delete' : 'mqtt.connection.delete', connectionRowArgs(row))"
-          @keydown.left.exact.prevent.stop="row.kind === 'group' && emit('dispatch', 'mqtt.connectionGroup.collapse', connectionRowArgs(row))"
-          @keydown.right.exact.prevent.stop="row.kind === 'group' && emit('dispatch', 'mqtt.connectionGroup.expand', connectionRowArgs(row))"
+          @keydown="handleConnectionRowKeydown($event, row)"
         >
           <template v-if="row.kind === 'group' && row.group">
             <header class="mqtt-connection-group-header">
@@ -2139,10 +2158,7 @@ onUnmounted(() => {
         data-role="mqtt-subscriptions"
         tabindex="0"
         @click="emit('dispatch', 'mqtt.subscription.select', { topic: '' })"
-        @keydown.space.prevent.stop="emit('dispatch', 'mqtt.subscription.toggleSelect')"
-        @keydown.enter.prevent.stop="emit('dispatch', 'mqtt.subscription.applyFilter')"
-        @keydown.delete.prevent.stop="emit('dispatch', 'mqtt.subscription.delete')"
-        @keydown.backspace.prevent.stop="emit('dispatch', 'mqtt.subscription.delete')"
+        @keydown="handleSubscriptionKeydown"
       >
         <article
           v-for="row in props.snapshot.mqttSubscriptionRows"

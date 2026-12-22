@@ -77,6 +77,9 @@ export interface CompanionInteractionEvidenceV1 {
   taskKey: string
   branchRef: string
   interactionRef: string
+  /** Private, exact Codex async question on the same member and Turn. */
+  asyncTurnKey?: string
+  executionContinued?: true
   kind: CompanionInteractionKindV1
   state: CompanionInteractionStateV1
   sequence: number
@@ -255,6 +258,9 @@ function normalizeCompanionInteractionEvidenceV1(value, expectedProvider = '') {
     taskKey: value.taskKey,
     branchRef: value.branchRef,
     interactionRef: value.interactionRef.toLowerCase(),
+    ...(provider === 'codex' && value.exact === true && value.kind === 'user-input' && value.state === 'opened'
+      && typeof value.asyncTurnKey === 'string' && /^[a-f0-9]{32}$/.test(value.asyncTurnKey)
+      ? { asyncTurnKey: value.asyncTurnKey, ...(value.executionContinued === true ? { executionContinued: true } : {}) } : {}),
     kind: value.kind,
     state: value.state,
     sequence: value.sequence,

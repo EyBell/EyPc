@@ -24,4 +24,8 @@ scoped_relations:
 
 > 正文由来源任务保存，此处只登记身份、状态与关系：[原始记录](../260903/same-turn-waiting-input/raw-requirement.md#L1)。
 
-同一 Turn 仍进行中的精确当前提问/审批公开为待输入或待确认，不得留在进行中；成员聚合 waiting 高于 running。Cursor 阻塞待决必须把 interaction kind 送进 Kernel。
+同一轮的阻塞式输入、审批和 Plan 请求优先显示待输入或待确认。Cursor 阻塞待决必须把 interaction kind 送进 Kernel。
+
+2026-12-15 用户确认 [Codex 异步提问的适用范围](../261114/codex-state-sync/delivery.md#codex-async-compaction-261215)。仅有精确异步提问，且提问后同轮有明确执行进展或组内另有成员正在执行时，根卡留在进行中并标记待回复。运行和待输入角标各按根计一次。其他场景沿用原优先级。
+
+2026-12-15 用户单项确认 [独立主对话的提问补读](../261114/codex-state-sync/delivery.md#codex-independent-question-261215)。原来只给已识别为用户来源的对话补读提问。由代理创建的对话，核实未归档、无父级、属于当前任务清单且可以打开后，也按同一对话、同一轮、同一问题识别异步请求。保留进行中、待回复和待输入快捷跳转规则。机器子任务、内部评审、来源身份和未读规则保持不变。

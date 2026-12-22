@@ -403,8 +403,8 @@ function createCodexPinStateWatcher({
   const statListeners = new Map()
   let timer = null
 
-  function wake() {
-    onWake?.()
+  function wake(source) {
+    onWake?.(source)
     if (timer !== null) return
     timer = schedule(() => {
       timer = null
@@ -450,7 +450,7 @@ function createCodexPinStateWatcher({
       watcher.on?.('error', () => {
         if (watchers.get(target) !== watcher) return
         close(target)
-        wake()
+        wake('watchError')
       })
     } catch {}
   }
@@ -470,11 +470,11 @@ function createCodexPinStateWatcher({
           close(file)
           refreshFiles(directory)
         }
-        wake()
+        wake('file')
       })
       poll(file, () => {
         refreshFiles(directory)
-        wake()
+        wake('stat')
       })
     }
   }
@@ -497,11 +497,11 @@ function createCodexPinStateWatcher({
         const file = name ? join(directory, name) : ''
         if (file && event === 'rename') close(file)
         if (!file || !watchers.has(file)) refreshFiles(directory)
-        wake()
+        wake('directory')
       })
       poll(directory, () => {
         refreshFiles(directory)
-        wake()
+        wake('stat')
       })
       if (needsDiscovery) refreshFiles(directory)
     }

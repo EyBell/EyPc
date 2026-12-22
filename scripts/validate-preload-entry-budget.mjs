@@ -218,7 +218,34 @@ const BUDGET = Object.freeze({
   // inventory-thread-topology.cjs. No new top-level state or functions.
   // 2026-12-13: +14 lines to verify attached user conversations and
   // pair their first persisted start with the matching targeted read.
-  lines: 19662,
+  // 2026-12-13: +19 lines for shared-root resolution, per-group holds
+  // across live and inventory reads, and the strict archive boundary.
+  // 2026-12-13: +47 lines for early root wake dispatch, first-write
+  // recovery and verified spawn follow-up. The bounded SQL reader lives
+  // in subagent-discovery.cjs and adds no entry-level state.
+  // 2026-12-13: +21 lines to reschedule earlier first-Turn deadlines
+  // and cover an index-only discovery before the session file appears.
+  // 2026-12-13: +37 lines for cross-checked historical parent changes,
+  // compacted interruptions and releasing a pending first-Turn retry.
+  // 2026-12-14: +26 for per-request timing, early empty-read release
+  // and keeping raw viewport rows out of persistent diagnostics.
+  // 2026-12-14: +25 for root scheduling, rechecking current spawn edges,
+  // attached blocking requests, and the Orca completion identity handoff.
+  // 2026-12-14: +57 for rechecking unlisted roots, membership fencing,
+  // open-target recovery and timing the parallel first-Turn checks.
+  // 2026-12-15: +76 for first-Turn dispatch, guarded writer reuse, the
+  // final attachment check and timing. Scheduling is in first-turn-scheduling.cjs.
+  // 2026-12-15: +93 for pinning the scan index, shared-root proof,
+  // admission fencing and timing. Structural checks live in inventory-thread-topology.cjs.
+  // 2026-12-15: +80 for cold root prefetch, independent empty-side
+  // proofs, bounded I/O yields and diagnostics. Registration checks stay in topology.
+  // 2026-12-15: +75 for same-Turn async reply evidence and guarded
+  // compaction notifications. Item pairing stays in rollout-runtime-state.cjs.
+  // 2026-12-15: +19 for checking open targets and passing the native
+  // independent-root witness to full, targeted and live question reads.
+  // 2026-12-17: -18 lines. Directory sharing and writer probes live
+  // in rollout-observer. Sliced evidence preparation lives in inventory-work.
+  lines: 20213,
   // Top-level `function` declarations whose name contains `odex` (case-sensitive
   // infix match, not a prefix: same-domain functions are commonly named by verb
   // first -- `activateCodexFloat`, `installCodexFloatIpc` -- and a prefix filter

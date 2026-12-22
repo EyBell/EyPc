@@ -487,6 +487,9 @@ function createInteractionEvidenceV7(input = {}) {
     taskKey: source.taskKey,
     branchRef: typeof source.branchRef === 'string' && source.branchRef ? source.branchRef : 'root',
     interactionRef: source.interactionRef,
+    ...(source.provider === 'codex' && source.kind === 'user-input' && source.state === 'opened'
+      && source.exact === true && typeof source.asyncTurnKey === 'string' && /^[a-f0-9]{32}$/.test(source.asyncTurnKey)
+      ? { asyncTurnKey: source.asyncTurnKey, ...(source.executionContinued === true ? { executionContinued: true } : {}) } : {}),
     kind: source.kind,
     state: source.state === 'resolved' || source.state === 'cancelled' || source.state === 'execution-started'
       ? source.state

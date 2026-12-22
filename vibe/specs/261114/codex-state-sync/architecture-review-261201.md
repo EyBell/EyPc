@@ -384,3 +384,18 @@ flowchart LR
 - **i-5-6** 防复发修正已完成本地构建。未知条目隔离及两窗回执误判均已回放。当前实载仍是上一批，须以本批候选和当前原生同实例证据执行 e-3-6 与 e-3-13。[L-构建及现场进度](../../PROJECT_STATUS.md#same-instance-recurrence-status-261203)
 - **i-5-7** 隔离同版本已证明活跃成员可通过 `thread/resume` 附加，原客户端继续持有原 Turn。原生问答按请求 ID 对齐开闭，异步 Question 按消息调用、题位和结构化答复对齐。桌面接入先核同一 owner 及已加载身份，再验证每种事件实际送达和桌面工具可用，最后接到 V7 现有准入。现场 `--check-transitions` 使用实载 `hostIdentity` 限定任务包。[L-同版本实证与限制](delivery.md#shared-subscription-protocol-261203)
 - **i-5-8** 用户确认当前现场只读取在用的 Codex Desktop 和实载 EyPc。锁定当前宿主和包后，按原生根、当前 Turn、请求和窗口回执逐项核对，证据缺失时保留待核。[L-在用实例对账](delivery.md#running-desktop-parity-261203)
+
+<a id="native-broadcast-plan-261213"></a>
+
+### i-6. 12 月 13 日原生实时接入方案
+
+**现场。** 桌面应用 26.1209.22210（38863）的内置 0.177.1 实例持有当前对话文件，通过私有标准输入输出与宿主通信。20:10 复核，无具名 Unix 监听或 TCP 监听。EyPc 另起的 0.177.3 实例不持有该文件。旧 IPC 文件时间为 11 月 19 日，无进程持有，19:36:10、19:41:17 连接均返回 `ECONNREFUSED`。另一个 0.169.0 受管服务可握手，`thread/loaded/list` 为空。两套 0.177.x 本机实验协议均未列出 `thread/subscribe` 或 `thread/observe`。[L-EyPc 启动位置](../../../../preload/index.js#L10092) · [L-本次实测](delivery.md#codex-history-subscription-261213)
+
+| 序号 | 接入阶段 | 判据与失败处理 |
+|---|---|---|
+| 1 | 确认桌面实例 | 优先使用桌面端正式开放的同实例 Unix WebSocket。核对套接字所有者、目录权限、进程、版本和实例代次。初始化后只读对照已加载目标。加载清单只代表查询瞬间，其他服务可握手时仍维持断线补读。[L-官方传输与线程协议](https://learn.chatgpt.com/docs/app-server) |
+| 2 | 先验状态广播 | 0.177.1 在状态变化时发出 `thread/status/changed`，由实例广播出口发送。先验证观察连接能否收到同一桌面对话的启动、变化和结束。广播只触发按 ID 的定向核对，核实轮次前不单独裁决完成、待输入或已读。[L-状态发送](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/app-server/src/thread_status.rs#L210-L229) · [L-广播出口](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/app-server/src/outgoing_message.rs#L936-L997) |
+| 3 | 验证成员事件 | 仅在同实例有获支持的观察能力时，对照同成员同轮的起止、提问、审批与解除。确认第二连接不会接管审批或改变桌面工具。存储回读不会订阅。恢复会话可能重新加载目标，当前现场不调用 `thread/resume`。既往隔离结果见 i-5-7。[L-官方读取和事件说明](https://learn.chatgpt.com/docs/app-server#threads) |
+| 4 | 降级与验收 | 断连、换实例、成员卸载或事件缺口时撤销对应覆盖，继续原生索引、文件和定向回读。按请求、成员、轮次和窗口代次核对。正常和断线各至少 20 个独立事件，至首个正确包的 P95 分别不超过 2 秒和 5 秒。另记两窗可见回执及新建一秒体验目标。[L-项目验收](../../../rules/project-runtime.md#companion-incremental-sync-acceptance) |
+
+**备选。** 若当前桌面版本支持官方 `UserPromptSubmit` 回调，可另行验证提交时仅用会话和轮次标识唤醒补读。回调输入带原文，禁止记录或转发原文，不向标准输出写上下文。子任务回调可能沿用父会话 ID，仍需独立核对子任务。该路径不覆盖提问与审批的全周期。未启用回调，未改启动配置，未另启服务。[L-官方回调字段](https://learn.chatgpt.com/docs/hooks#userpromptsubmit)

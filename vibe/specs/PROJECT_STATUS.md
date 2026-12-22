@@ -1,14 +1,55 @@
 # EyPc Project Status Hub
 
+- 2026-12-17 15:00:11.017，北京时间。常驻资源优化候选已构建，`V7` / `host-2373eb316d6ec920fd54` / `renderer-c7e626ca0a6524b1e47a` / `2026-12-17T07:00:11.017Z`。已核隔离查询、解析和日志成本。实载仍为 12 月 15 日版，常驻资源与功能待同机复测。[L-实施与验收范围](261114/codex-state-sync/delivery.md#eypc-resource-implementation-261217)
+
+<a id="codex-independent-question-261215"></a>
+
+- 2026-12-15 19:46:29.400，北京时间。独立主对话的提问补读修复已构建，`V7` / `host-43c0ff8ea109b5a32efc` / `renderer-cbcde4c81e284ab50522` / `2026-12-15T11:46:29.400Z`。旧实载主任务和 4 个子任务均在，实际仍在执行时漏掉了待回复及待输入快捷入口。按用户确认，仅纳入已核实无父级且可打开的代理创建主对话。换包与实载验收待核。人工新建测速暂停。[L-现场及验证范围](261114/codex-state-sync/delivery.md#codex-independent-question-261215)
+
+<a id="codex-async-compaction-261215"></a>
+
+- 2026-12-15 14:53:53.092，北京时间。执行中的异步提问和压缩保护已完成构建，`V7` / `host-aaeedb64a76a11a9030d` / `renderer-6b946fc516a1fe8aa5e0` / `2026-12-15T06:53:53.092Z`。旧版实载在提问后把仍有成员执行的根转为待输入。新版按实际执行活动归组，运行与待输入角标各按根计一次。压缩仅在同轮实时开始已有证据时提供限时保护。待换包核对主子任务、角标和冷启动。人工新建测速继续暂停。[L-现场与本批交付](261114/codex-state-sync/delivery.md#codex-async-compaction-261215)
+
+<a id="codex-inventory-retry-261215"></a>
+
+- 2026 年 12 月 15 日 12:03:38.833，北京时间。冷启动首次回读优化版已构建，`V7` / `host-cc1ba476c7047ea949f3` / `renderer-b768a011368a096e6c2c` / `2026-12-15T04:03:38.833Z`。11:33:37 版实载首次核清和首完整包分别用时 22.972 秒、23.724 秒，4 次关系覆盖均为 1542/1542。本版支持严格核实的空子对话合并，缩减索引传输，区分查询限时，主任务预读与子任务发现并行。待换包核对冷启动、关系、进行中及角标。人工新建测速继续暂停。[L-回读与验收](261114/codex-state-sync/delivery.md#codex-inventory-retry-261215)
+
+<a id="codex-inventory-cold-261215"></a>
+
+- 2026 年 12 月 15 日 11:33:37.919，北京时间。冷启动与父子关系回读修复版构建通过，`V7` / `host-cc6e148fa49f219ff0e5` / `renderer-7bb80ccc86a1688a4aa6` / `2026-12-15T03:33:37.919Z`。同一轮采用一致的原生索引，核实同父首次登记，按主任务补查共享目录歧义，新增失败类型和重读分段计时。109 组文件一致。构建后实载仍为 11:02:28 版，冷启动 15 秒、首完整包 20 秒及后续关系覆盖待验。新建测速按用户选择暂停。[L-修复与验收](261114/codex-state-sync/delivery.md#codex-inventory-cold-261215)
+
+<a id="codex-first-turn-261215"></a>
+
+- 2026 年 12 月 15 日 11:02:28，北京时间。上一版人工新建从执行开始到后台应用 1012 毫秒，折叠角标 1024 毫秒，同轮连续六包未漏计。两次续跑角标 302 和 260 毫秒。新版本为首轮读取让出全量刷新时间，并行核查写入进程，保留归属和终态校验。完整构建通过，`V7` / `host-352616bd47cc2e360ed5` / `renderer-f1de140e45ca078d23c6` / `2026-12-15T03:02:28.287Z`。109 组镜像一致。11:04:19.837 握手匹配，连续 30 个完整包的三类角标计数一致。首次全量核清超时，后续关系覆盖一度缺少 24 条，已恢复。用户选择稍后再测新建。[L-实载与停点](261114/codex-state-sync/delivery.md#codex-first-turn-live-261215)
+
+<a id="codex-running-roster-261214"></a>
+
+- 2026 年 12 月 14 日 11:22:40.272，北京时间。10:44 版实载新建 1232 毫秒，续跑 274 毫秒，均为折叠角标页面采样。新建同轮曾缺失 7900 毫秒，恢复后另有 6 包未计入角标。五条历史问题已核清。补查名单外根、保护新增、恢复打开目标和缩短首读等待的修复版已构建，`V7` / `host-3affaf75c8892364d12f` / `renderer-0333ed7b708d4919e149` / `2026-12-14T03:22:40.272Z`。108 组镜像一致。新包一秒与连续性待实载，Orca 等待新未读。[L-核查与修复](261114/codex-state-sync/delivery.md#codex-running-roster-261214)
+
+<a id="codex-review-implementation-261214"></a>
+
+- 2026 年 12 月 14 日 10:44:29.212，北京时间。新版九批复审候选 `V7` / `host-7ea2222c41995cd5b3bf` / `renderer-ba7b21a2eedcd68c6f8d` / `2026-12-14T02:44:29.212Z` 已完成本地构建，108 组镜像一致。按根拆分读取，核对当前父级及人工子轮提问，补充跨形态可见计时、真实事件去重、分段回放和 Orca 前台核验。实载仍为 12 月 13 日旧版。人工新建与续跑一秒、五条历史、具体窗格前台及同实例订阅待核。未安装或发布。[L-九批实施与核验](261114/codex-state-sync/delivery.md#codex-review-implementation-261214)
+
+<a id="codex-sync-batches-261214"></a>
+
+- 2026 年 12 月 14 日 09:55:38.436，北京时间。九批增补进入实施，`V7` / `host-a0d5987472da921052b8` / `renderer-2bbfd79017a6ae2e5139` / `2026-12-14T01:55:38.436Z` 已构建。增加新建与续跑计时、折叠角标成员和展开首帧核验、首次空读让位与 Orca 快捷查看分段记录。旧实载第一组成员 14/14。新版实载、一秒体验和历史五条待核。当前桌面实例无可用订阅端点。[L-分批交付](261114/codex-state-sync/delivery.md#codex-sync-batches-261214)
+
+<a id="codex-history-subscription-261213"></a>
+
+- 2026-12-13 20:09:02.650，北京时间。18:45 版实载已核，HE 两组成员和 Orca 快捷本地已读对齐。一个独立新建首轮至浮窗应用为 1219 毫秒。两条历史父子关系、三条压缩历史中断和首次读取排队已修复并构建，等待新包实载。原生同实例广播已查到源码，当前桌面无可接入端点。候选 V7 `host-e35b0e1d4419f0f6dbf5` / `renderer-592f4d948bacb9fd0757`，builtAt `2026-12-13T12:09:02.650Z`。[L-实测与修复](261114/codex-state-sync/delivery.md#codex-history-subscription-261213)
+
+<a id="codex-wake-orca-view-261213"></a>
+
+- 2026-12-13 18:45:03.621，北京时间。旧版新建首轮至浮窗应用耗时 2838 毫秒。复查改为最早到期优先并增加一次受限补读，包含子任务补读和 Orca 快捷查看修复。构建通过，待实载。当前构建 V7 `host-487302abf9aada6c2d3b` / `renderer-8ffa0ccba7c1cba69368`，builtAt `2026-12-13T10:45:03.621Z`。[L-现场与构建](261114/codex-state-sync/delivery.md#codex-wake-orca-view-261213)
+- 2026-12-13 18:42:19.032，北京时间。中间构建。上一版已恢复 HE 主任务和全量读取。新包改进新建与续跑发现、子任务补读和 Orca 快捷清未读。该版已由 18:45:03 版接替。中间产物 V7 `host-da832a1043974a505f28` / `renderer-c147f7238e2a3a392b85`，builtAt `2026-12-13T10:42:19.032Z`。[L-现场与构建](261114/codex-state-sync/delivery.md#codex-wake-orca-view-261213)
+
+<a id="codex-shared-root-261213"></a>
+
+- 2026-12-13 15:37:39.834，北京时间。共用目录的主对话归属已修复，未决组单独暂缓。HE 主任务与机器子任务通过原生元数据核对，修复包待实载。 当前构建 V7 `host-30e9376bb72b4c36dcdb` / `renderer-9177dbf0a66e4b171454`，builtAt `2026-12-13T07:37:39.834Z`。[L-交付与核对](261114/codex-state-sync/delivery.md#codex-shared-root-261213)
+
 <a id="codex-attached-running-261213"></a>
 
-- 2026/12/13 12:09:36，北京时间。主子任务同步修复，独立检出构建 V7 `host-1dd4ffcb7ece60788cc3` / `renderer-3a80ef03a29448ca9bc3`，builtAt `2026-12-13T04:09:36.644Z`。与本机 1.2.7 实载的宿主和界面内容一致。
-
-本节跟踪 EyPc 主子任务同步的发布与验收。
-
-| 序号 | 主题 | 修复 | 发布 | 验收 |
-| --- | --- | --- | --- | --- |
-| 1 | [主子任务同步](261114/codex-state-sync/delivery.md#codex-attached-running-261213) | 已实现 | 本机已安装，未对外发布 | 部分核实，见交付记录 |
+- 2026-12-13 12:13:46，北京时间。主子任务同步修复已推到 `origin/main` 的 `12eeb7c`，本机已加载同内容版本，未对外发布。人工子对话运行时延和新建对话首轮仍待实测。[L-交付与验收](261114/codex-state-sync/delivery.md#codex-attached-running-261213)
 
 - 2026-12-13 11:35:47.351，北京时间。已核实人工子对话运行漏计。新包沿用本轮新对话修复，并为已核实的人工子对话补上同轮活动核验。当前构建 V7 `host-1dd4ffcb7ece60788cc3` / `renderer-3a80ef03a29448ca9bc3`，builtAt `2026-12-13T03:35:47.351Z`。11:41:35 本地 1.2.7 完成备份和换包，uTools 重开后另载旧版 1.2.6。用户用本次构建重装后，11:50:00.283 新宿主实载 1.2.7 匹配。HE 四个成员的终态与原生一致，人工子轮运行和新对话时延仍待实测。另四组有 2 条关系、3 条轮次缺口。[L-现场与换包回执](261114/codex-state-sync/delivery.md#codex-attached-running-261213)
 
@@ -18,7 +59,7 @@
 
 <a id="small-batch-delivery-verification-261210"></a>
 
-- 2026-12-10 11:23:25，北京时间。本隔离出站树构建通过，并同步运行身份与需求真值。V7 `host-5d985c100eef7da1cffb` / `renderer-b650cb77e72ecbee7bf1`，构建时间 `2026-12-10T03:23:25.406Z`。资产标识与该树既有出站身份一致。主检出组合包 `host-14ab36a4dc5b4e0e2902` / `renderer-b8610381b51801ed1ede` 不是本包；103 项定向回归和 CLI smoke 仅作该组合的历史证据，本树未重跑。水球验收已登记上沿跟手、松手保存、重载恢复及原位展开收起。[L-出站选测](../knowledge/verification-map.md#变更触发与执行入口) · [L-浮窗验收](../rules/project-runtime.md#float-upper-edge-drag-acceptance)
+- 2026-12-10 11:10:53.452，北京时间。限定范围的提推采用最终出站树核验，先查运行身份，已通过的同输入回执直接核对。103 项定向回归、出站 CLI 回执复用和派发保护回放通过。构建为 V7 `host-14ab36a4dc5b4e0e2902` / `renderer-b8610381b51801ed1ede`，108 组镜像一致。水球验收已登记上沿跟手、松手保存、重载恢复及原位展开收起。[L-出站选测](../knowledge/verification-map.md#变更触发与执行入口) · [L-浮窗验收](../rules/project-runtime.md#float-upper-edge-drag-acceptance)
 
 <a id="small-batch-delivery-timing-261210"></a>
 
@@ -44,11 +85,15 @@
 
 <a id="macos-float-upper-drag-status-261210"></a>
 
-- 2026-12-10 10:31:30.585，北京时间。macOS 水球和卡片在预留窗口到达屏幕上沿后可继续向上拖动，松手保存自由落点。主检出组合构建为 V7 `host-14ab36a4dc5b4e0e2902` / `renderer-b8610381b51801ed1ede`，含并行改动，与本次拖动修复出站提交不同。93 项定向回归及 108 组镜像核对通过。10:37:54.359 握手实载 match，用户确认可以拖动。松手停留、重载恢复和原位展开无逐项现场回执，已由自动回归覆盖。[L-水球上移修复](260915/float-edge-rail/windows-diagnostics-review.md#macos-float-upper-drag-261210)
+- 2026-12-10 10:31:30.585，北京时间。macOS 水球和卡片在预留窗口到达屏幕上沿后可继续向上拖动，松手保存自由落点。V7 `host-14ab36a4dc5b4e0e2902` / `renderer-b8610381b51801ed1ede` 完成构建，93 项定向回归及 108 组镜像核对通过。10:37:54.359 握手确认 uTools 实载该构建，用户确认水球可正常拖动。松手保存、重载恢复及原位展开收起由自动回归验证。[L-水球上移修复](260915/float-edge-rail/windows-diagnostics-review.md#macos-float-upper-drag-261210)
 
 <a id="codex-residual-async-question-status-261209"></a>
 
-- 2026-12-09 08:58:18.538（北京时间），主检出组合构建 V7 `host-5896dadcccb944fd7d7e` / `renderer-4ae39a7337e8a46ccdc3` 通过构建。09:31:23.161 重载后实载身份匹配，第 13、17 包的目标均为已完成，待输入计数均为 0。09:52:12.465，独立出站构建 `host-7ee6d3cd8812e7cae3b2` / `renderer-cd9d492fe73977dcf1b2` 通过构建和现场记录回放。窗口可见回执待核。[L-残留异步问题收口](261114/codex-state-sync/delivery.md#codex-residual-async-question-261209)
+- 2026-12-09 08:58:18.538，北京时间。V7 `host-5896dadcccb944fd7d7e` / `renderer-4ae39a7337e8a46ccdc3` 完成构建，四个模块的源码、`public`、`dist` 一致。09:31:23.161 重载后实载身份与该构建匹配。第 13、17 包的目标均为已完成，待输入计数均为 0。窗口可见回执待核。[L-残留异步问题收口](261114/codex-state-sync/delivery.md#codex-residual-async-question-261209)
+
+<a id="reinstall-live-parity-status-261207"></a>
+
+- 2026-12-07 18:58:55.273，北京时间。换轮、断线补读和发包对账修复通过 `closeout`。候选 V7 `host-df76dd0e758762b85eef` / `renderer-81d5a500bf1ce29f894c`，源码与随包生命周期各 866 个检查点，108 组镜像一致，已同步产物真值。19:00 回读仍实载旧包，第 331 包与最近 100 条原生记录中两条进行中轮次对齐。候选实载、同实例订阅、完整首包、真实待输入开闭、同包可见及 P95 待验。[L-构建与现场](261114/codex-state-sync/reinstall-live-parity-261207.md#implementation-261207)
 
 <a id="same-instance-recurrence-status-261203"></a>
 
@@ -56,9 +101,8 @@
 - 12:40 统一脚本仍报旧版实载。桌面内置实例暂缺 EyPc 可接入的同实例通道，独立管理端点加载成员为 0。新版实载、首个完整包、同实例开闭、两窗可见及两组时延仍待现场验收。[L-本批结项条件](261114/codex-state-sync/architecture-review-261201.md#same-instance-acceptance-261203)
 - 12 月 3 日 13:57:32.773，北京时间。V7 `host-c26a6103ceef0a4424fa` 以相同资产标识重建，输入摘要与 108 组源码、镜像和制品一致。隔离已确认 Plan、Default 问答及异步 Question 的开闭证据可到第二客户端。现场清单新增实载身份约束，CLI 40/40，已现场拒收旧包。当前桌面缺与目标同进程的接入端点，uTools 仍实载旧包。新版逐根名单、开闭、双窗同包可见及两组 P95 仍待取证。[L-协议试验与接入门槛](261114/codex-state-sync/delivery.md#shared-subscription-protocol-261203)
 - 12 月 3 日 14:10:28.748，uTools 握手实载 13:57 候选，统一脚本核对为 `match`。14:28 按用户纠正只核在用 Codex 和 EyPc。第 78 包进行中分组及角标名单各 4/4，样本中待输入为 0。Main 隐藏，Float 同包应用且折叠。完整名单、真实开闭、双窗可见及 P95 待核。[L-在用实例对账](261114/codex-state-sync/delivery.md#running-desktop-parity-261203)
-- 13:57 与 14:28 的实载来自含并行改动的组合工作区，只证明当时加载的包。本提交去掉完成通知、完成已读回执和冷态已读后另行构建。2026-12-03 14:42:56 `closeout` 为 `V7` / `host-86290bb2605a6ad05c27` / `renderer-bcd1de44bbc9d6e99255`，不沿用实载 `host-c26a6103ceef0a4424fa`。隔离实验台样本不作本次验收。
-- 15:12:34.676，uTools 重载后仍实载 13:57 的已安装主检出组合包。14:42 出站候选的本地 ASAR 校验通过，退出后完成原址替换并备份。后来重装生成的 ASAR 与原旧包哈希一致。[L-重载核对与换包](261114/codex-state-sync/delivery.md#running-desktop-parity-261203)
-- 15:35 实载用户重新构建并重装的主检出组合包，脚本判定 `same-content`。现场发现一条聊天的新轮次晚 116.304 秒发包，断线补读曾把仍在运行的轮次记为中断。第 63 包与原生近期进行中名单匹配 5/5。首个完整包、同实例订阅、真实待输入开闭、两窗可见和两组 P95 待核。[L-新包实载与轮次延迟](261114/codex-state-sync/delivery.md#reinstalled-source-lag-261203)
+- 15:12:34.676，uTools 重载后仍实载 13:57 的已安装包。14:42 出站候选的本地 ASAR 校验通过，退出后完成原址替换并备份。后来重装生成的 ASAR 与原旧包哈希一致。[L-重载核对与换包](261114/codex-state-sync/delivery.md#running-desktop-parity-261203)
+- 15:35 实载用户重新构建的主检出包，脚本判定 `same-content`。现场发现一条聊天的新轮次晚 116.304 秒发包，断线补读曾把仍在运行的轮次记为中断。第 63 包与原生近期进行中名单匹配 5/5。首个完整包、同实例订阅、真实待输入开闭、两窗可见和两组 P95 待核。[L-新包实载与轮次延迟](261114/codex-state-sync/delivery.md#reinstalled-source-lag-261203)
 
 <a id="final-question-option-descriptions-build-261203"></a>
 

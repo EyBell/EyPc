@@ -20,6 +20,16 @@ describe('DialogShell', () => {
 
     expect(wrapper.get('.test-dialog').attributes()).toMatchObject({ role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'title' })
     expect(document.activeElement).toBe(wrapper.get('[data-first]').element)
+    for (const init of [
+      { key: 'Escape', metaKey: true }, { key: 'Escape', isComposing: true },
+      { key: 'Tab', ctrlKey: true }, { key: 'Tab', altKey: true }
+    ]) {
+      const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init })
+      wrapper.get('[data-first]').element.dispatchEvent(event)
+      expect(event.defaultPrevented).toBe(false)
+    }
+    expect(document.activeElement).toBe(wrapper.get('[data-first]').element)
+    expect(wrapper.emitted('close')).toBeUndefined()
     await wrapper.get('[data-first]').trigger('keydown', { key: 'Tab', shiftKey: true })
     expect(document.activeElement).toBe(wrapper.get('[data-last]').element)
     await wrapper.get('.test-dialog').trigger('keydown', { key: 'Escape' })

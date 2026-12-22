@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="692" viewBox="0 0 1160 692" role="img" aria-labelledby="title desc">
+  <title id="title">Orca 快捷查看时，EyPc 何时清除完成未读</title>
+  <desc id="desc">以窗格甲的第七次完成为例。确认目标窗格活动、所属窗口位于系统前台、提交时仍为这次完成。三项都确认才清这次未读。证据不足或目标改变，保留当前读态。</desc>
+  <rect width="1160" height="692" rx="18" fill="#f4f8fc"/>
+  <g font-family="PingFang SC,Hiragino Sans GB,Heiti SC,Arial,sans-serif" fill="#193451">
+    <text x="38" y="54" font-size="31" font-weight="600">Orca 快捷查看　何时清除未读</text>
+    <text x="1120" y="53" font-size="18" fill="#496483" text-anchor="end">示例　选中了窗格甲的第 7 次完成</text>
+    <path d="M38 79H1122" stroke="#c8d8e9" stroke-width="2"/>
+    <text x="38" y="118" font-size="18" fill="#486488">逐项确认，通过后继续向下</text>
+    <text x="725" y="118" font-size="18" fill="#93561b">任一条件不满足或无法确认</text>
+    <rect x="724" y="137" width="398" height="394" rx="18" fill="#fff6e8" stroke="#f0dbb9"/>
+    <g fill="#fff" stroke="#c7d9ee" stroke-width="2">
+      <rect x="38" y="137" width="584" height="104" rx="16"/>
+      <rect x="38" y="282" width="584" height="104" rx="16"/>
+      <rect x="38" y="427" width="584" height="104" rx="16"/>
+    </g>
+    <g stroke="#6588ac" stroke-width="3" fill="none">
+      <path d="M330 241V274m-7-7 7 7 7-7M330 386V419m-7-7 7 7 7-7M330 531V564m-7-7 7 7 7-7"/>
+    </g>
+    <g stroke="#c09253" stroke-width="3" fill="none">
+      <path d="M622 189H714m-8-7 8 7-8 7M622 334H714m-8-7 8 7-8 7M622 479H714m-8-7 8 7-8 7"/>
+    </g>
+    <g fill="#e2effe">
+      <circle cx="89" cy="189" r="26"/><circle cx="89" cy="334" r="26"/><circle cx="89" cy="479" r="26"/>
+    </g>
+    <g font-size="22" fill="#245a96" text-anchor="middle" font-weight="600">
+      <text x="89" y="197">1</text><text x="89" y="342">2</text><text x="89" y="487">3</text>
+    </g>
+    <g font-size="24" font-weight="600">
+      <text x="136" y="179">窗格甲正处于选中状态</text>
+      <text x="136" y="324">窗格甲所在的窗口在系统前台</text>
+      <text x="136" y="469">提交前仍是第 7 次完成</text>
+    </g>
+    <g font-size="18" fill="#43617f">
+      <text x="136" y="214">能核对本次快捷操作和具体目标窗格。</text>
+      <text x="136" y="359">原本就在前台也可以，无需再切换一次。</text>
+      <text x="136" y="504">操作仍有效，任务未换轮，完成记录仍未读。</text>
+    </g>
+    <g stroke="#efdabb"><path d="M750 260H1096M750 406H1096"/></g>
+    <g font-size="21" fill="#874918" font-weight="600">
+      <text x="754" y="179">只发出跳转，或选中了乙</text>
+      <text x="754" y="324">另一扇窗口在前台</text>
+      <text x="754" y="469">已进入第 8 轮，或操作已取消</text>
+    </g>
+    <g fill="#795531" font-size="18">
+      <text x="754" y="214">保留甲的未读。</text>
+      <text x="754" y="359">仅知道 Orca 在前台也保留未读。</text>
+      <text x="754" y="504">丢弃迟到的回执，保持最新状态。</text>
+    </g>
+    <rect x="38" y="572" width="584" height="90" rx="16" fill="#d9f1eb"/>
+    <text x="66" y="609" font-size="23" fill="#08584e" font-weight="600">EyPc 只清窗格甲第 7 次完成的未读</text>
+    <text x="66" y="641" font-size="18" fill="#21675c">列表与角标一起更新，其他窗格不受影响。</text>
+    <text x="724" y="605" font-size="21" font-weight="600">下一次完成仍独立提醒</text>
+    <text x="724" y="640" font-size="18" fill="#43617f">Orca 自身的已读状态单独核对。</text>
+  </g>
+</svg>

@@ -40,8 +40,8 @@ describe('port group context menu', () => {
     expect(component).toContain("draft.mode === 'move-folder' ? '变更分组夹' :")
     expect(component).toContain("props.snapshot.portGroupDraft.mode === 'move-folder'")
     expect(component).toContain('function clearGroupDraftFolder')
-    expect(component).toContain('@keydown.delete.prevent="clearGroupDraftFolder"')
-    expect(component).toContain('@keydown.backspace.prevent="clearGroupDraftFolder"')
+    expect(component).toContain('@keydown="clearGroupDraftFolder"')
+    expect(component).toContain("if (!consumeLocalShortcut(event, 'Delete', 'Backspace')) return")
   })
 
   it('uses a dedicated amplified icon for the group panel toggle', () => {

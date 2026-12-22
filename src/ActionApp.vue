@@ -6,13 +6,14 @@ import OperationTooltipLayer from './components/OperationTooltipLayer.vue'
 import { moveQuickJumpActive, resolveQuickJumpQuery } from './domain/quickJump'
 import { codexActionRunCanArchive, formatCodexActionRunTimestamp, type CodexActionLogDeltaV1, type CodexActionRunRecordV1, type CodexActionRunnerActionV1, type CodexActionRunnerSnapshotV1 } from './domain/codexActionRunner'
 import { createQuickJumpRegistryV7, defaultQuickJumpTargetVisibleV7, type QuickJumpDomTargetV7 } from './ui/quickJumpRegistry'
-import { shortcutFromEvent } from './domain/shortcuts'
+import { isEditableTarget, shortcutFromEvent } from './runtime/keyboardEvent'
 import { projectActionRunnerQuickJumpBindings } from './runtime/keybinding/companionKeybindings'
 import { DEFAULT_KEYBINDINGS, evaluateWhenExpression, resolveKeybindingContextV7 } from './runtime/keybinding/keybindingRuntime'
 
 type QuickJumpDomTarget = QuickJumpDomTargetV7
 
 const root = ref<HTMLElement | null>(null)
+const operationTooltipLayer = ref<InstanceType<typeof OperationTooltipLayer> | null>(null)
 const quickJumpRegistry = createQuickJumpRegistryV7({ surfaceId: 'action', root: () => root.value })
 const hideShortcut = DEFAULT_KEYBINDINGS.find((binding) => binding.actionId === 'action.runner.hide')?.shortcutId
 const defaultQuickJumpBindings = projectActionRunnerQuickJumpBindings(DEFAULT_KEYBINDINGS)
@@ -221,9 +222,10 @@ function syncQuickJumpActive() {
 
 function openQuickJump(backward: boolean) {
   const targets = collectQuickJumpTargets(backward)
-  if (!targets.length) return
+  if (!targets.length) return false
   quickJump.value = { open: true, query: '', sourceTargets: targets, targets, activeTargetId: targets[0]?.id || null }
   syncQuickJumpActive()
+  return true
 }
 
 function activateQuickJumpTarget() {
@@ -238,44 +240,40 @@ function activateQuickJumpTarget() {
   element.click()
 }
 
-function isEditableTarget(event: KeyboardEvent) {
-  const target = event.target instanceof Element ? event.target : document.activeElement
-  const editable = target?.closest('[contenteditable]')?.getAttribute('contenteditable')
-  return Boolean(target?.closest('input, textarea, select') || (editable != null && editable.toLowerCase() !== 'false'))
-}
-
 function onKeydown(event: KeyboardEvent) {
   const shortcutId = shortcutFromEvent(event)
+  if (!shortcutId) return
+  operationTooltipLayer.value?.handleSurfaceKeydown(shortcutId)
   if (shortcutId === hideShortcut) {
     event.preventDefault()
     event.stopPropagation()
     hideRunner()
     return
   }
-  if (event.isComposing) return
-  if (event.key === 'Escape' && resizingWindow) {
+  if (shortcutId === 'Escape' && resizingWindow) {
     event.preventDefault()
     window.eypcActionRunner?.resizeCancel()
     resizingWindow = ''
     return
   }
-  if (confirmOpen.value || isEditableTarget(event)) return
+  if (confirmOpen.value || isEditableTarget(event.target instanceof Element ? event.target : document.activeElement)) return
   if (quickJump.value.open) {
-    event.preventDefault(); event.stopPropagation()
-    if (event.key === 'Escape') closeQuickJump()
-    else if (event.key === 'Enter') activateQuickJumpTarget()
-    else if (event.key === 'ArrowDown') { quickJump.value.activeTargetId = moveQuickJumpActive(quickJump.value.targets, quickJump.value.activeTargetId, 1); syncQuickJumpActive() }
-    else if (event.key === 'ArrowUp') { quickJump.value.activeTargetId = moveQuickJumpActive(quickJump.value.targets, quickJump.value.activeTargetId, -1); syncQuickJumpActive() }
-    else {
-      const next = shortcutId === 'Backspace' ? quickJump.value.query.slice(0, -1)
+    if (shortcutId === 'Escape') closeQuickJump()
+    else if (shortcutId === 'Enter' && quickJump.value.activeTargetId) activateQuickJumpTarget()
+    else if ((shortcutId === 'ArrowDown' || shortcutId === 'ArrowUp') && quickJump.value.targets.length) {
+      quickJump.value.activeTargetId = moveQuickJumpActive(quickJump.value.targets, quickJump.value.activeTargetId, shortcutId === 'ArrowDown' ? 1 : -1)
+      syncQuickJumpActive()
+    } else {
+      const next = shortcutId === 'Backspace' && quickJump.value.query ? quickJump.value.query.slice(0, -1)
         : !event.repeat && /^[A-Z]$/.test(shortcutId) ? `${quickJump.value.query}${shortcutId.toLowerCase()}` : null
-      if (next !== null) {
-        const result = resolveQuickJumpQuery(quickJump.value.sourceTargets, next)
-        quickJump.value = { ...quickJump.value, query: result.query, targets: result.targets, activeTargetId: result.activeTargetId }
-        syncQuickJumpActive()
-        if (result.exactTargetId) activateQuickJumpTarget()
-      }
+      if (next === null) return
+      const result = resolveQuickJumpQuery(quickJump.value.sourceTargets, next)
+      quickJump.value = { ...quickJump.value, query: result.query, targets: result.targets, activeTargetId: result.activeTargetId }
+      syncQuickJumpActive()
+      if (result.exactTargetId) activateQuickJumpTarget()
     }
+    event.preventDefault()
+    event.stopPropagation()
     return
   }
   if (event.repeat) return
@@ -283,10 +281,9 @@ function onKeydown(event: KeyboardEvent) {
     if (candidate.shortcutId !== shortcutId) return false
     try { return evaluateWhenExpression(candidate.when, quickJumpContext) } catch { return false }
   })
-  if (!binding) return
+  if (!binding || !openQuickJump(binding.actionId === 'quickJump.openBackward')) return
   event.preventDefault()
   event.stopPropagation()
-  openQuickJump(binding.actionId === 'quickJump.openBackward')
 }
 
 watch(() => snapshot.value?.selectedLaneId, (laneId) => { if (laneId) selectedLaneId.value = laneId })
@@ -434,6 +431,6 @@ onUnmounted(() => {
     </footer>
     <button v-for="corner in resizeCorners" :key="corner" type="button" class="resize-handle" :class="corner" :aria-label="`从${corner}调整窗口大小`" tabindex="-1" @pointerdown="resizePointerDown(corner, $event)" />
     <QuickJumpLayer v-if="quickJump.open" :targets="quickJump.targets" :active-target-id="quickJump.activeTargetId" />
-    <OperationTooltipLayer scope-selector=".action-runner" :suspended="quickJump.open" />
+    <OperationTooltipLayer ref="operationTooltipLayer" scope-selector=".action-runner" :suspended="quickJump.open" />
   </main>
 </template>

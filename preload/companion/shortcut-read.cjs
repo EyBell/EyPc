@@ -11,7 +11,8 @@ function hasCompletedUnread(task) {
 function fingerprint(task, members = [task]) {
   return JSON.stringify(members.map(member => [member.key, member.phase, member.unread === true,
     member.turnStartedAt || 0, member.lastQuestionAt || 0, member.terminalAt || 0,
-    member.statusEnteredAt || 0, member.phaseRevision || 0]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))))
+    member.statusEnteredAt || 0, member.phaseRevision || 0,
+    ...(member.provider === 'orca' ? [member.causalKey || ''] : [])]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))))
 }
 function createShortcutReadReceipts() {
   const receipts = new Map()
@@ -22,11 +23,14 @@ function createShortcutReadReceipts() {
       if (!SHORTCUT_SOURCES.has(source) || !hasCompletedUnread(task)) return null
       return { key: task.key, generation, instance: instances.get(task.key), fingerprint: fingerprint(task, members) }
     },
-    accept(token, task, members, outcome, confirmsRead) {
-      if (!token || confirmsRead !== true || !['opened', 'dispatched'].includes(outcome) || token.generation !== generation
+    accept(token, task, members, outcome, allowLocalRead, commit) {
+      if (!token || allowLocalRead !== true || !['opened', 'dispatched'].includes(outcome) || token.generation !== generation
         || instances.get(token.key) !== token.instance
         || task?.key !== token.key || !hasCompletedUnread(task)
         || fingerprint(task, members) !== token.fingerprint) return false
+      if (typeof commit === 'function') {
+        try { if (commit() !== true) return false } catch { return false }
+      }
       receipts.set(token.key, token.fingerprint)
       return true
     },

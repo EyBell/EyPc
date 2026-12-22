@@ -3,6 +3,7 @@ import { mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { nextTick, reactive } from 'vue'
 import CodexAppearanceStudio from '../../src/components/CodexAppearanceStudio.vue'
+import CodexCardColorDialog from '../../src/components/CodexCardColorDialog.vue'
 import OperationTooltipLayer from '../../src/components/OperationTooltipLayer.vue'
 import { defaultCodexSettings, emptyCodexConfig, emptyCodexEnvironment, emptyCodexModelCatalog, emptyCodexQuota } from '../../src/domain/codex'
 import { emptyClaudeEnvironment, emptyClaudeQuota } from '../../src/domain/claude'
@@ -103,6 +104,88 @@ function selectedText(select: HTMLSelectElement) {
 }
 
 describe('unified appearance editor', () => {
+  it('leaves modified and composing theme commands alone and still supports plain menu keys', async () => {
+    const { wrapper, source } = await appearancePage()
+    const tab = wrapper.get('#codex-config-tab-water')
+    await tab.trigger('keydown', { key: 'ArrowRight', metaKey: true })
+    expect(tab.attributes('aria-selected')).toBe('true')
+    await wrapper.get('[aria-label="主题操作"]').trigger('click')
+    const item = wrapper.get<HTMLButtonElement>('[data-theme-action="saveAs"]')
+    item.element.focus()
+    const listener = vi.fn()
+    wrapper.element.addEventListener('keydown', listener)
+    for (const init of [
+      { key: 'ArrowDown', altKey: true }, { key: 'ArrowUp', metaKey: true },
+      { key: 'Enter', shiftKey: true }, { key: 'Enter', isComposing: true }
+    ]) {
+      const event = new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true })
+      item.element.dispatchEvent(event)
+      expect(event.defaultPrevented).toBe(false)
+    }
+    expect(listener).toHaveBeenCalledTimes(4)
+    expect(document.activeElement).toBe(item.element)
+    expect(wrapper.find('.appearance-theme-naming').exists()).toBe(false)
+    await item.trigger('keydown', { key: 'ArrowUp' })
+    expect(document.activeElement).toBe(wrapper.get('[data-theme-action="save"]').element)
+    await item.trigger('keydown', { key: 'Enter' })
+    const input = wrapper.get('.appearance-theme-naming input')
+    await input.setValue('Test')
+    await input.trigger('keydown', { key: 'Enter', altKey: true })
+    expect(source.settings.savedThemePresets).toHaveLength(0)
+  })
+
+  it('limits color dialog handling to exact shortcuts, unwinding swatches before the dialog', async () => {
+    const wrapper = mount(CodexCardColorDialog, { attachTo: document.body, props: { colors: defaultCodexSettings().colors } })
+    mountedHarnesses.push(wrapper)
+    await nextTick()
+    const board = wrapper.get('.codex-color-board')
+    const listener = vi.fn()
+    wrapper.element.addEventListener('keydown', listener)
+    for (const init of [
+      { key: 'Escape', altKey: true }, { key: 'Escape', shiftKey: true }, { key: 'Escape', isComposing: true },
+      { key: 'Tab', ctrlKey: true }, { key: 'ArrowUp', metaKey: true }
+    ]) {
+      const event = new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true })
+      board.element.dispatchEvent(event)
+      expect(event.defaultPrevented).toBe(false)
+    }
+    expect(listener).toHaveBeenCalledTimes(5)
+    await board.trigger('keydown', { key: 'Home' })
+    await board.trigger('keydown', { key: 'ArrowRight', shiftKey: true })
+    expect(board.attributes('aria-valuenow')).toBe('5')
+    await wrapper.get('.codex-card-color-swatch').trigger('click')
+    const option = wrapper.get('[role="option"]')
+    await option.trigger('keydown', { key: 'Escape', metaKey: true })
+    expect(wrapper.find('[role="listbox"]').exists()).toBe(true)
+    await option.trigger('keydown', { key: 'Escape' })
+    expect(wrapper.find('[role="listbox"]').exists()).toBe(false)
+    expect(wrapper.emitted('cancel')).toBeUndefined()
+    await board.trigger('keydown', { key: 'Escape' })
+    expect(wrapper.emitted('cancel')).toHaveLength(1)
+  })
+
+  it('passes through tab keys, modifiers and modified arrows while keeping preview rotation local', async () => {
+    const wrapper = appearancePreview(snapshot(), 'water')
+    const stage = wrapper.get('.appearance-studio-stage')
+    const button = stage.get('.appearance-studio-tabs button')
+    const listener = vi.fn()
+    wrapper.element.addEventListener('keydown', listener)
+    for (const [target, init] of [
+      [button, { key: 'Shift', shiftKey: true }], [button, { key: 'ArrowLeft' }],
+      [stage, { key: 'ArrowRight', altKey: true }], [stage, { key: 'Home', metaKey: true }],
+      [stage, { key: 'ArrowUp', isComposing: true }]
+    ] as const) {
+      const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init })
+      target.element.dispatchEvent(event)
+      expect(event.defaultPrevented).toBe(false)
+    }
+    expect(listener).toHaveBeenCalledTimes(5)
+    const rotate = new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true })
+    stage.element.dispatchEvent(rotate)
+    expect(rotate.defaultPrevented).toBe(true)
+    expect(listener).toHaveBeenCalledTimes(5)
+  })
+
   it('shares the remote Magpie limit reading and restores the normal display when another provider is enabled', async () => {
     const source = reactive(remoteLimitSnapshot())
     const wrapper = mount(CodexAppearanceStudio, { props: { snapshot: source, mode: 'water' } })

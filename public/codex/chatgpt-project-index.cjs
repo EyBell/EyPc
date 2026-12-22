@@ -228,7 +228,7 @@ function createChatgptProjectIndex(dependencies = {}) {
     const index = readIndex()
     const recent = index.bindings
       .filter((binding) => binding.recencyMs > 0 && nowMs - binding.recencyMs <= CHATGPT_PROJECT_INDEX_MAX_AGE_MS)
-      .filter((binding) => !assignments.has(binding.threadId))
+      .filter((binding) => !assignments.has(binding.threadId) && !input.unverifiedProjects?.has(binding.threadId))
       .sort((left, right) => right.recencyMs - left.recencyMs)
       .slice(0, CHATGPT_PROJECT_INDEX_LIMIT)
     const admitted = []

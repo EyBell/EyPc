@@ -1,0 +1,238 @@
+import * as fs from 'node:fs'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { join, posix } from 'node:path'
+import { runInNewContext } from 'node:vm'
+import { describe, expect, it } from 'vitest'
+
+const require = createRequire(import.meta.url)
+const { createCodexSubagentDiscovery } = require('../../preload/codex/subagent-discovery.cjs')
+const { createCodexNativeRegistry } = require('../../preload/codex/native-registry.cjs')
+const { cloneCodexDesktopValue } = require('../../preload/codex/desktop-shadow.cjs')
+const id = '027941ac-0d52-4000-8000-000000000001'
+const other = '027941ac-0d52-4000-8000-000000000002'
+
+function inventory() {
+  let inode = 2
+  let reads = 0
+  let rows: unknown[] = []
+  const subject = createCodexSubagentDiscovery({
+    path: posix, validThreadId: Boolean,
+    fs: { readdirSync: () => ['state_5.sqlite'], statSync: () => ({ dev: 1, ino: inode }) },
+    DatabaseSync: class {
+      prepare() { return { all() { reads++; return rows } } }
+      close() {}
+    }
+  })
+  return {
+    read: (input: unknown[], previous?: unknown, options: object = {}) => {
+      rows = input
+      return subject.codexReadInventoryIndex('/fixture', () => true, { previous, ...options })
+    },
+    replace: () => inode++,
+    reset: () => subject.codexResetSubagentDiscovery(),
+    reads: () => reads
+  }
+}
+
+const baseRow = {
+  a: id, b: 0, c: 'user', d: 'provider', e: 'project', f: 1, g: 4, h: 4000, i: 4000,
+  j: null, k: null, l: null, m: 0, n: 0, o: 0
+}
+
+describe('native inventory identity and freshness', () => {
+  it('observes a committed WAL delta without a timestamp change and never leaks an uncommitted row', async () => {
+    const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite')
+    const directory = fs.mkdtempSync(join(tmpdir(), 'eypc-sync-wal-'))
+    const db = new DatabaseSync(join(directory, 'state_5.sqlite'))
+    try {
+      db.exec(`PRAGMA journal_mode=WAL;
+        CREATE TABLE threads(id TEXT PRIMARY KEY, archived INTEGER, thread_source TEXT,
+          model_provider TEXT, project_id TEXT, preview TEXT, updated_at INTEGER, updated_at_ms INTEGER,
+          recency_at_ms INTEGER, attached_thread_parent_id TEXT, is_pinned INTEGER);
+        CREATE TABLE thread_spawn_edges(child_thread_id TEXT, parent_thread_id TEXT, status TEXT);
+        CREATE TABLE thread_read_receipts(thread_id TEXT, revision INTEGER, first_unread_turn TEXT);`)
+      const insert = db.prepare("INSERT INTO threads VALUES (?,0,'user','p','a','visible',4,4000,4000,NULL,0)")
+      insert.run(id)
+      insert.run(other)
+      const reader = createCodexSubagentDiscovery({ path: posix, validThreadId: Boolean, DatabaseSync,
+        fs: { readdirSync: fs.readdirSync, statSync: fs.statSync } })
+      const read = (previous?: unknown) => reader.codexReadInventoryIndex(directory, () => true, { previous })
+      const first = await read()
+      db.exec('BEGIN IMMEDIATE')
+      db.prepare('UPDATE threads SET is_pinned=1, attached_thread_parent_id=? WHERE id=?').run(other, id)
+      db.prepare('INSERT INTO thread_read_receipts VALUES (?,1,?)').run(id, 'turn')
+      const pending = await read(first)
+      expect(pending.rows.get(id)).toBe(first.rows.get(id))
+      db.exec('COMMIT')
+      const committed = await read(pending)
+      expect(committed.rows.get(id)).toMatchObject({
+        updatedMs: 4000, pinned: 1, attachedParent: other, readRevision: 1, unread: 1
+      })
+      expect(committed.rows.get(other)).toBe(first.rows.get(other))
+      expect(first.rows.get(id)).toMatchObject({ pinned: 0, attachedParent: null, unread: 0 })
+      db.prepare('DELETE FROM threads WHERE id=?').run(id)
+      expect((await read(committed)).rows.has(id)).toBe(false)
+    } finally {
+      db.close()
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it('always reads again, shares equal rows only within the database, and drops missing members', async () => {
+    const api = inventory()
+    const first = await api.read([baseRow, { ...baseRow, a: other }])
+    const next = await api.read([{ ...baseRow }], first)
+    expect(api.reads()).toBe(2)
+    expect(next.rows).not.toBe(first.rows)
+    expect(next.rows.get(id)).toBe(first.rows.get(id))
+    expect(next.rows.has(other)).toBe(false)
+    api.replace()
+    const replaced = await api.read([baseRow], next)
+    expect(replaced.rows.get(id)).not.toBe(next.rows.get(id))
+    const superseded = api.read([baseRow], replaced)
+    api.reset()
+    expect(await superseded).toBeNull()
+  })
+
+  it.each([
+    ['b', 'archived', 1], ['c', 'kind', 'subagent'], ['d', 'provider', 'next'], ['e', 'project', 'new'],
+    ['f', 'visible', 0], ['g', 'updatedSecond', 7], ['h', 'updatedMs', 4001], ['i', 'recency', 4500],
+    ['j', 'attachedParent', other], ['k', 'spawnParent', other], ['l', 'spawnStatus', 'closed'],
+    ['m', 'readRevision', 1], ['n', 'unread', 1], ['o', 'pinned', 1]
+  ] as const)('recognizes an isolated %s change including null transitions', async (alias, field, value) => {
+    const api = inventory()
+    const previous = await api.read([baseRow])
+    const next = await api.read([{ ...baseRow, [alias]: value }], previous)
+    expect(next.rows.get(id)).not.toBe(previous.rows.get(id))
+    expect(next.rows.get(id)[field]).toBe(value)
+    expect(previous.rows.get(id)[field]).toBe(baseRow[alias])
+    const restored = await api.read([baseRow], next)
+    expect(restored.rows.get(id)).toEqual(previous.rows.get(id))
+  })
+
+  it('never accepts stale IDs, incomplete fields, over-limit coverage or witness path leakage', async () => {
+    const api = inventory()
+    const prev = await api.read([baseRow])
+    const invalid = { ...baseRow } as Partial<typeof baseRow>
+    delete invalid.m
+    for (const bad of [[invalid], [baseRow, baseRow], [{ ...baseRow, a: 'broken' }], [{ ...baseRow, b: 2 }]]) {
+      expect(await api.read(bad, prev)).toBeNull()
+    }
+    const witness = await api.read([{ ...baseRow, j: '/fixture/session', k: null, l: null, m: null, n: 0, o: 0, p: 0 }],
+      prev, { rosterWitness: true })
+    expect(witness.rows.get(id).rolloutPath).toBe('/fixture/session')
+    const fresh = await api.read([baseRow], witness)
+    expect(fresh.rows.get(id)).not.toHaveProperty('rolloutPath')
+    const big = Array.from({ length: 8193 }, (_, n) => ({ ...baseRow, a: n.toString(16).padStart(8, '0') + id.slice(8) }))
+    expect((await api.read(big, prev)).complete).toBe(false)
+  })
+})
+
+describe('native project snapshot reuse', () => {
+  function setup() {
+    let stamp = 1
+    let tableMissing = false
+    let changes: Record<string, unknown> = {}
+    let count = 0
+    const primary = '/fixture/root.json'
+    const registry = createCodexNativeRegistry({
+      fs: {
+        statSync: () => ({ isFile: () => true, dev: 3, ino: 2, birthtimeMs: 7, size: 10, mtimeMs: stamp, ctimeMs: stamp }),
+        readFileSync: () => JSON.stringify({
+          'local-projects': {}, 'thread-project-assignments': {}, 'project-order': [],
+          'projectless-thread-ids': [id], 'pinned-thread-ids': [other]
+        })
+      },
+      getPrimaryPath: () => primary, codexError: (code: string) => Object.assign(new Error(code), { code }),
+      codexRecord: (x: unknown) => x || {}, codexNativeString: (x: unknown) => typeof x === 'string' ? x : '',
+      validCodexThreadId: Boolean, codexNormalizeNativeRoot: (s: string) => s,
+      DatabaseSync: class {
+        prepare() {
+          return { all() {
+            count++
+            if (tableMissing) throw new Error('no such table: settings')
+            return Object.entries({
+              'local-projects': { p: { name: 'A', id: 'p', rootPaths: ['/p'] } },
+              'thread-project-assignments': { [id]: { projectId: 'p' } },
+              'project-order': ['p', 'p'], 'projectless-thread-ids': [other, other],
+              'pinned-thread-ids': [other, id], ...changes
+            }).map(([key, value]) => ({ key, value: JSON.stringify(value) }))
+          } }
+        }
+        close() {}
+      }
+    })
+    return {
+      count: () => count,
+      setMissing(missing: boolean) { tableMissing = missing; stamp++ },
+      change(data: Record<string, unknown>) { changes = data; stamp++ },
+      read: (includeThreadPins = false) => registry.readCodexNativeRegistry({ refresh: true, includeThreadPins }),
+      direct: () => registry.readCodexNativeRegistry()
+    }
+  }
+
+  it('falls back to the file when the settings table disappears and recovers on replacement', async () => {
+    const api = setup()
+    const first = await api.read()
+    api.setMissing(true)
+    const fallback = await api.read(true)
+    expect(fallback.projects).toEqual([])
+    expect([...fallback.projectlessThreadIds]).toEqual([id])
+    expect([...fallback.pinnedThreadOrder.keys()]).toEqual([other])
+    expect(api.direct().projects).toEqual([])
+    api.setMissing(false)
+    expect(await api.read()).toEqual(first)
+    expect(api.count()).toBe(3)
+  })
+
+  it('validates pins when requested even if the project projection was already cached', async () => {
+    const api = setup()
+    api.change({ 'pinned-thread-ids': {} })
+    expect((await api.read()).projects).toHaveLength(1)
+    await expect(api.read(true)).rejects.toThrow('protocol-error')
+    expect(api.count()).toBe(1)
+  })
+
+  it('isolates caller mutations and rechecks the settings signature and pin mode', async () => {
+    const api = setup()
+    const [a, b] = await Promise.all([api.read(), api.read()])
+    expect(api.count()).toBe(1)
+    const fingerprint = b.fingerprint
+    a.projects[0].roots[0] = 'bad'
+    a.projects[0].name = 'bad'
+    a.projectById.clear()
+    a.assignments.clear()
+    a.projectlessThreadIds.clear()
+    a.pinnedThreadOrder.set(id, 42)
+    for (const record of [b, api.direct(), await api.read()]) {
+      expect(record.projects[0]).toBe(record.projectById.get('p'))
+      expect(record.projects[0]).toMatchObject({ name: 'A', roots: ['/p'] })
+      expect(record.assignments.get(id)).toBe('p')
+      expect([...record.projectlessThreadIds]).toEqual([other])
+      expect(record.pinnedThreadOrder.size).toBe(0)
+    }
+    expect([...(await api.read(true)).pinnedThreadOrder.keys()]).toEqual([other, id])
+    api.change({ 'local-projects': { p: { name: 'B', id: 'p', rootPaths: ['/p'] } } })
+    expect((await api.read()).fingerprint).not.toBe(fingerprint)
+    expect(api.count()).toBe(2)
+    api.change({ 'thread-project-assignments': [] })
+    await expect(api.read()).rejects.toThrow('protocol-error')
+  })
+})
+
+it('keeps cross-realm objects, cycles, shared members and revision isolation in patch candidates', () => {
+  const original = runInNewContext(`(() => {
+    const member = { status: 'pending' }
+    const graph = { list: [member], members: new Set([member]), graph: new Map([[member, new Date(125)]]) }
+    graph.self = graph
+    return graph
+  })()`)
+  const copy = cloneCodexDesktopValue(original)
+  expect(copy.self).toBe(copy)
+  expect(copy.list[0]).not.toBe(original.list[0])
+  expect(copy.members.has(copy.list[0])).toBe(true)
+  expect(copy.graph.get(copy.list[0]).getTime()).toBe(125)
+  copy.list[0].status = 'completed'
+  expect(original.list[0].status).toBe('pending')
+})

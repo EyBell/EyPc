@@ -225,6 +225,9 @@ function mergeSession(agent, terminal, worktree, tabTitles, tabOrdinals, nativeP
     tabId,
     leafId: paneKey.slice(37),
     handle: HANDLE.test(handle) ? handle : '',
+    incarnationId: (typeof terminal.incarnationId === 'string'
+      ? terminal.incarnationId.trim()
+      : Number.isSafeInteger(terminal.incarnationId) ? String(terminal.incarnationId) : '').slice(0, 160),
     agentType,
     name: displayTitle(oscTitle, agentType, worktree.repo, tabTitle),
     projectName: textOf(worktree.repo).slice(0, 240),
@@ -394,6 +397,7 @@ function fingerprintOf(sessions) {
     session.lastUpdatedAt,
     session.lastQuestionAt,
     session.stateStartedAt,
+    session.completionId,
     session.projectName,
     session.worktreeId
   ])))

@@ -21,8 +21,8 @@ Truth status: `single-owner / current-resolved / deterministic-freshness-gated`
 | 原始来源 | 71 documents / 356 ordered / 230 RAW-parent / 126 source-only |
 | 当前核心版本 | `EyPc V7`（`V7`） |
 | 当前统一运行合同 | `task-state-v12 / companion-provider-registry-v1 / companion-task-topology-v2 / companion-task-kernel-v7 / companion-task-snapshot-v7 / companion-task-command-v1 / companion-task-subscribe-v1 / companion-task-ack-v2` |
-| 当前构建产物 | `host-1dd4ffcb7ece60788cc3 / renderer-3a80ef03a29448ca9bc3` · `artifact-ready` |
-| 当前构建时间 | `2026/12/13 12:09:36`（`2026-12-13T04:09:36.644Z`） |
+| 当前构建产物 | `host-2373eb316d6ec920fd54 / renderer-c7e626ca0a6524b1e47a` · `artifact-ready` |
+| 当前构建时间 | `2026/12/17 15:00:11`（`2026-12-17T07:00:11.017Z`） |
 | 新鲜度合同 | `deterministic-current-inputs; mismatch-fails-validate-requirements` |
 
 <details>
@@ -62,20 +62,20 @@ Truth status: `single-owner / current-resolved / deterministic-freshness-gated`
     "command": "companion-task-command-v1",
     "subscribe": "companion-task-subscribe-v1",
     "ack": "companion-task-ack-v2",
-    "host_asset": "host-1dd4ffcb7ece60788cc3",
-    "renderer_asset": "renderer-3a80ef03a29448ca9bc3",
+    "host_asset": "host-2373eb316d6ec920fd54",
+    "renderer_asset": "renderer-c7e626ca0a6524b1e47a",
     "artifact_state": "artifact-ready",
-    "built_at": "2026-12-13T04:09:36.644Z",
-    "built_at_local": "2026/12/13 12:09:36",
+    "built_at": "2026-12-17T07:00:11.017Z",
+    "built_at_local": "2026/12/17 15:00:11",
     "package_version": "0.1.0"
   },
   "content_digests": {
-    "requirement_registry": "423b4ffaf91a074f3c3d69b95b2b3ec3914891c600d17e1861df0f34512bf689",
+    "requirement_registry": "810148f55b2336a77f3cb604ddd6579d0d54627d89a79d0194a87cb311fbabae",
     "raw_sources": "4ac56d8edc3c83a513345ce470c3b7e5825d2f95e5af28ec57f4d7a764f75e00",
     "source_anchor_catalog": "75c5993c90ec2d03f22beadfce4424c18d33f4f590ba75f33e4dffb6082a26cd",
-    "product_body": "a60921ad86389e38d0efb68d0e49e2fe531856c275fded37d62f3fa5d9dff855",
+    "product_body": "5c547b43de339a3d820d8441dbef259b57027e5389bcbbd3c61bcf0f16018dc1",
     "architecture": "78972ed49557a40955ddee7fac1fd690313555a0a1012bf8581a8833a81c7a27",
-    "runtime_contract": "abfea0797188f2ee673b4ceb58b2bee7d9280d9daba8bff06edadacfea3f3696"
+    "runtime_contract": "d27c5e02269731eeeaeb602517dc75dcdc1079b102b577d3609d808d1a133b07"
   }
 }
 ```
@@ -267,9 +267,9 @@ Current increment authority: [1527-window-jump-workbench/spec.md](260724/1527-wi
 - 每个卡片、角标、attention、循环和快捷键都只请求打开根任务，绝不直达子任务。OS/Deep Link 接受只返回 `dispatched/pending`，不建立 read acknowledgement；只有 Codex 原生可见且带匹配 Turn/read 证据的回执才可确认 `opened/read`。V1 不提供子任务标题、重命名或操作，只显示一张根卡、第二行 `sub+N` 摘要；`memberCount/liveCount/attentionCount/errorCount` 进入悬停详情。RAW-217。
 - Codex 精确关联 side chat 的根卡展示：主任务为待输入（含审批）时保持该状态；其他主任务相位继续按成员聚合：活动子成员使根卡进行中/等待；历史已结束或未知子成员不能清除主任务当前 running/Goal。无子成员保持原行为；多个子成员仍按既有 attention/running/terminal 顺序聚合。成员自身因果、未读、根任务打开与活动成员归档保护不变；其他 Provider 的聚合不变。[Side phase RAW-001](requirements/codex-side-phase-raw-001.md#L1)。
 - 通用 Topology V2 只接纳 exact、同 Provider、同 family、父存在、非自身、无环且 generation 不倒退的关系，并把嵌套子任务解析至根；它不聚合状态。Codex 使用 App Server lineage；Cursor 使用 Hook 热关系与 inventory 冷复核；Claude 使用 `session_id + agent_id` 的 Subagent 生命周期。普通 ChatGPT 与 Claude Agent Teams 暂不生成关系。标题、路径、时间、模型和 UI 位置永远不能推断父子；无效关系只按 `standaloneEligible` 独立显示或匿名隔离。
-- Kernel V7 先做成员级因果归约，再按当前审批、普通输入、Plan 请求及实际轮次归并每个根任务。每个根只属于一个分组。当前请求可与正在运行或已完成的轮次并存，公开状态优先显示待输入或待确认，保留原生未读。请求关闭后回到当前活动或终态，进行中与等待之间不发布完成未读的中间帧。仅有 Plan 时适用[当前 Plan 展示条件](requirements/task-recovery-actions-raw-001.md#codex-native-plan-request-261125)。较新 default Turn 的结构化 `fileChange/patch_apply` 产生 `execution-start`，消费对应方案。普通补充问答保留方案。RAW-207。
+- Kernel V7 先做成员级因果归约，再按当前审批、普通输入、Plan 请求及实际轮次归并每个根任务。每个根只属于一个分组。当前请求可与正在运行或已完成的轮次并存。阻塞式输入、审批和 Plan 确认优先，保留原生未读。2026-12-15 用户确认的 [Codex 异步提问例外](261114/codex-state-sync/delivery.md#codex-async-compaction-261215) 限于同一轮提问后有明确执行进展，或同组其他成员仍有可核实的执行活动，且全组无阻塞式等待。此时根任务留在进行中，标题标记待回复。运行和待输入角标各按可打开的根任务计一次，待输入快捷入口保留。用户同日单项确认将[可打开的独立主对话](261114/codex-state-sync/delivery.md#codex-independent-question-261215)纳入异步提问补读。由代理创建时须核实未归档、无父级和当前打开资格，仅识别该对话同一轮的问题。机器子任务、内部评审、来源身份和未读规则保持不变。请求关闭后回到当前活动或终态，进行中与等待之间不发布完成未读的中间帧。仅有 Plan 时适用[当前 Plan 展示条件](requirements/task-recovery-actions-raw-001.md#codex-native-plan-request-261125)。较新 default Turn 的结构化 `fileChange/patch_apply` 产生 `execution-start`，消费对应方案。普通补充问答保留方案。RAW-207。
 - Cursor 子成员的 activity/terminal 时钟只取自身 inventory/Hook 证据，不以父卡 metadata 或扫描 acceptedAt 续期。Codex 发现器在既有候选/读取上限内连接完整嵌套后代；机器子任务同时携带历史 fork 和精确 parent 时，以 parent 归根，普通跨 session fork 的隔离规则保留。[状态修复记录](261018/task-state-repair/task-card.md#L1)。
-- RAW-165 separates transport observation from event-time causality. Inventory/read success never mints a newer terminal sequence；stable branch identity survives connector/Desktop/App Server lane changes，and the Kernel merges complete snapshots per branch using comparable Turn epochs so stale/inventory terminal cannot replace newer running or waiting。Parent attention priority is `waiting-approval > waiting-input/Plan > running > Goal > terminal`，Side live authority cannot leak into main，and Host push diagnostics call a proposal accepted only when the final canonical package matches；otherwise it is anonymously superseded。Claude exact completion/focus provides the hot unread edge described above。No new visible phase、60-second hold or higher polling frequency is introduced。
+- RAW-165 separates transport observation from event-time causality. Inventory/read success never mints a newer terminal sequence；stable branch identity survives connector/Desktop/App Server lane changes，and the Kernel merges complete snapshots per branch using comparable Turn epochs so stale/inventory terminal cannot replace newer running or waiting。Parent attention priority for blocking requests is `waiting-approval > waiting-input/Plan > running > Goal > terminal`，Side live authority cannot leak into main，and Host push diagnostics call a proposal accepted only when the final canonical package matches；otherwise it is anonymously superseded。Claude exact completion/focus provides the hot unread edge described above。No new visible phase、60-second hold or higher polling frequency is introduced。
 - RAW-166 makes the same branch gate bidirectional and lane-orthogonal. A later transport batch containing an older live Turn cannot clear newer waiting or reopen a newer terminal；a genuine newer Turn still advances immediately。Phase、unread and Goal merge independently，then the Kernel recomputes all derived branch fields，so a phase event with no unread/Goal observation cannot erase those authorities。Evidence Adapter diagnostics are `state-proposal/proposed` only；Codex and Claude provider events may say `accepted` only after their proposed fields match the committed canonical package，otherwise they say `superseded`。
 - Codex 原生 completed-unread 变化属于进程 Host authority：目录 `fs.watch` 首回调立即读取，已登记状态文件和 rollout decision 文件由 1 秒 `fs.watchFile` StatWatcher 补漏，watcher error 自动重建；Renderer 不持有 phase-only 周期恢复。persisted unread false→true 且任务仍 active 时，对同一匿名 key 定向复核 latest Turn，即使旧证据为 exact active/turn-started 也不能跳过；未读不直接虚构 terminal，更新正向序号仍拒绝迟到终态。私有 Branch Evidence 与同源公开 draft 在 Kernel 一次语义事务中提交，一次 source 变化最多一次 package revision，同值恢复信号零推送。 绑定恢复与未读文件变化的定向快照补回、通知诊断及待手测边界见 [已读联动修复](261105/codex-unread-linkage/task-card.md#L1)。
 - 静默 uTools 跳转由 Preload `onPluginEnter` 消费并直接进入 V7 命令链，独立于 Renderer 挂载。`unknown/verifying` 是单任务证据状态，成员缺口按来源证明。冷启动、重连、明确成员缺口由后台处理，恢复失败时只保留仍可信的来源快照。普通 `mainHide`、Float 关闭或 Renderer 重建保留进程缓存，真实进程退出后从各来源重建，动态任务状态仅保存在内存。RAW-181 划定唯一拓扑例外：Desktop Side→parent 恢复提示（仅 threadId/parentThreadId/observedAt，上限 200、TTL 48h）有界持久化，重载后据此重新 follow 并走既有定向 latest-Turn 校验；提示本身不产生 running/unread/waiting，严格法定人数清退原样适用且清退同步删除持久化条目。

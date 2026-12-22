@@ -1455,7 +1455,7 @@ async function checkColdRolloutAdmission(require, source, fixture) {
     let parent = 'original-parent'
     let statReads = 0
     let backgroundProbes = 0
-    const { probe, sync } = entry.runInNewContext({
+    const context = {
       process: { platform: 'darwin' },
       execFile(command, args, { timeout }, callback) {
         assert.equal(command, '/usr/sbin/lsof')
@@ -1498,7 +1498,11 @@ async function checkColdRolloutAdmission(require, source, fixture) {
       CODEX_MISSING_ACTIVITY_MAPPING_RETENTION_MS: 120_000,
       codexArmRolloutDecisionWatcher() {}, codexArmRolloutFileWatcher() {},
       codexRestoreRolloutFallback() {}, recordCodexTaskSync() {}
+    }
+    context.codexRolloutObserver = require('./codex/rollout-observer.cjs').createRolloutObserver({
+      ...context, ownPidOf: () => context.codexProcess?.pid, resolve: context.codexThreadRolloutCandidate
     })
+    const { probe, sync } = entry.runInNewContext(context)
     const latest = new Map([[threadId, turn]])
     const listed = [...earlier, thread]
     const opened = await probe(listed, {
@@ -1823,6 +1827,7 @@ async function checkVerifiedInventorySharing(require, source) {
     setTimeout(callback) { queueMicrotask(callback) },
     codexRestoreDesktopSideRelationHints() {}, codexRuntimeDiagnostics: null, codexPinObserver: null,
     codexStateSqliteDirectory: () => '/synthetic', readCodexAttachedSides: () => attachedSample,
+    inventoryWork: require('./codex/inventory-work.cjs').createInventoryWork({}),
     codexInventoryThreadTopologyModule: inventoryTopology, codexSubagentDiscovery: null,
     requestCodexPinReconciliation() {},
     codexPinBridgeModule: { CODEX_PINNED_SECTION_ID: 'pinned' },
@@ -2051,6 +2056,7 @@ async function checkVerifiedInventorySharing(require, source) {
       nativeSample: () => codexNativeInventorySample,
       setNativeSample(sample) { codexNativeInventorySample = sample }
     })`).runInNewContext({
+    resourceUsage: require('./codex/resource-usage.cjs').createResourceUsage({}),
     codexNativeInventoryCoverageWake: null, codexNativeRosterRefreshVersion: null,
     codexLastNativeInventoryCoverageAt: now, codexNativeInventoryWake: null,
     codexNativeInventoryWakePending: false, CODEX_MISSING_ACTIVITY_MAPPING_RETENTION_MS: 4000, CODEX_NATIVE_INDEX_WAKE_DELAY_MS: 80,
@@ -2275,6 +2281,7 @@ scanVerifiedCodexInventory`)
     if (restoredSide) retired.set(restored.id, 'archive-inventory-confirmed')
     const context = {
       codexInventoryRelationRevision: 1, codexInventoryArchiveRevision: 1, codexInventoryRefreshPending: false,
+      inventoryWork: require('./codex/inventory-work.cjs').createInventoryWork({}),
       codexRosterForPreflight: null, codexVerifiedInventoryInFlight: null,
       codexDesktopBridge: null, runtimeDiagnostics: { record() {} },
       codexThreadTurnStatusDirty: new Map(), codexIndexedInventoryRows: new WeakSet(),
@@ -2707,7 +2714,7 @@ function checkHotUpdateModeEvidence(source) {
   return 12
 }
 
-function checkRolloutFileWatcher(source) {
+function checkRolloutFileWatcher(require, source) {
   const closeStart = source.indexOf('function codexCloseRolloutFileWatcher(')
   const closeEnd = source.indexOf('\nfunction codexClearRolloutDecisionTrackers(', closeStart)
   const watchStart = source.indexOf('function codexArmRolloutFileWatcher(')
@@ -2720,10 +2727,10 @@ function checkRolloutFileWatcher(source) {
   const files = new Map()
   const polls = new Map()
   const refreshes = []
-  const { arm, armFile, close } = new Script(`${source.slice(closeStart, closeEnd)}
+  const entry = new Script(`${source.slice(closeStart, closeEnd)}
     ${source.slice(watchStart, watchEnd)}
     ({ arm: codexArmRolloutDecisionWatcher, armFile: codexArmRolloutFileWatcher, close: codexCloseRolloutDecisionTracker })`)
-    .runInNewContext({
+  const context = {
       path: { dirname, basename }, process: { platform: 'darwin' }, queueMicrotask,
       codexRolloutDecisionTrackers: trackers, codexRolloutFileWatchers: files,
       codexDeferredRolloutObservations: new Map(),
@@ -2740,7 +2747,9 @@ function checkRolloutFileWatcher(source) {
           polls.delete(target)
         }
       }
-    })
+  }
+  context.codexRolloutObserver = require('./codex/rollout-observer.cjs').createRolloutObserver(context)
+  const { arm, armFile, close } = entry.runInNewContext(context)
   const [first, second, third] = trackers.values()
   for (const tracker of trackers.values()) arm(tracker)
   armFile(first)
@@ -4272,6 +4281,7 @@ async function checkProviderPreflightIsolation(require, source) {
   let recorded
   const preflight = new Script(`${source.slice(start, end)}
     preflightCompanionTaskPackageV7`).runInNewContext({
+    resourceUsage: require('./codex/resource-usage.cjs').createResourceUsage({}),
     codexRecord: value => value || {}, companionTaskConfiguration: () => ({ enabled: true, providers, dynamicTaskWindowHours: 24 }),
     readCompanionCodexPreflightSnapshotV7: async () => ({ provider: 'codex', status: 'ready',
       value: { threads, sourceFingerprint: 'current-source', activityGeneration: 30 } }),
@@ -5595,7 +5605,7 @@ export async function checkCompanionLifecycles(assetRoot) {
   checked += await checkColdInventoryTopologyFence(require, source)
   checked += await checkHotTargetedInventory(require, source)
   checked += checkHotUpdateModeEvidence(source)
-  checked += checkRolloutFileWatcher(source)
+  checked += checkRolloutFileWatcher(require, source)
   checked += await checkReinstallLiveParity(require, source, fixture)
   checked += checkNativePinStateWatcher(require)
   checked += await checkNativePinLifecycle(require, fixture)

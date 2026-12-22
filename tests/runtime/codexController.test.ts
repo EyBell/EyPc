@@ -318,6 +318,34 @@ describe('Codex controller', () => {
     controller.dispose()
   })
 
+  it.each([true, false])('inspects each enabled provider once at startup (install port %s)', async hasInstaller => {
+    const state = createInitialState(1)
+    state.activeTab = 'codex'
+    state.codex.settings.providers = { codex: true, claude: true, cursor: true, orca: true }
+    const inspectClaude = vi.fn(async () => ({ ...emptyClaudeEnvironment(), installed: true, hooks: 'installed' as const }))
+    const inspectCursor = vi.fn(async () => ({ hooks: 'installed' as const }))
+    const inspectOrca = vi.fn(async () => ({ available: true, reason: 'ready' }))
+    const install = hasInstaller ? vi.fn(async () => ({ ok: true })) : undefined
+    const read = vi.fn()
+    const controller = createCodexController({
+      platform: {
+        codex: { readSnapshot: async () => ({ ok: false, receivedAt: Date.now(), error: { code: 'unavailable', message: '未运行' } }), close() {} },
+        claude: { install, inspect: inspectClaude, readCodeSnapshot: read, readCodeUnread: read, close() {} },
+        cursor: { install, inspect: inspectCursor, readInventory: read, close() {} },
+        orca: { inspect: inspectOrca, readInventory: read, close() {} }
+      } as unknown as EypcPlatformApi,
+      getAppState: () => state, save() {}, notify() {}, setMessage() {}
+    })
+    try {
+      controller.start()
+      controller.start()
+      await new Promise<void>(resolve => setImmediate(resolve))
+      if (install) expect(install).toHaveBeenCalledTimes(2)
+      for (const inspect of [inspectClaude, inspectCursor, inspectOrca]) expect(inspect).toHaveBeenCalledTimes(1)
+      expect(read).not.toHaveBeenCalled()
+    } finally { controller.dispose() }
+  })
+
   it('inspects registration after an unsuccessful automatic hook install', async () => {
     const state = createInitialState(1)
     state.activeTab = 'codex'

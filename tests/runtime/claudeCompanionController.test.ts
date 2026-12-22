@@ -60,6 +60,7 @@ function codeSession(seed: CodeSeed) {
 }
 
 interface HarnessOptions {
+  install?: (() => Promise<{ ok: boolean }>) | null
   claudeEnabled?: boolean
   bridgeAbsent?: boolean
   codeSessions?: CodeSeed[]
@@ -198,7 +199,7 @@ function harness(options: HarnessOptions = {}) {
     watchEvents: (listener: () => void) => { eventListeners.push(listener); return () => undefined },
     watchCodeSessions: (listener: (delta?: CompanionTaskMutationDelta) => void) => { codeListeners.push(listener); return () => undefined },
     watchCodeUnread: (listener: () => void) => { unreadListeners.push(listener); return () => undefined },
-    install: () => ({ ok: true }),
+    install: options.install === null ? undefined : options.install ?? (() => ({ ok: true })),
     uninstall: () => ({ ok: true }),
     openTask: async (sessionId: string) => {
       openCalls.push(sessionId)
@@ -450,6 +451,7 @@ function harness(options: HarnessOptions = {}) {
     publishKernelEvidence()
   }
   const platform = {
+    float: { setCrossDesktopPin: () => false },
     codex: {
       readSnapshot: async (input: Record<string, boolean>) => input.includeThreads
         ? {
@@ -575,6 +577,24 @@ describe('Claude tasks through the V6 Kernel', () => {
       unread: context.unreadReads()
     }).toEqual({ inspect: 1, code: 0, state: 0, unread: 0 })
     context.controller.dispose()
+  })
+
+  it.each(['installed', 'failed', 'unsupported', 'disposed'])('inspects Claude registration once after startup settles (%s)', async outcome => {
+    let resolve!: (result: { ok: boolean }) => void
+    let reject!: (error: Error) => void
+    const gate = new Promise<{ ok: boolean }>((accept, fail) => { resolve = accept; reject = fail })
+    const context = harness({ kernelActions: true, install: outcome === 'unsupported' ? null : () => gate })
+    context.controller.start()
+    context.controller.start()
+    await settle()
+    expect(context.inspectReads()).toBe(outcome === 'unsupported' ? 1 : 0)
+    if (outcome === 'disposed') context.controller.dispose()
+    if (outcome === 'failed') reject(new Error('registration failed'))
+    else resolve({ ok: true })
+    await settle()
+    expect(context.inspectReads()).toBe(outcome === 'disposed' ? 0 : 1)
+    expect([context.codeReads(), context.stateReads(), context.unreadReads()]).toEqual([0, 0, 0])
+    if (outcome !== 'disposed') context.controller.dispose()
   })
 
   it('accepts Host evidence updates without starting Renderer-side Claude task readers or watchers', async () => {

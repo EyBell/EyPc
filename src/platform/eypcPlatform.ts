@@ -444,10 +444,11 @@ export interface CompanionTaskKernelBridge {
   }>
   getLatest(): CompanionTaskSnapshotV6
   subscribe(afterRevision: number, listener: (value: CompanionTaskSnapshotV6) => void): () => void
-  acknowledge(input: { consumer: string; revision: number }): boolean
+  acknowledge(input: { consumer: string; revision: number; sampledAt?: number }): boolean
   acknowledge(input: {
     consumer: 'main-visible'
     revision: number
+    sampledAt?: number
     presentation: 'visible' | 'hidden' | 'not-in-viewport' | 'not-displayed' | 'empty'
     activeCount?: number
     countStatus?: 'mismatch'

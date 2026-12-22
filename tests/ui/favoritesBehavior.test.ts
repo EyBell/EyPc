@@ -67,6 +67,16 @@ describe('favorite tree accessibility and inline rename', () => {
     })
     const input = wrapper.get('input.favorite-inline-rename')
     await input.setValue('归档')
+    for (const init of [
+      { key: 'Enter', isComposing: true }, { key: 'Enter', altKey: true },
+      { key: 'Escape', isComposing: true }, { key: 'Escape', shiftKey: true }
+    ]) {
+      const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init })
+      input.element.dispatchEvent(event)
+      expect(event.defaultPrevented).toBe(false)
+    }
+    expect(wrapper.emitted('saveRename')).toBeUndefined()
+    expect(wrapper.emitted('cancelRename')).toBeUndefined()
     await input.trigger('keydown', { key: 'Enter' })
     expect(wrapper.emitted('updateRename')?.at(-1)).toEqual(['归档'])
     expect(wrapper.emitted('saveRename')).toHaveLength(1)

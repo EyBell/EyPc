@@ -1,5 +1,7 @@
 'use strict'
 
+const { measureParse } = require('./resource-usage.cjs')
+
 const { compareCodexTurnOrder } = require('../companion/branch-causality.cjs')
 const { codexRolloutTurnStart } = require('./rollout-evidence.cjs')
 
@@ -10,7 +12,7 @@ const { codexRolloutTurnStart } = require('./rollout-evidence.cjs')
  *
  * `task_started`/`task_complete`/`turn_aborted` are hard phase boundaries.
  * Between boundaries, any live-stream event (agent message, reasoning, tool
- * call, patch apply, token count) or response item (tool call, function
+ * call, patch apply) or response item (tool call, function
  * call, reasoning) counts as a live append that keeps the phase `active` --
  * this is what lets a caller tell "still streaming" apart from "the last
  * boundary was a completion and nothing has happened since."
@@ -35,7 +37,57 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
     throw new TypeError('codex rollout runtime state requires record and rolloutTimestampMs')
   }
 
-  function codexRolloutRuntimeStateText(text, appendedBytes = 0, orderedTurn, observedTurnId = '') {
+  // Only the live, paired notification can defer a loss-of-writer fallback.
+  // It never grants activity, updates progress or extends a previous item.
+  function closeCompaction(tracker, outcome) {
+    const guard = tracker?.compaction
+    if (!guard) return
+    clearTimeout(guard.timer)
+    delete tracker.compaction
+    if (outcome && guard.current()) guard.recheck(outcome)
+    // Never re-enter a file watcher or a terminal reducer mid-commit.
+    if (guard.onRelease) queueMicrotask(guard.onRelease)
+  }
+
+  function protectCompaction(tracker) {
+    const guard = tracker?.compaction
+    if (!guard) return false
+    if (!guard.current()) closeCompaction(tracker)
+    else if (Date.now() >= guard.expiresAt) closeCompaction(tracker, 'expired')
+    else return true
+    return false
+  }
+
+  function compactionItem(tracker, turnId, itemId, started) {
+    if (!tracker || typeof turnId !== 'string' || !turnId || turnId.length > 200
+      || typeof itemId !== 'string' || !itemId || itemId.length > 512) return
+    const guard = tracker.compaction
+    if (guard?.turnId === turnId && guard.itemId === itemId) {
+      if (!started) closeCompaction(tracker, 'completed')
+      return
+    }
+    // A late start after completion, a duplicate start, and overlapping
+    // items cannot keep a silent Turn alive indefinitely.
+    const scope = dependencies.compactionScope?.(tracker, turnId)
+    if (!scope) return
+    if (tracker.compactionTurn !== turnId) {
+      tracker.compactionTurn = turnId
+      tracker.compactionSeen = new Set()
+    }
+    const seen = tracker.compactionSeen
+    if (seen.has(itemId) || seen.size >= 32) return
+    seen.add(itemId)
+    if (!started || protectCompaction(tracker)) return
+    const entry = { ...scope, turnId, itemId, expiresAt: Date.now() + scope.limitMs }
+    tracker.compaction = entry
+    entry.timer = setTimeout(() => {
+      if (tracker.compaction === entry) closeCompaction(tracker, 'expired')
+    }, scope.limitMs)
+    entry.timer.unref?.()
+    scope.started()
+  }
+
+  function codexRolloutRuntimeStateText(text, appendedBytes = 0, orderedTurn, observedTurnId = '', reader) {
     const state = {
       known: false,
       phase: 'unknown',
@@ -102,11 +154,13 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
       )
       return order === 'newer' || (order === 'older' && !usePreviousEnd) ? order : 'unknown'
     }
-    for (const line of text.split('\n')) {
+    const lines = text.split('\n')
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]
       lineEnd += line.length + 1
       if (!line || line.length > MAX_ROLLOUT_RUNTIME_LINE_BYTES) continue
       let parsed
-      try { parsed = JSON.parse(line) } catch { continue }
+      try { parsed = reader ? reader.parse(line, lines.length - i) : JSON.parse(line) } catch { continue }
       const source = record(parsed)
       const payload = record(source.payload)
       const turnId = typeof payload.turn_id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(payload.turn_id)
@@ -117,6 +171,17 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
         payload.started_at,
         payload.completed_at
       )
+      // A persisted completion can close an already observed live item.
+      // Even in a truncated tail it cannot establish or renew a running Turn.
+      if (source.type === 'event_msg' && payload.type === 'item_completed'
+        && /^context_?compaction$/i.test(String(payload.item?.type || ''))) {
+        const itemId = payload.item.id
+        if (turnId && typeof itemId === 'string' && itemId.length > 0 && itemId.length <= 512
+          && appendedBytes > 0 && Buffer.byteLength(text.slice(lineEnd)) < appendedBytes) {
+          state.compactionEnd = { turnId, itemId }
+        }
+        continue
+      }
       // A truncated prefix can leave the active phase undecided. An item
       // naming the observed Turn still supplies its own progress clock.
       if (turnId && turnId === observedTurnId && observedAt > 0 && (source.type === 'event_msg'
@@ -285,6 +350,20 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
     return state
   }
 
+  // An early writer sample must already cover this exact start. A live
+  // item without a start, a later start, or a terminal cannot use it.
+  function matchesFirstTurnStart(text, turn, sampledAt) {
+    if (!turn?.id || !(turn.startedAt > 0) || turn.interruptedAt || turn.completedAt
+      || ![1, 1000].includes(turn.turnStartedAtPrecisionMs)) return false
+    const runtime = codexRolloutRuntimeStateText(text)
+    if (!runtime.known || runtime.phase !== 'active' || runtime.turnOrderUnclear || runtime.pendingStart
+      || runtime.turnId !== turn.id || runtime.turnStartedAtPrecisionMs !== 1
+      || !(runtime.startedAt > 0 && runtime.startedAt <= sampledAt)) return false
+    return turn.turnStartedAtPrecisionMs === 1000
+      ? Math.floor(runtime.startedAt / 1000) === Math.floor(turn.startedAt / 1000)
+      : runtime.startedAt === turn.startedAt
+  }
+
   function codexRolloutRuntimeForTurn(runtime, input = {}) {
     if (!runtime?.known) return null
     const appended = input.appended === true && runtime.appended === true
@@ -360,7 +439,9 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
 
   return {
     revision: CODEX_ROLLOUT_RUNTIME_STATE_REVISION,
-    codexRolloutRuntimeStateText,
+    codexRolloutRuntimeStateText: measureParse(codexRolloutRuntimeStateText),
+    matchesFirstTurnStart,
+    compactionItem, protectCompaction, closeCompaction,
     codexRolloutRuntimeForTurn,
     codexRolloutPendingRootStart,
     codexRolloutTerminalForInventory

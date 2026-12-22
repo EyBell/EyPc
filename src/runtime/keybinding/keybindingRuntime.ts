@@ -1,5 +1,5 @@
 import { FEATURE_MODULE_IDS, type AppTabId, type FeatureConfig, type KeybindingOverride, type ShortcutProfileId, type ShortcutProfileMap } from '../../domain/types'
-import { normalizeShortcutId } from '../../domain/shortcuts'
+import { isCompleteShortcutId, normalizeShortcutId } from '../../domain/shortcuts'
 import { createCommandCatalogV7, type CommandCatalogV7 } from '../command/commandCatalog'
 import { LAYER_LABELS, LAYER_PRIORITY, resolveLayerStackV7 } from '../command/layerStack'
 import type { CommandDescriptorV7, CommandExecutionOwner, CommandSurfaceExecutionOwnersV7, CommandSurfaceIdV7, KeybindingLayerId } from '../command/types'
@@ -756,6 +756,7 @@ function sortedCandidates(
   surfaceId: CommandSurfaceIdV7
 ): KeybindingDefinition[] {
   const normalized = normalizeShortcutId(shortcutId)
+  if (!isCompleteShortcutId(normalized)) return []
   const resolvedContext = resolveKeybindingContextV7(context)
   // A modal barrier has already removed every lower feature layer. Its own
   // user-rebound commands must remain resolvable while an input has focus.
@@ -763,7 +764,7 @@ function sortedCandidates(
   return bindings
     .filter((item) => keybindingAvailableOnSurfaceV7(item, surfaceId))
     .filter((item) => resolvedContext.activeLayers.includes(item.layer))
-    .filter((item) => item.shortcutId === normalized || item.shortcutId === '*')
+    .filter((item) => item.shortcutId === normalized || (item.shortcutId === '*' && item.source === 'system'))
     .filter((item) => {
       try {
         return evaluateWhenExpression(item.when, resolvedContext)

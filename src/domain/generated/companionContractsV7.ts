@@ -58,6 +58,9 @@ export interface CompanionInteractionEvidenceV1 {
   taskKey: string
   branchRef: string
   interactionRef: string
+  /** Private, exact Codex async question on the same member and Turn. */
+  asyncTurnKey?: string
+  executionContinued?: true
   kind: CompanionInteractionKindV1
   state: CompanionInteractionStateV1
   sequence: number

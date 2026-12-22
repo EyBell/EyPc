@@ -165,6 +165,9 @@ function normalizeCompanionInteractionEvidenceV1(value, expectedProvider = '') {
     taskKey: value.taskKey,
     branchRef: value.branchRef,
     interactionRef: value.interactionRef.toLowerCase(),
+    ...(provider === 'codex' && value.exact === true && value.kind === 'user-input' && value.state === 'opened'
+      && typeof value.asyncTurnKey === 'string' && /^[a-f0-9]{32}$/.test(value.asyncTurnKey)
+      ? { asyncTurnKey: value.asyncTurnKey, ...(value.executionContinued === true ? { executionContinued: true } : {}) } : {}),
     kind: value.kind,
     state: value.state,
     sequence: value.sequence,

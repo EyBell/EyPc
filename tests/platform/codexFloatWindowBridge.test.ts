@@ -22,6 +22,7 @@ interface Rect {
 const floatBridgeSentByIpc = new WeakMap<Map<string, (...args: unknown[]) => void>, Array<{ channel: string; payload: any }>>()
 
 interface FloatProtocolState {
+  latestTaskRevision?: number
   presentationId?: number
   windowGeneration?: number
   transition?: { id?: number; phase?: string }
@@ -36,7 +37,7 @@ function acknowledgeFloatPresentation(ipcHandlers: Map<string, (...args: unknown
   const presentationId = state?.presentationId
   const windowGeneration = state?.windowGeneration
   if (!Number.isInteger(presentationId) || !Number.isInteger(windowGeneration)) return
-  ipcHandlers.get('eypc-float:presentation-ready')?.({}, { id: presentationId, windowGeneration })
+  ipcHandlers.get('eypc-float:presentation-ready')?.({}, { id: presentationId, windowGeneration, packageRevision: state?.latestTaskRevision })
 }
 
 function acknowledgeFloatTransition(ipcHandlers: Map<string, (...args: unknown[]) => void>) {
@@ -45,7 +46,9 @@ function acknowledgeFloatTransition(ipcHandlers: Map<string, (...args: unknown[]
   const windowGeneration = state?.windowGeneration
   if (!transition || (transition.phase !== 'expanding' && transition.phase !== 'collapsing')) return
   if (!Number.isInteger(transition.id) || !Number.isInteger(windowGeneration)) return
-  ipcHandlers.get('eypc-float:transition-ready')?.({}, { id: transition.id, windowGeneration })
+  ipcHandlers.get('eypc-float:transition-ready')?.({}, {
+    id: transition.id, windowGeneration, presentationId: state?.presentationId, packageRevision: state?.latestTaskRevision
+  })
 }
 
 const TEST_RUNTIME_IDENTITY = {
@@ -330,6 +333,7 @@ function loadPreloadHarness(options: { minimumY?: number; leftoverWindows?: Arra
   ]
   let floatBounds: Rect | null = null
   let floatDestroyed = false
+  let nativeVisible = false
   const paintImage = (width: number, height: number): any => ({
     getSize: () => ({ width, height }),
     isEmpty: () => false,
@@ -344,6 +348,7 @@ function loadPreloadHarness(options: { minimumY?: number; leftoverWindows?: Arra
   })
   const floatWindow = {
     isDestroyed: () => floatDestroyed,
+    isVisible: () => nativeVisible && !floatDestroyed,
     getBounds: () => ({ ...(floatBounds as Rect) }),
     setBounds: vi.fn((bounds: Rect) => {
       if (!Object.values(bounds).every(Number.isInteger)) throw new TypeError('Rectangle requires integer coordinates')
@@ -353,10 +358,10 @@ function loadPreloadHarness(options: { minimumY?: number; leftoverWindows?: Arra
     setAlwaysOnTop: vi.fn(),
     isAlwaysOnTop: vi.fn(() => true),
     setVisibleOnAllWorkspaces: vi.fn(),
-    show: vi.fn(),
-    hide: vi.fn(),
+    show: vi.fn(() => { nativeVisible = true }),
+    hide: vi.fn(() => { nativeVisible = false }),
     focus: vi.fn(),
-    showInactive: vi.fn(),
+    showInactive: vi.fn(() => { nativeVisible = true }),
     setOpacity: undefined as ((value: number) => void) | undefined,
     webContents: {
       send: vi.fn((channel: string, payload: unknown) => sent.push({ channel, payload })),
@@ -373,6 +378,7 @@ function loadPreloadHarness(options: { minimumY?: number; leftoverWindows?: Arra
     createBrowserWindow: vi.fn((_url: string, options: Rect, loaded: () => void) => {
       windowLoadedCallbacks.push(loaded)
       floatDestroyed = false
+      nativeVisible = false
       floatBounds = nativeBounds({ x: options.x, y: options.y, width: options.width, height: options.height })
       return floatWindow
     }),
@@ -512,7 +518,7 @@ function loadFloatRendererPreloadHarness(platform = 'darwin', renderOptions: { x
       observeInteraction(event: string, details: Record<string, unknown>): boolean
       getHealth(): { heartbeatSequence: number; lastHeartbeatAckAt: number }
       getSnapshot(): Record<string, any> | null
-      ackTaskSnapshot(stage: 'applied' | 'rejected' | 'visible', revision: number, details?: string | { keys: string[]; rows?: Array<{ key: string; phase?: string; semanticRevision?: number | null; group?: string; pinSource?: string; pinned?: boolean }> }): boolean
+      ackTaskSnapshot: NonNullable<NonNullable<Window['eypcFloat']>['ackTaskSnapshot']>
       onSnapshot(listener: (value: Record<string, any>) => void): () => void
     },
     ipcHandlers,
@@ -636,7 +642,10 @@ describe('Codex float preload sizing', () => {
     renderer.ipcHandlers.get(initial!.channel)?.({}, initial!.payload)
     const revision = host.taskKernel.getLatest().packageRevision
     const semanticRevision = host.taskKernel.getLatest().tasks[0].semanticRevision
+    // The bridge must reject a legacy message even from a caller outside TypeScript.
+    expect(Reflect.apply(renderer.bridge.ackTaskSnapshot, renderer.bridge, ['visible', revision, { keys: [key] }])).toBe(false)
     expect(renderer.bridge.ackTaskSnapshot('visible', revision, {
+      sampledAt: Date.now(), expansionId: 1, firstFrame: true, tab: 'dynamic',
       keys: [key, 'invalid'],
       rows: [{ key, phase: 'running', semanticRevision, group: 'active', pinSource: 'native', pinned: true },
         { key: 'invalid', phase: 'running', semanticRevision }]
@@ -657,8 +666,18 @@ describe('Codex float preload sizing', () => {
     host.ipcHandlers.get('eypc-float:presentation-ready')?.({}, { id: collapsed.presentationId, windowGeneration: collapsed.windowGeneration })
     setExpansion(host.ipcHandlers, true, false, false)
     const expanding = latestState()
-    host.ipcHandlers.get('eypc-float:transition-ready')?.({}, { id: expanding.transition.id, windowGeneration: expanding.windowGeneration })
+    // A stale frame must not complete the current expansion.
+    host.ipcHandlers.get('eypc-float:transition-ready')?.({}, {
+      id: expanding.transition.id, windowGeneration: expanding.windowGeneration,
+      presentationId: expanding.presentationId, packageRevision: revision - 1
+    })
+    expect(latestState().transition.phase).toBe('expanding')
+    acknowledgeFloatTransition(host.ipcHandlers)
     expect(latestState()).toMatchObject({ expanded: true, nativeVisible: true })
+    host.floatWindow.hide()
+    deliver()
+    expect(records()).toHaveLength(0)
+    host.floatWindow.showInactive()
     deliver({ windowGeneration: Number(ack.payload.windowGeneration) + 1 })
     deliver({ builtAt: '2026-11-23T02:00:01.000Z' })
     deliver({ keys: ['b'.repeat(32)] })

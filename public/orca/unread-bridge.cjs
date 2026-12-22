@@ -180,16 +180,19 @@ function createUnreadBridge(dependencies = {}) {
       const state = textOf(session.state).toLowerCase()
       // Projected session.state is the source. working+monitoring stays working.
       if (state === 'working') {
-        remember(paneKey, { ...current, seenWorkingAt: now, completionEpoch: 0 })
+        const seenWorkingAt = current.completionEpoch > 0
+          ? Math.max(now, current.seenWorkingAt, current.completionEpoch + 1, current.viewedAt + 1)
+          : Math.max(now, current.seenWorkingAt)
+        remember(paneKey, { ...current, seenWorkingAt, completionEpoch: 0 })
         continue
       }
       if (state !== 'done') continue
       if (current.seenWorkingAt > 0 && current.completionEpoch === 0) {
-        current.completionEpoch = now
+        current.completionEpoch = Math.max(now, current.seenWorkingAt, current.viewedAt + 1)
         remember(paneKey, current)
       }
       // unreadExplicit is "CLI sent a boolean", not "the pane is unread".
-      if (session.unreadExplicit === true) continue
+      if (session.unreadExplicit === true || session.nativeUnread === true) continue
       if (current.seenWorkingAt > 0 && current.completionEpoch > current.viewedAt) {
         session.unread = true
       } else if (current.completionEpoch > 0 && current.viewedAt >= current.completionEpoch) {
@@ -205,7 +208,7 @@ function createUnreadBridge(dependencies = {}) {
     const key = paneKeyOf(paneKey)
     if (!initialized || !key) return emptyRecord()
     const current = recordOf(records.get(key) || emptyRecord())
-    const next = { ...current, viewedAt: timeOf(viewedAt) || clock() }
+    const next = { ...current, viewedAt: Math.max(current.viewedAt, timeOf(viewedAt) || clock()) }
     remember(key, next)
     schedulePersist()
     return next

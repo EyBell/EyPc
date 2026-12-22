@@ -1,7 +1,12 @@
 'use strict'
 
 const { resolveSqliteBin, querySqliteCli } = require('../sqlite-readonly.cjs')
+const { createInventoryReader } = require('./inventory-reader.cjs')
+const usage = require('./resource-usage.cjs')
 const SPAWN_EDGE_BATCH_SIZE = 128
+// The ancestry query sends only one UUID per row. Keep the query below
+// 24 KiB even on the CLI, without changing status-pair paging or its limits.
+const SPAWN_PARENT_BATCH_SIZE = 512
 const SPAWN_EDGE_MAX_PAIRS = 512
 const INVENTORY_INDEX_LIMIT = 8192
 const NATIVE_THREAD_ID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i
@@ -83,15 +88,21 @@ function codexThreadSourceKind(value) {
   return 'unknown'
 }
 
+function codexCoverageParent(row, retained, now, id = row.id) {
+  if (row.archived || row.kind === 'guardian_review') return null
+  const parent = row.attachedParent || row.spawnParent
+  const recent = Math.max(row.updatedMs || row.updatedSecond * 1_000, row.recency || 0)
+    >= now - CODEX_SUBAGENT_DISCOVERY_MAX_AGE_MS
+  if (!parent || !row.attachedParent && row.spawnStatus === 'closed' && !recent && !retained?.has(id)) return null
+  return parent
+}
+
 function codexInventorySideCoverage(index, rootIds, resolved, retained, now = Date.now()) {
   if (!index?.complete) return null
   const missing = new Map()
   for (const [id, row] of index.rows) {
-    if (row.archived || row.kind === 'guardian_review') continue
-    const parent = row.attachedParent || row.spawnParent
-    const recent = Math.max(row.updatedMs || row.updatedSecond * 1_000, row.recency || 0)
-      >= now - CODEX_SUBAGENT_DISCOVERY_MAX_AGE_MS
-    if (!parent || !row.attachedParent && row.spawnStatus === 'closed' && !recent && !retained.has(id)) continue
+    const parent = codexCoverageParent(row, retained, now, id)
+    if (!parent) continue
     const seen = new Set([id])
     let root = parent
     while (root && !rootIds.has(root) && !seen.has(root)) {
@@ -171,6 +182,91 @@ async function readSpawnEdgeBatch(query, pairs, requireCoverage) {
   })
 }
 
+const INDEX_GROUP_ROWS = 64
+const INDEX_RECHECK_MS = 60_000
+
+// Use the SQL text verbatim after the initial full read. Different JSON
+// escaping on the first comparison can only cause an extra group to return.
+// A bounded full refresh remains independent of the digest comparison.
+function inventoryGroup(rows, body) {
+  // BoringSSL builds need not export SHA-3. An absent seed digest means
+  // one extra group transfer, followed by exact SQL-generated digests.
+  let digest
+  try { digest = require('node:crypto').createHash('sha3-256').update(body, 'utf8').digest('hex') } catch {}
+  return { rows, digest }
+}
+
+function inventoryGroupQuery(select, aliases, groups) {
+  // Only local integer slots and fixed-width hex digests enter the query.
+  // The LIMIT precedes the window. Re-rank on every snapshot so inserts,
+  // deletes and group boundary shifts require no timestamp assumptions.
+  const prior = groups.map(({ digest }, i) => digest ? `(${i},X'${digest}')` : `(${i},NULL)`).join(',')
+  return `WITH prior(slot,digest) AS (VALUES ${prior}),
+    bounded AS (${select}),
+    ranked AS (SELECT *, (row_number() OVER (ORDER BY a) - 1) / ${INDEX_GROUP_ROWS} AS slot FROM bounded),
+    packed AS (SELECT slot, count(*) AS n, json_group_array(json_array(${aliases.join(',')}) ORDER BY a) AS body
+      FROM ranked GROUP BY slot),
+    hashed AS MATERIALIZED (SELECT slot, n, body, sha3(body, 256) AS digest FROM packed)
+    SELECT p.slot AS slot, p.n AS n, sum(p.n) OVER () AS total,
+      CASE WHEN p.digest = prior.digest THEN NULL ELSE p.body END AS body,
+      CASE WHEN p.digest = prior.digest THEN NULL ELSE hex(p.digest) END AS digest
+      FROM hashed AS p LEFT JOIN prior ON prior.slot = p.slot ORDER BY p.slot`
+}
+
+function mergeInventoryGroups(raw, base, keys) {
+  const total = raw[0]?.total
+  if (!Number.isInteger(total) || total < 1 || total > INVENTORY_INDEX_LIMIT
+    || raw.length !== Math.ceil(total / INDEX_GROUP_ROWS)) return null
+  const groups = []
+  const changedIds = new Set()
+  const removedIds = new Set()
+  let rebuilt = false
+  for (let i = 0; i < raw.length; i++) {
+    const { slot, n, body } = raw[i]
+    if (slot !== i || raw[i].total !== total || n !== Math.min(INDEX_GROUP_ROWS, total - i * INDEX_GROUP_ROWS)) return null
+    if (body === null) {
+      if (base.groups[i]?.rows.length !== n) return null
+      groups.push(base.groups[i])
+      continue
+    }
+    if (typeof body !== 'string') return null
+    const batch = JSON.parse(body)
+    if (!Array.isArray(batch) || batch.length !== n) return null
+    const rows = []
+    for (const values of batch) {
+      if (!Array.isArray(values) || values.length !== keys.length
+        || typeof values[0] !== 'string' || !NATIVE_THREAD_ID.test(values[0])
+        || ![0, 1].includes(values[1])) return null
+      const before = base.rows.get(values[0])
+      if (before && keys.every((key, j) => before[key] === values[j])) rows.push(before)
+      else {
+        const row = {}
+        for (let j = 0; j < keys.length; j++) row[keys[j]] = values[j]
+        changedIds.add(row.id)
+        rows.push(row)
+      }
+    }
+    rebuilt = true
+    const digest = raw[i].digest
+    if (typeof digest !== 'string' || !/^[0-9a-f]{64}$/i.test(digest)) return null
+    groups.push({ rows, digest })
+  }
+  let rows = base.rows
+  if (rebuilt || total !== rows.size) {
+    rows = new Map()
+    for (const group of groups) {
+      for (const row of group.rows) rows.set(row.id, row)
+    }
+    if (rows.size !== total) return null
+    // A removed id must have belonged to a replaced or dropped group.
+    for (let i = 0; i < base.groups.length; i++) {
+      if (groups[i] === base.groups[i]) continue
+      for (const row of base.groups[i].rows) if (!rows.has(row.id)) removedIds.add(row.id)
+    }
+  }
+  return { groups, rows, delta: { baseRows: base.rows, changedIds, removedIds } }
+}
+
 function createCodexSubagentDiscovery(dependencies = {}) {
   const fs = dependencies.fs
   const path = dependencies.path
@@ -192,6 +288,16 @@ function createCodexSubagentDiscovery(dependencies = {}) {
   let activeRecoveryCount = 0
   let retainedThreadIds = new Set()
   let scopeGeneration = 0
+  let recentRootRead = null
+  let pendingInventoryRead = null
+  const indexReader = createInventoryReader(dependencies.spawn)
+  const receiptBatch = new Map()
+  let inventoryBaseline = null
+  let inventorySequence = 0
+  let retryGroupsAt = 0
+  let rootProofCursor = 0
+  let recoveryAttemptsSinceCoverage = 0
+  let lastRecentRootReadAt = 0
   let attachedSideSample = null
   let attachedSideReadSequence = 0
   let spawnEdgeDatabase = null
@@ -464,9 +570,9 @@ function createCodexSubagentDiscovery(dependencies = {}) {
     const { outcome, value } = await readNativeState(directory, async query => {
       const parents = new Map()
       const retired = new Set()
-      for (let offset = 0; offset < ids.length; offset += SPAWN_EDGE_BATCH_SIZE) {
+      for (let offset = 0; offset < ids.length; offset += SPAWN_PARENT_BATCH_SIZE) {
         if (!isCurrent()) throw new Error('codex spawn lookup superseded')
-        const batch = ids.slice(offset, offset + SPAWN_EDGE_BATCH_SIZE)
+        const batch = ids.slice(offset, offset + SPAWN_PARENT_BATCH_SIZE)
         for (const id of batch) parents.set(id, null)
         const values = batch.map(id => `('${id}')`).join(',')
         const rows = await query(`SELECT child.id, edge.parent_thread_id AS parent,
@@ -483,14 +589,160 @@ function createCodexSubagentDiscovery(dependencies = {}) {
             parents.set(id, null)
             continue
           }
-          if (parentArchived === null || !NATIVE_THREAD_ID.test(parent) || id === parent) continue
+          if (parent == null) continue
+          if (parentArchived === null || !NATIVE_THREAD_ID.test(parent) || id === parent) {
+            parents.set(id, '')
+            continue
+          }
           const previous = parents.get(id)
           parents.set(id, previous == null || previous === parent ? parent : '')
         }
       }
       return { parents, retired }
-    }, 64 * 1024)
+    }, 128 * 1024)
     return outcome === 'read' && value ? { outcome, ...value } : { outcome: 'unavailable' }
+  }
+
+  // The index and thread/read may agree on the original parent even after
+  // delegation. Bracket targeted admission with current, read-only edges.
+  async function codexTargetedSpawnEdges(directory, ids, isCurrent) {
+    const generation = scopeGeneration
+    const current = () => generation === scopeGeneration && isCurrent()
+    try {
+      if (!directory || !current()) return null
+      const file = nativeStateFile(directory)
+      const database = file && spawnDatabaseIdentity(file)
+      if (!database) return null
+      const result = await readNativeSpawnParents(directory, ids, current)
+      if (result.outcome !== 'read' || !current() || nativeStateFile(directory) !== file
+        || spawnDatabaseIdentity(file) !== database) return null
+      return { file, database, parents: result.parents }
+    } catch { return null }
+  }
+
+  async function codexTargetedSpawnMember(row, directory, isCurrent, proofs) {
+    if (row.archived || row.ephemeral || row.attachedToThreadId
+      || codexThreadSourceKind(row.threadSource) !== 'machine') return null
+    const edge = await codexTargetedSpawnEdges(directory, [row.id], isCurrent)
+    const parent = edge?.parents.get(row.id)
+    if (!parent || !isCurrent()) return null
+    const verified = parent === row.parentThreadId
+      ? row : await codexVerifyCurrentSpawnParent(row, parent, directory, isCurrent)
+    if (!verified || !isCurrent()) return null
+    proofs.set(row.id, { file: edge.file, database: edge.database, parent })
+    return verified
+  }
+
+  // A dirty member may already be present in the full scan through a
+  // thread/read recovery. Keep it out of the root set until the same native
+  // parent check used by file discovery has admitted it exactly once.
+  function codexPartitionSpawnRows(rows, index, held) {
+    if (!index?.complete) return rows
+    return rows.filter(row => {
+      const native = index.rows.get(row.id)
+      if (!native?.spawnParent || native.attachedParent || row.attachedToThreadId
+        || native.kind !== 'subagent' && codexThreadSourceKind(row.threadSource) !== 'machine') return true
+      if (!native.archived) held.add(row.id)
+      return false
+    })
+  }
+
+  // Start only independently identified, idle user roots while the child
+  // roster is in flight. No membership or Turn cache is published here.
+  // Close the queue at discovery completion, then drain the bounded workers
+  // before starting the regular readers. Failures use their normal path.
+  function codexOverlapInventoryRoots({ rows, listed, archived, attached, index, limit,
+    isCurrent, eligible, snapshot, readTurn, readGoal }) {
+    const turns = new Map()
+    const stats = { candidates: 0, turnReads: 0, turnUsed: 0, goalReads: 0, failures: 0, drainMs: 0 }
+    const candidates = []
+    for (const row of rows) {
+      const native = index.rows.get(row.id)
+      if (native?.kind !== 'user' || native.archived !== 0 || native.spawnParent || native.attachedParent
+        || !listed.has(row.id) || archived.has(row.id) || attached.parents.has(row.id)
+        || row.threadSource !== 'user' || row.attachmentReadFailed || row.ephemeral || row.codexhostExternal
+        || row.parentThreadId || row.attachedToThreadId || row.forkedFromId || row.archived
+        || !['notLoaded', 'idle'].includes(row.status?.type) || row.status.activeFlags?.length
+        || !eligible(row)) continue
+      candidates.push(row)
+    }
+    stats.candidates = candidates.length
+    let closed = false
+    let next = 0
+    const workers = Array.from({ length: Math.min(limit, candidates.length) }, async () => {
+      while (!closed && isCurrent() && next < candidates.length) {
+        const row = candidates[next++]
+        try {
+          const sample = snapshot(row)
+          if (!sample?.proof || !sample.current()) continue
+          const observation = {}
+          const [page, goal] = await Promise.allSettled([
+            Promise.resolve().then(() => readTurn(row.id, observation, sample.current)),
+            Promise.resolve().then(() => readGoal(row.id, () => { stats.goalReads++ }))
+          ])
+          if (goal.status === 'rejected') stats.failures++
+          if (page.status !== 'fulfilled' || !Array.isArray(page.value?.data)) {
+            stats.failures++
+            continue
+          }
+          stats.turnReads++
+          if (!sample.current()) continue
+          turns.set(row.id, { ...sample, observation, result: page.value, used: () => { stats.turnUsed++ } })
+        } catch { stats.failures++ }
+      }
+    })
+    const drained = Promise.allSettled(workers)
+    return { turns, stats, async close() {
+      closed = true
+      const at = Date.now()
+      await drained
+      stats.drainMs = Date.now() - at
+    } }
+  }
+
+  async function codexSpawnScanCurrent(proof, isCurrent) {
+    if (!proof.parents?.size) return true
+    const latest = await codexTargetedSpawnEdges(proof.directory, [...proof.parents.keys()], isCurrent)
+    proof.check = !latest ? 'unavailable'
+      : latest.file !== proof.file || latest.database !== proof.database ? 'database-changed'
+      : [...proof.parents].some(([id, parent]) => latest.parents.get(id) !== parent) ? 'parent-changed' : 'verified'
+    return proof.check === 'verified'
+  }
+
+  // thread/read can retain the spawning parent's id after a later delegation.
+  // Only a filtered, indexed direct-child result bracketed by the same native
+  // edge may change that id. Never infer a parent from a title or directory.
+  async function codexVerifyCurrentSpawnParent(thread, parent, directory, isCurrent) {
+    const id = thread?.id
+    if (!dependencies.listDirectChild || !directory || !validThreadId(id) || !validThreadId(parent)
+      || !validThreadId(thread.parentThreadId) || id === parent || id === thread.parentThreadId
+      || thread.attachedToThreadId || thread.ephemeral || thread.archived || codexThreadSourceKind(thread.threadSource) !== 'machine'
+      || !['notLoaded', 'idle'].includes(thread.status?.type) || thread.status.activeFlags?.length
+      || !isCurrent()) return null
+    const generation = scopeGeneration
+    const current = () => generation === scopeGeneration && isCurrent()
+    try {
+      const file = nativeStateFile(directory)
+      const database = file && spawnDatabaseIdentity(file)
+      if (!database) return null
+      const page = await dependencies.listDirectChild({
+        parentThreadId: parent, includedThreadIds: [id], sourceKinds: ['subAgentThreadSpawn', 'subAgent'],
+        archived: false, modelProviders: [], useStateDbOnly: true, limit: 100
+      }, current)
+      // Older servers accept includedThreadIds but still return siblings.
+      // Only the requested child may corroborate its own incoming edge.
+      if (!current() || !Array.isArray(page?.data)) return null
+      const matches = page.data.filter(row => row?.id === id)
+      if (matches.length !== 1) return null
+      const row = matches[0]
+      if (row.parentThreadId !== parent || row.attachedToThreadId || row.ephemeral || row.archived
+        || row.status?.type === 'active' || row.status?.activeFlags?.length
+        || row.threadSource != null && codexThreadSourceKind(row.threadSource) !== 'machine') return null
+      const check = await readNativeSpawnParents(directory, [id], current)
+      if (!current() || check.outcome !== 'read' || check.parents.get(id) !== parent || check.retired.has(id)
+        || nativeStateFile(directory) !== file || spawnDatabaseIdentity(file) !== database) return null
+      return { ...thread, parentThreadId: parent }
+    } catch { return null }
   }
 
   function rootedSpawnCandidates(parents, knownIds) {
@@ -519,6 +771,9 @@ function createCodexSubagentDiscovery(dependencies = {}) {
     const isCurrent = () => generation === scopeGeneration && input.isCurrent?.() !== false
     if (!isCurrent()) return []
     const rows = Array.isArray(input.rows) ? input.rows : []
+    // Retain the referenced set once for the batch. Nested targeted reads
+    // still refresh it, and an internal review is revoked immediately.
+    dependencies.retainMembership?.()
     codexObserveThreadRows(rows)
     if (!readThread) return []
     const archived = input.archivedThreadIds instanceof Set ? input.archivedThreadIds : new Set()
@@ -543,6 +798,13 @@ function createCodexSubagentDiscovery(dependencies = {}) {
     }
     let native = { outcome: 'skipped' }
     if (input.directory && knownIds.size && (recent.length || heldIds.size)) {
+      if (input.proof) {
+        try {
+          const file = nativeStateFile(input.directory)
+          Object.assign(input.proof, { file, directory: input.directory,
+            database: file && spawnDatabaseIdentity(file), parents: new Map() })
+        } catch { /* the bounded metadata read below handles a missing database */ }
+      }
       native = await readNativeSpawnParents(input.directory, [...recent.map(candidate => candidate.threadId), ...heldIds], isCurrent)
       if (!isCurrent()) return []
     }
@@ -550,6 +812,7 @@ function createCodexSubagentDiscovery(dependencies = {}) {
       if (native.outcome !== 'read' || !native.parents.has(threadId)) return { state: 'unknown' }
       if (native.retired.has(threadId)) return { state: 'archived' }
       const parent = native.parents.get(threadId)
+      if (parent === '') return { state: 'conflict' }
       return parent ? { state: 'parent', parent } : { state: 'absent' }
     }
     const detachVerified = (threadId, mtimeMs) => {
@@ -597,7 +860,7 @@ function createCodexSubagentDiscovery(dependencies = {}) {
         const { threadId, mtimeMs } = candidates[index]
         const facts = nativeFacts(threadId)
         const cached = verifiedRows.get(threadId)
-        if (facts.state === 'archived') {
+        if (facts.state === 'archived' || facts.state === 'conflict') {
           detachVerified(threadId, mtimeMs)
           continue
         }
@@ -622,12 +885,16 @@ function createCodexSubagentDiscovery(dependencies = {}) {
         }
         try {
           readCount += 1
-          const thread = record(record(await readThread(threadId, isCurrent)).thread)
+          let thread = record(record(await readThread(threadId, isCurrent, true)).thread)
           if (!isCurrent()) return
           if (thread.id !== threadId) throw new Error('codex member metadata unavailable')
-          codexObserveThreadRows([thread])
+          for (const internalId of codexObserveThreadRows([thread])) dependencies.rejectInternal?.(internalId)
+          if (facts.state === 'parent' && thread.parentThreadId !== facts.parent) {
+            thread = await codexVerifyCurrentSpawnParent(thread, facts.parent, input.directory, isCurrent)
+            if (!isCurrent()) return
+          }
           const matchesNative = facts.state !== 'parent'
-            || thread.parentThreadId === facts.parent && codexThreadSourceKind(thread.threadSource) === 'machine'
+            || thread?.parentThreadId === facts.parent && codexThreadSourceKind(thread.threadSource) === 'machine'
           if (!matchesNative) {
             if (cached?.row) detachVerified(threadId, cached.mtimeMs)
             continue
@@ -657,6 +924,9 @@ function createCodexSubagentDiscovery(dependencies = {}) {
       for (const [threadId, thread] of pending) {
         if (!knownIds.has(thread.parentThreadId)) continue
         knownIds.add(threadId)
+        if (input.proof?.database && native.parents?.get(threadId) === thread.parentThreadId) {
+          input.proof.parents.set(threadId, thread.parentThreadId)
+        }
         discovered.push(thread)
         pending.delete(threadId)
         advanced = true
@@ -683,6 +953,14 @@ function createCodexSubagentDiscovery(dependencies = {}) {
 
   function codexResetSubagentDiscovery(options = {}) {
     scopeGeneration += 1
+    pendingInventoryRead = null
+    indexReader.close()
+    inventoryBaseline = null
+    retryGroupsAt = 0
+    rootProofCursor = 0
+    recoveryAttemptsSinceCoverage = 0
+    recentRootRead = null
+    lastRecentRootReadAt = 0
     verifiedRows = new Map()
     attachedSideSample = null
     spawnEdgeDatabase = null
@@ -710,7 +988,7 @@ function createCodexSubagentDiscovery(dependencies = {}) {
     return name ? path.join(directory, name) : ''
   }
 
-  async function readNativeState(directory, operation, maxBuffer) {
+  async function readNativeState(directory, operation, maxBuffer, observation) {
     let database
     let driver = ''
     try {
@@ -718,17 +996,25 @@ function createCodexSubagentDiscovery(dependencies = {}) {
       if (!databaseFile) return { outcome: 'database-missing', value: null }
       const bin = resolveSqliteBin(fs, dependencies.sqliteBin)
       const query = bin
-        ? (sql) => querySqliteCli({ execFile: dependencies.execFile || require('node:child_process').execFile },
-          bin, databaseFile, sql, { timeout: 1_500, maxBuffer })
+        ? (sql, timeout = 1_500, version) => querySqliteCli({ execFile: dependencies.execFile || require('node:child_process').execFile },
+          bin, databaseFile, sql, { timeout, maxBuffer, observation, version, batch: version ? receiptBatch : null })
         : (sql) => {
             const DatabaseSync = dependencies.DatabaseSync || require('node:sqlite').DatabaseSync
             database ||= new DatabaseSync(databaseFile, { readOnly: true })
             return database.prepare(sql).all()
           }
       driver = bin ? 'cli' : 'builtin'
-      return { outcome: 'read', driver, value: await operation(query, databaseFile) }
-    } catch {
-      return { outcome: 'unavailable', driver, value: null }
+      return { outcome: 'read', driver, value: await operation(query, databaseFile, driver) }
+    } catch (error) {
+      // Never forward the SQLite exception. A CLI error may include the SQL
+      // and the local database path. A cancellation alone is not a timeout.
+      const issue = error?.code === 'ETIMEDOUT' ? 'timeout'
+        : error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ? 'buffer-limit'
+        : error?.killed || error?.signal ? 'query-killed'
+        : error?.code === 'SQLITE_BUSY' || error?.errcode === 5 ? 'busy'
+        : error?.code === 'SQLITE_LOCKED' || error?.errcode === 6 ? 'locked'
+        : error instanceof SyntaxError ? 'invalid-result' : 'read-error'
+      return { outcome: 'unavailable', driver, issue, value: null }
     } finally {
       try { database?.close() } catch {}
     }
@@ -804,7 +1090,7 @@ function createCodexSubagentDiscovery(dependencies = {}) {
         FROM threads AS t JOIN thread_read_receipts AS r ON r.thread_id = t.id
         WHERE t.id IN (${ids.map(id => `'${id}'`).join(',')}) AND t.archived = 0 AND t.thread_source = 'user'
           AND t.attached_thread_parent_id IS NULL
-          AND NOT EXISTS (SELECT 1 FROM thread_spawn_edges AS edge WHERE edge.child_thread_id = t.id)`)
+          AND NOT EXISTS (SELECT 1 FROM thread_spawn_edges AS edge WHERE edge.child_thread_id = t.id)`, 1500, `${generation}:${identity}`)
       return nativeStateFile(directory) === file && spawnDatabaseIdentity(file) === identity ? rows : null
     }, 64 * 1024)
     if (!value || generation !== scopeGeneration || isCurrent?.() === false) return null
@@ -815,31 +1101,279 @@ function createCodexSubagentDiscovery(dependencies = {}) {
     ).map(({ id, turnId, unread }) => [id, { turnId, unread: unread === 1, requestedAt }]))
   }
 
-  async function codexReadInventoryIndex(directory, isCurrent, { rosterWitness = false } = {}) {
+  // The full index can take several hundred milliseconds to reach a changed
+  // root. This bounded wake only names candidates for the regular RPC checks.
+  // It never advances the index or decides membership, activity or unread.
+  async function codexRecentRootWakes(directory, baseline, isCurrent) {
+    const now = Date.now()
+    if (recentRootRead || now - lastRecentRootReadAt < 160) return []
     const generation = scopeGeneration
-    const { value } = await readNativeState(directory, async (query, file) => {
-      const before = fs.statSync(file)
-      const rows = await query(`SELECT t.id, t.archived, t.thread_source AS kind, t.model_provider AS provider,
-        t.project_id AS project, t.preview <> '' AS visible, t.updated_at AS updatedSecond,
-        t.updated_at_ms AS updatedMs, t.recency_at_ms AS recency,
-        ${rosterWitness ? 't.rollout_path AS rolloutPath,' : ''}
-        t.attached_thread_parent_id AS attachedParent, e.parent_thread_id AS spawnParent, e.status AS spawnStatus,
-        r.revision AS readRevision, r.first_unread_turn IS NOT NULL AS unread, t.is_pinned AS pinned
+    lastRecentRootReadAt = now
+    const operation = readNativeState(directory, async (query, file, driver) => {
+      const stat = fs.statSync(file)
+      const identity = `${file}\0${stat.dev}\0${stat.ino}`
+      if (baseline && baseline.identity !== identity) return []
+      const cutoff = now - 5000
+      const sql = `WITH updated AS (
+          SELECT id FROM threads WHERE updated_at_ms >= ${cutoff} ORDER BY updated_at_ms DESC LIMIT 8
+        ), recent AS (
+          SELECT id FROM threads WHERE recency_at_ms >= ${cutoff} ORDER BY recency_at_ms DESC LIMIT 8
+        )
+        SELECT id, updated_at_ms AS updatedMs, recency_at_ms AS recency FROM threads
+        WHERE id IN (SELECT id FROM updated UNION SELECT id FROM recent)
+          AND archived = 0 AND thread_source IN ('user','agent_created_thread') AND attached_thread_parent_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM thread_spawn_edges AS edge WHERE edge.child_thread_id = threads.id)
+        ORDER BY max(coalesce(updated_at_ms,0),coalesce(recency_at_ms,0)) DESC`
+      usage.count('recentReads')
+      const shared = driver === 'cli' && baseline?.complete && await indexReader.read({
+        bin: resolveSqliteBin(fs, dependencies.sqliteBin), file, database: spawnDatabaseIdentity(file),
+        sql, deadline: now + 1500, max: 32 * 1024
+      })
+      if (generation !== scopeGeneration || isCurrent?.() === false) return []
+      const remaining = 1500 - (Date.now() - now)
+      if (remaining <= 0) return []
+      const rows = shared?.rows || await query(sql, remaining)
+      const after = fs.statSync(file)
+      if (stat.dev !== after.dev || stat.ino !== after.ino) return []
+      return rows.filter(row => {
+        if (!NATIVE_THREAD_ID.test(row.id)) return false
+        const before = baseline?.rows.get(row.id)
+        return !before || row.updatedMs > before.updatedMs || row.recency > before.recency
+      }).map(row => row.id)
+    }, 32 * 1024)
+    recentRootRead = operation
+    try {
+      const { value } = await operation
+      return generation === scopeGeneration && isCurrent() && value ? value : []
+    } finally {
+      if (recentRootRead === operation) recentRootRead = null
+    }
+  }
+
+  // A full scan can join an already pending index read. A WAL notification
+  // always gets its own fresh read, as do the two independent roster witnesses.
+  async function codexReadInventoryIndex(directory, isCurrent, options = {}) {
+    const { rosterWitness = false, joinPending = false, observation } = options
+    const generation = scopeGeneration
+    const startedAt = Date.now()
+    const enabled = typeof process !== 'undefined' && process.env?.EYPC_RESOURCE_INDEX !== '0'
+    if (!enabled) {
+      indexReader.close()
+      inventoryBaseline = null
+      retryGroupsAt = 0
+    }
+    // Bind a caller-supplied baseline by reference, including an explicit
+    // null on loss of coverage. Never chain previous samples through delta.
+    const base = enabled && !rosterWitness && !options.forceFull && startedAt >= retryGroupsAt
+      && (!Object.hasOwn(options, 'previous') || options.previous === inventoryBaseline?.sample)
+      ? inventoryBaseline : null
+    let request = joinPending && !rosterWitness && !options.forceFull && pendingInventoryRead?.directory === directory
+      && pendingInventoryRead.enabled === enabled && (!pendingInventoryRead.base || pendingInventoryRead.base === base)
+      ? pendingInventoryRead : null
+    if (request && enabled) {
+      try {
+        const file = nativeStateFile(directory)
+        if (!request.database || file !== request.file || spawnDatabaseIdentity(file) !== request.database) request = null
+      } catch { request = null }
+    }
+    const joined = Boolean(request)
+    if (!request) {
+      request = {
+        directory, progress: {}, generation, enabled, base,
+        previous: !rosterWitness && options.previous && typeof options.previous === 'object'
+          ? options.previous : null,
+        sequence: rosterWitness ? 0 : ++inventorySequence
+      }
+      request.operation = readInventoryIndexRows(request, rosterWitness)
+      if (!rosterWitness) pendingInventoryRead = request
+    }
+    let result
+    try { result = await request.operation } finally {
+      if (pendingInventoryRead === request) pendingInventoryRead = null
+    }
+    const { sample, issue, driver } = result
+    const current = generation === scopeGeneration && isCurrent?.() !== false
+    if (current && !rosterWitness && request.sequence === inventorySequence) {
+      if (request.progress.indexFallback) retryGroupsAt = Date.now() + INDEX_RECHECK_MS
+      inventoryBaseline = enabled && process.env?.EYPC_RESOURCE_INDEX !== '0' && result.baseline
+        ? { ...result.baseline, sample } : null
+    }
+    const failure = current ? issue : 'superseded'
+    if (observation) Object.assign(observation, { joined, issue: failure, driver, progress: request.progress })
+    if (failure && current && !joined) recordDiagnostic({
+      level: 'info', scope: 'task-recovery', provider: 'codex', event: 'codex-inventory-index',
+      outcome: 'fallback', durationMs: Date.now() - startedAt,
+      details: { issue: failure, driver, rosterWitness, limitMs: driver === 'cli' ? 1500 : 0, ...request.progress }
+    })
+    return current ? sample : null
+  }
+
+  async function readInventoryIndexRows(request, rosterWitness) {
+    const { directory, progress, enabled, generation, base } = request
+    // SQLite's -json repeats every key for every row. Keep the transport
+    // small, especially while the renderer drains a cold burst of RPCs.
+    // The explicit mapping is shared by both drivers and both witnesses.
+    const columns = {
+      id: 't.id', archived: 't.archived', kind: 't.thread_source', provider: 't.model_provider',
+      project: 't.project_id', visible: "t.preview <> ''", updatedSecond: 't.updated_at',
+      updatedMs: 't.updated_at_ms', recency: 't.recency_at_ms',
+      ...(rosterWitness ? { rolloutPath: 't.rollout_path' } : {}),
+      attachedParent: 't.attached_thread_parent_id', spawnParent: 'e.parent_thread_id', spawnStatus: 'e.status',
+      readRevision: 'r.revision', unread: 'r.first_unread_turn IS NOT NULL', pinned: 't.is_pinned'
+    }
+    const keys = Object.keys(columns)
+    const aliases = keys.map((_, i) => String.fromCharCode(97 + i))
+    const select = keys.map((key, i) => columns[key] + ' AS ' + aliases[i]).join(', ')
+    const sql = `SELECT ${select}
         FROM threads AS t LEFT JOIN thread_spawn_edges AS e ON e.child_thread_id = t.id
         LEFT JOIN thread_read_receipts AS r ON r.thread_id = t.id
         ${rosterWitness ? "WHERE EXISTS (SELECT 1 FROM backfill_state WHERE id = 1 AND status = 'complete')" : ''}
-        ORDER BY t.id LIMIT ${INVENTORY_INDEX_LIMIT + 1}`)
-      const after = fs.statSync(file)
-      if (before.dev !== after.dev || before.ino !== after.ino) return null
-      return { identity: `${file}\0${after.dev}\0${after.ino}`, rows }
-    }, 4 * 1024 * 1024)
-    if (!value || generation !== scopeGeneration || isCurrent?.() === false) return null
-    const rows = new Map()
-    for (const row of value.rows.slice(0, INVENTORY_INDEX_LIMIT)) {
-      if (!NATIVE_THREAD_ID.test(row.id) || ![0, 1].includes(row.archived) || rows.has(row.id)) return null
-      rows.set(row.id, row)
+        ORDER BY t.id LIMIT ${INVENTORY_INDEX_LIMIT + 1}`
+    const { value, driver, issue, outcome } = await readNativeState(directory, async (query, file, driver) => {
+      const before = fs.statSync(file)
+      const identity = `${file}\0${before.dev}\0${before.ino}`
+      request.file = file
+      if (enabled && !rosterWitness) {
+        try { request.database = spawnDatabaseIdentity(file) } catch { request.database = null }
+      }
+      const stable = () => {
+        const after = fs.statSync(file)
+        return generation === scopeGeneration && before.dev === after.dev && before.ino === after.ino
+          && nativeStateFile(directory) === file && (!request.database || request.database === spawnDatabaseIdentity(file))
+      }
+      const started = Date.now()
+      const age = started - base?.seededAt
+      if (driver === 'cli' && request.database && request.database === base?.database && identity === base.identity
+        && age >= 0 && age < INDEX_RECHECK_MS) {
+        try {
+          const groupedSql = inventoryGroupQuery(sql, aliases, base.groups)
+          progress.indexInputBytes = Buffer.byteLength(groupedSql)
+          const shared = await indexReader.read({
+            bin: resolveSqliteBin(fs, dependencies.sqliteBin), file, database: request.database,
+            sql: groupedSql, deadline: started + 1500, max: 4 * 1024 * 1024, progress, witness: base.token
+          })
+          if (!stable()) return null
+          if (shared?.unchanged) {
+            progress.indexRowsReturned = 0
+            progress.versionReused = true
+            return { identity, token: shared.token, merged: { groups: base.groups, rows: base.rows,
+              delta: { baseRows: base.rows, changedIds: new Set(), removedIds: new Set() } } }
+          }
+          const remaining = 1500 - (Date.now() - started)
+          if (remaining <= 0) throw Object.assign(new Error('sqlite-read-timeout'), { code: 'ETIMEDOUT' })
+          const parts = shared?.rows || await query(groupedSql, remaining)
+          if (!shared && !stable()) return null
+          const merged = mergeInventoryGroups(parts, base, keys)
+          if (merged && process.env?.EYPC_RESOURCE_INDEX !== '0') {
+            progress.indexGroups = parts.length
+            progress.indexRowsReturned = parts.reduce((n, part) => n + (part.body === null ? 0 : part.n), 0)
+            return { identity, token: shared?.token, merged }
+          }
+        } catch (error) {
+          // A cancelled or expired read must not start a second deadline.
+          progress.indexFallback = true
+          if (error?.code === 'ETIMEDOUT' || error?.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+            && (error?.killed || error?.signal)) throw error
+        }
+        if (!stable()) return null
+        progress.indexFallback = true
+        progress.indexProbeBytes = progress.receivedBytes || 0
+      }
+      const remaining = 1_500 - Math.max(0, Date.now() - started)
+      if (remaining <= 0) throw Object.assign(new Error('sqlite-read-timeout'), { code: 'ETIMEDOUT' })
+      const rows = await query(sql, remaining)
+      return stable() ? { identity, rows } : null
+    }, 4 * 1024 * 1024, progress)
+    if (!value) return { driver, issue: issue || (outcome === 'read' ? 'database-changed' : outcome), sample: null }
+    if (value.merged) {
+      const { groups, rows, delta } = value.merged
+      const { identity, database, seededAt } = base
+      return { driver, issue: '', baseline: { identity, database, seededAt, rows, groups, token: value.token },
+        sample: { identity: value.identity, rows, complete: true, delta } }
     }
-    return { identity: value.identity, rows, complete: value.rows.length <= INVENTORY_INDEX_LIMIT }
+    const rows = new Map()
+    const previousRows = request.previous?.identity === value.identity && request.previous.rows instanceof Map
+      ? request.previous.rows : null
+    for (const raw of value.rows.slice(0, INVENTORY_INDEX_LIMIT)) {
+      const row = {}
+      for (let i = 0; i < keys.length; i++) {
+        if (!raw || !Object.hasOwn(raw, aliases[i])) return { driver, issue: 'invalid-row', sample: null }
+        row[keys[i]] = raw[aliases[i]]
+      }
+      if (!NATIVE_THREAD_ID.test(row.id) || ![0, 1].includes(row.archived) || rows.has(row.id)) {
+        return { driver, issue: 'invalid-row', sample: null }
+      }
+      const previous = previousRows?.get(row.id)
+      const sameShape = previous && Object.keys(previous).length === keys.length
+        && keys.every(key => previous[key] === row[key])
+      rows.set(row.id, sameShape ? previous : row)
+    }
+    const complete = value.rows.length <= INVENTORY_INDEX_LIMIT
+    let baseline = null
+    if (enabled && !rosterWitness && complete && driver === 'cli' && request.database && rows.size >= INDEX_GROUP_ROWS
+      && !progress.indexFallback && Date.now() >= retryGroupsAt) {
+      try {
+        const ordered = [...rows.values()]
+        const groups = []
+        for (let i = 0; i < ordered.length; i += INDEX_GROUP_ROWS) {
+          const batch = ordered.slice(i, i + INDEX_GROUP_ROWS)
+          groups.push(inventoryGroup(batch, JSON.stringify(batch.map(row => keys.map(key => row[key])))))
+        }
+        baseline = { identity: value.identity, database: request.database, seededAt: Date.now(), rows, groups }
+      } catch {
+        // Host crypto may not implement SHA3. The complete sample stands.
+        progress.indexFallback = true
+      }
+    }
+    return { driver, issue: complete ? '' : 'row-limit', baseline, sample: { identity: value.identity, rows, complete } }
+  }
+
+  function codexProjectRootBatch(candidates) {
+    const rows = candidates.filter(row => NATIVE_THREAD_ID.test(row.id) && row.threadSource == null && row.cwd
+      && !row.ephemeral && !row.codexhostExternal && !row.archived && !row.parentThreadId
+      && !row.attachedToThreadId && !row.forkedFromId)
+    if (rows.length <= 32) return rows
+    const start = rootProofCursor % rows.length
+    rootProofCursor = (start + 32) % rows.length
+    return rows.slice(start, start + 32).concat(rows.slice(0, Math.max(0, start + 32 - rows.length)))
+  }
+
+  // The existing scheduler applies the cooldown. Do not let an unavailable
+  // index or a permanent project ambiguity create a self-sustaining scan.
+  function codexClaimInventoryRecovery(needed) {
+    if (!needed) recoveryAttemptsSinceCoverage = 0
+    if (!needed || recoveryAttemptsSinceCoverage >= 2) return false
+    recoveryAttemptsSinceCoverage += 1
+    return true
+  }
+
+  // Only resolve missing source metadata for already listed, ambiguous roots.
+  // This small read is not an alternate inventory or permission to infer a
+  // project. Check the same database and the same rows again before commit.
+  async function codexReadProjectRootProof(directory, candidates, isCurrent) {
+    const generation = scopeGeneration
+    const expected = new Map(candidates.filter(row => NATIVE_THREAD_ID.test(row.id)).slice(0, 32)
+      .map(row => [row.id, row.cwd]))
+    if (!expected.size || !isCurrent()) return null
+    const { value, issue, outcome } = await readNativeState(directory, async (query, file) => {
+      const before = fs.statSync(file)
+      const ids = [...expected.keys()].map(id => `'${id}'`).join(',')
+      const rows = await query(`SELECT t.id, t.cwd FROM threads t
+        WHERE t.id IN (${ids}) AND t.thread_source = 'user' AND t.archived = 0
+        AND t.attached_thread_parent_id IS NULL
+        AND NOT EXISTS (SELECT 1 FROM thread_spawn_edges e WHERE e.child_thread_id = t.id)`)
+      const after = fs.statSync(file)
+      if (before.dev !== after.dev || before.ino !== after.ino || nativeStateFile(directory) !== file) return null
+      const confirmed = new Set()
+      for (const row of rows) {
+        if (confirmed.has(row.id) || !expected.has(row.id)) return null
+        if (expected.get(row.id) === row.cwd) confirmed.add(row.id)
+      }
+      return { identity: `${file}\0${after.dev}\0${after.ino}`, confirmed }
+    }, 128 * 1024)
+    if (generation !== scopeGeneration || !isCurrent()) return null
+    if (!value) return { issue: issue || (outcome === 'read' ? 'database-changed' : outcome) }
+    return value
   }
 
   function spawnDatabaseIdentity(file) {
@@ -967,7 +1501,9 @@ function createCodexSubagentDiscovery(dependencies = {}) {
     codexRecentRolloutThreadCandidates,
     codexInventoryDirectories,
     codexDiscoverSubagentThreadRows,
+    codexOverlapInventoryRoots,
     codexResetSubagentDiscovery,
+    closeInventoryReader: indexReader.close,
     codexObserveThreadRows,
     codexObserveThreadSourceKind,
     codexObserveThreadSourceIdentity,
@@ -979,7 +1515,16 @@ function createCodexSubagentDiscovery(dependencies = {}) {
     codexReadAttachedSides,
     codexCurrentAttachedSides,
     codexReadRootCompletionReceipts,
+    codexVerifyCurrentSpawnParent,
+    codexTargetedSpawnMember,
+    codexTargetedSpawnEdges,
+    codexPartitionSpawnRows,
+    codexSpawnScanCurrent,
+    codexRecentRootWakes,
     codexReadInventoryIndex,
+    codexReadProjectRootProof,
+    codexProjectRootBatch,
+    codexClaimInventoryRecovery,
     codexInventorySideCoverage,
     codexReadSpawnEdges,
     isSubAgentThreadSource
@@ -987,6 +1532,7 @@ function createCodexSubagentDiscovery(dependencies = {}) {
 }
 
 module.exports = {
+  codexCoverageParent,
   CODEX_SUBAGENT_DISCOVERY_REVISION,
   CODEX_SUBAGENT_DISCOVERY_MAX_AGE_MS,
   CODEX_SUBAGENT_DISCOVERY_LIMIT,

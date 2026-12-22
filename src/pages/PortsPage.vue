@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, reactive, watch } from 'vue'
 import { X } from '@lucide/vue'
+import { consumeLocalShortcut } from '../runtime/keyboardEvent'
 import type { PortsRuntimeSliceV7 } from '../runtime/feature/featureRuntimeSlices'
 import type { PortGroupTarget } from '../domain/types'
 import SelectableList from '../components/SelectableList.vue'
@@ -65,7 +66,8 @@ function updateDraft(input: { name?: string; entriesText?: string; color?: strin
   emit('dispatch', 'ports.group.draft.update', input)
 }
 
-function clearGroupDraftFolder() {
+function clearGroupDraftFolder(event: KeyboardEvent) {
+  if (!consumeLocalShortcut(event, 'Delete', 'Backspace')) return
   groupForm.folderId = ''
   updateDraft({ folderId: null })
 }
@@ -532,8 +534,7 @@ function groupSearchStatus() {
             data-role="port-group-editor"
             data-group-field="folder"
             @change="updateDraft({ folderId: groupForm.folderId || null })"
-            @keydown.delete.prevent="clearGroupDraftFolder"
-            @keydown.backspace.prevent="clearGroupDraftFolder"
+            @keydown="clearGroupDraftFolder"
           >
             <option value="">不放入分组夹</option>
             <option v-for="folder in props.snapshot.state.portGroupFolders" :key="folder.id" :value="folder.id">{{ folder.name }}</option>

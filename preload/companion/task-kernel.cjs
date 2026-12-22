@@ -545,6 +545,9 @@ function normalizeEvidenceNode(value, provider, enabledProviders, observationGen
         }
       : { state: 'unknown', sequence: 0, actionable: false, reason: '' })
   const metadata = value.metadata && typeof value.metadata === 'object' ? value.metadata : {}
+  const taskKind = TASK_KINDS.has(metadata.kind) ? metadata.kind
+    : metadata.localPin === true ? 'local-pin'
+      : value.role === 'child' ? 'topology-child' : providerTraits(provider).taskKind
   const codexNativePin = hostEvidence && provider === 'codex' && value.role === 'root'
     && typeof metadata.codexNativePin === 'boolean' ? metadata.codexNativePin : undefined
   const activityCandidate = reduceActivityCandidatesV7(activity, hostEvidence && provider === 'codex', value.key, rolloutWithdrawals)
@@ -560,6 +563,7 @@ function normalizeEvidenceNode(value, provider, enabledProviders, observationGen
   const planClearReason = PLAN_CLEAR_REASONS.has(planArtifact.reason) ? planArtifact.reason : ''
   const node = normalizeTask({
     ...metadata,
+    kind: taskKind,
     ...(codexNativePin ? {
       providerPin: null, providerPinOrder: 0, providerPinAuthority: '', providerPinFreshness: 'verifying'
     } : {}),
@@ -623,6 +627,8 @@ function normalizeEvidenceNode(value, provider, enabledProviders, observationGen
     node.codexNativePin = codexNativePin
     node.turnKind = activityKind
     if (hostEvidence) node.codexState = normalizeCodexStateV7(activity.codexState)
+    if (hostEvidence && node.role === 'root' && metadata.canonicalRunSequence === node.causalSequence
+      && node.causalSequence > 0) node.canonicalRunSequence = node.causalSequence
     if (activityCandidate.rolloutActivityWithdrawn) {
       node.rolloutActivityWithdrawn = true
       node.activityObserved = false
@@ -872,16 +878,20 @@ function visibilityAnchor(task) {
  */
 function derivedAttentionState(task) {
   if (task.hidden || task.paused) return 'none'
-  if (isAttentionTaskPhase(task.phase)) return 'input'
+  if (isAttentionTaskPhase(task.phase) || task.phase === 'running' && task.pendingReply === true) return 'input'
   if (task.phase === 'completed' && hasCompletedUnread(task)) return 'unread'
   if (task.phase === 'running') return 'active'
   return 'none'
 }
 
+function activeInWindow(task) {
+  return task.phase === 'running' && (task.dynamicEligible || taskPinned(task) || task.pendingReply === true)
+}
+
 function derivedCycleTier(task) {
   if (task.hidden || task.paused) return 'none'
   const attention = derivedAttentionState(task)
-  if (task.phase === 'running' && (task.dynamicEligible || taskPinned(task))) return 'active'
+  if (activeInWindow(task)) return 'active'
   if (attention === 'input') return 'attention'
   // Completed-unread keeps its existing activity-window exemption. Continuable
   // tasks join this cycle tier without changing their phase or display group.
@@ -900,7 +910,7 @@ function derivedDynamicGroup(task) {
   // completed-read and unknown pins that have no status group of their own.
   if (isAttentionTaskPhase(task.phase)) return 'input'
   if (task.phase === 'completed' && hasCompletedUnread(task)) return 'unread'
-  if (task.phase === 'running' && (pinned || task.dynamicEligible)) return 'active'
+  if (activeInWindow(task)) return 'active'
   if (task.phase === 'stopped') return 'stopped'
   if (pinned) return 'pinned'
   // The activity window retires only unpinned work.
@@ -1015,6 +1025,7 @@ function semanticTask(task) {
     projectKind: task.projectKind,
     topology: task.topology,
     completedUnread: task.completedUnread,
+    pendingReply: task.pendingReply === true,
     codexStatus: task.codexStatus
   }
 }
@@ -1029,10 +1040,17 @@ function assignSemanticRevision(previous, next) {
 
 function activeBadgeKeys(tasks) {
   return tasks.filter(task => !task.hidden && !task.paused && task.capabilities.open
-    && task.phase === 'running' && (task.dynamicEligible || taskPinned(task))).map(task => task.key)
+    && activeInWindow(task)).map(task => task.key)
 }
 
-function buildViews(tasks) {
+function adjustBadgeCounts(counts, task, direction) {
+  if (task.hidden || task.paused || !task.capabilities.open) return
+  if (derivedAttentionState(task) === 'input') counts.input += direction
+  if (activeInWindow(task)) counts.active += direction
+  if (hasCompletedUnread(task)) counts.unread += direction
+}
+
+function buildViews(tasks, counts) {
   const views = emptyViews()
   const visible = tasks.filter((task) => !task.hidden && !task.paused)
   views.pausedKeys = tasks.filter((task) => task.paused).sort(compareByLatestQuestion).map((task) => task.key)
@@ -1044,10 +1062,13 @@ function buildViews(tasks) {
   }
   // Badges count openable tasks in each state, including lower tiers currently
   // suppressed by the generic cycle. Dedicated entries remain available.
-  const countable = visible.filter((task) => task.capabilities.open)
-  views.counts.input = countable.filter((task) => derivedAttentionState(task) === 'input').length
-  views.counts.active = activeBadgeKeys(tasks).length
-  views.counts.unread = countable.filter(hasCompletedUnread).length
+  if (counts) views.counts = counts
+  else {
+    const countable = visible.filter((task) => task.capabilities.open)
+    views.counts.input = countable.filter((task) => derivedAttentionState(task) === 'input').length
+    views.counts.active = activeBadgeKeys(tasks).length
+    views.counts.unread = countable.filter(hasCompletedUnread).length
+  }
 
   const cycleCandidates = [...visible]
     .filter((task) => task.capabilities.open && task.cycleTier !== 'none')
@@ -1081,8 +1102,8 @@ function buildViews(tasks) {
   return views
 }
 
-function semanticPackage(packageValue) {
-  return JSON.stringify({
+function semanticPackage(packageValue, previous) {
+  const header = JSON.stringify({
     enabled: packageValue.enabled,
     providers: packageValue.providers,
     complete: packageValue.complete,
@@ -1094,10 +1115,16 @@ function semanticPackage(packageValue) {
       status: packageValue.providerHealth?.[provider]?.status || 'unavailable',
       errorCode: packageValue.providerHealth?.[provider]?.errorCode || ''
     }])),
-    tasks: packageValue.tasks.map(semanticTask),
-    views: packageValue.views,
     focusedKey: packageValue.focusedKey || ''
   })
+  // A private graph update can retain both public references. Compare the
+  // header independently (including the last published focus) in that case.
+  const { tasks, views } = packageValue
+  const body = previous && tasks === previous.tasks && views === previous.views
+    ? previous.body
+    : JSON.stringify({ tasks: tasks.map(semanticTask), views })
+  if (previous && header === previous.header && body === previous.body) return previous
+  return { header, body, tasks, views }
 }
 
 /** Kernel 工厂：私有图只在这里；对外只发根任务 Snapshot。 */
@@ -1108,12 +1135,15 @@ function createCompanionTaskKernel(dependencies = {}) {
   const notify = typeof dependencies.notify === 'function' ? dependencies.notify : () => {}
   const record = typeof dependencies.record === 'function' ? dependencies.record : () => {}
   const diagnosticTaskRef = typeof dependencies.diagnosticTaskRef === 'function' ? dependencies.diagnosticTaskRef : () => ''
+  // A kernel owns one diagnostic salt and one graph. Never share cache entries across instances.
+  const reuseKernelResources = globalThis.process?.env?.EYPC_RESOURCE_KERNEL !== '0'
+  let diagnosticProjection = null
   const diagnosticMemberSignatures = new Map()
   const diagnosticStateSignatures = new Map()
   const diagnosticActivitySignatures = new Map()
   const diagnosticByPackage = new WeakMap()
   let lastDiagnostic = null
-  let lastOpenIdentity = '[]'
+  let lastOpenIdentity = reuseKernelResources ? new Map() : '[]'
   const preflight = typeof dependencies.preflight === 'function' ? dependencies.preflight : null
   const refreshProviders = typeof dependencies.refreshProviders === 'function' ? dependencies.refreshProviders : null
   const persistPlanPause = typeof dependencies.persistPlanPause === 'function' ? dependencies.persistPlanPause : () => true
@@ -1138,6 +1168,7 @@ function createCompanionTaskKernel(dependencies = {}) {
   let relationFence = 0
   let openInteractionsByTask = null
   const noOpenInteractions = []
+  const stableInteractionInputs = reuseKernelResources ? new WeakMap() : null
   let currentPackage = emptyPackage(providers)
   let packageContinueReady = false
   const relationCoverageRestamped = new Set()
@@ -1149,8 +1180,11 @@ function createCompanionTaskKernel(dependencies = {}) {
   let codexPinMembers = new Map()
   let codexPinObservation = null
   let tasksByKey = new Map()
+  let indexedTasks = null
   const lastDraftRevisionByProducer = new Map()
   let lastSemantic = semanticPackage(currentPackage)
+  let semanticFocus = currentPackage.focusedKey
+  let semanticLease = activeLease
   let disposed = false
   let preflightInFlight = null
   let visibilityTimer = null
@@ -1179,7 +1213,11 @@ function createCompanionTaskKernel(dependencies = {}) {
     pauseRecoveryPending = false
     pauseReceipts.clear()
     for (const receipt of state.receipts) pauseReceipts.set(receipt.key, receipt)
-    for (const task of nodeStore.values()) applyPauseReceipt(task)
+    for (const [key, task] of nodeStore) {
+      // Recovery also restores action eligibility, even when paused stays false.
+      if (reuseKernelResources) nodeStore.set(key, applyPauseReceipt({ ...task }))
+      else applyPauseReceipt(task)
+    }
   }
   const attentionSeen = {
     input: new Set(),
@@ -1231,12 +1269,30 @@ function createCompanionTaskKernel(dependencies = {}) {
     getPairedCycleTarget: dependencies.getPairedCycleTarget,
     captureTarget: (target) => {
       const task = taskForKey(target.key)
-      return {
+      const context = {
         epoch: providerEpochs[target.provider],
         incarnation: taskIncarnations.get(target.key),
         lifecycle: openLifecycle(task),
         attention: Object.fromEntries(Object.keys(attentionRounds).map((kind) => [kind, captureAttention(kind, task)]))
       }
+      if (target.provider === 'orca') {
+        const inputs = shortcutReadInputs.get(target.key)
+        const token = hasCompletedUnread(task)
+          ? shortcutReads.capture(inputs?.task, inputs?.members, 'task-cycle') : null
+        let completion = null
+        if (token && typeof dependencies.captureOrcaShortcutCompletion === 'function') {
+          try {
+            const paneKey = target.key.startsWith('orca:') ? target.key.slice(5) : target.actionAlias
+            const candidate = dependencies.captureOrcaShortcutCompletion(paneKey)
+            const member = inputs.members?.length === 1 ? inputs.members[0] : null
+            if (candidate && member?.key === target.key && member.causalKey === candidate.completionId
+              && finiteInteger(member.turnStartedAt) === finiteInteger(candidate.stateStartedAt)
+              && finiteInteger(candidate.stateStartedAt) > 0) completion = candidate
+          } catch {}
+        }
+        context.orcaShortcut = { token, completion }
+      }
+      return context
     },
     isSameTarget: sameOpenTarget,
     canOpenTarget: (request) => {
@@ -1254,29 +1310,57 @@ function createCompanionTaskKernel(dependencies = {}) {
     openTarget: async (target, request) => {
       const before = shortcutReadInputs.get(target.key)
       const source = request?.source || 'task-cycle'
-      const token = shortcutReads.capture(before?.task, before?.members, source)
+      const orcaShortcut = target.provider === 'orca' && isShortcutSource(source)
+      const token = orcaShortcut ? request.context?.orcaShortcut?.token
+        : shortcutReads.capture(before?.task, before?.members, source)
+      const timing = orcaShortcut && token ? { selectedAt: request.selectedAt, dispatchedAt: Date.now() } : null
+      if (timing && request.operationId) timing.operationRef = diagnosticTaskRef('orca', 'shortcut:' + request.operationId)
+      const selectedCompletion = request.context?.orcaShortcut?.completion
+      if (timing && selectedCompletion) timing.completionRef = diagnosticTaskRef('orca', 'turn:' + selectedCompletion.completionId)
+      let commitShortcutView
       const result = await actions.open({
         key: target.key,
         target,
+        ...(timing ? {
+          shortcutCompletion: request.context?.orcaShortcut?.completion,
+          onShortcutTiming(stages) { Object.assign(timing, stages) },
+          onShortcutView(commit) { commitShortcutView = commit }
+        } : {}),
         trustedResolvedTarget: request?.trustedResolvedTarget === true,
         cacheOnly: request.cycle === true || request.cacheOnly === true || Boolean(request.attention),
         isCurrent: request.isCurrent,
         source,
         operationId: request.operationId
       })
-      if (disposed || !sameOpenTarget(request)) return result
+      if (disposed) return result
+      const reportShortcut = outcome => record({
+        level: 'info', scope: 'task-kernel', event: 'shortcut-local-read',
+        outcome, provider: target.provider, taskRef: target.key,
+        source: request?.source, operationId: request?.operationId,
+        ...(timing ? { details: { ...timing, settledAt: Date.now() } } : {}),
+        packageRevision: currentPackage.packageRevision
+      })
+      if (!sameOpenTarget(request)) {
+        if (timing) reportShortcut('stale')
+        return result
+      }
+      const current = shortcutReadInputs.get(target.key)
+      const confirmed = orcaShortcut && typeof commitShortcutView === 'function'
+      const applied = shortcutReads.accept(token, current?.task, current?.members, result?.outcome,
+        orcaShortcut ? confirmed : result?.confirmsRead === true, orcaShortcut ? commitShortcutView : undefined)
+      const preserveUnread = orcaShortcut && !applied
+        && (Boolean(token) || hasCompletedUnread(taskForKey(target.key)))
+      if (preserveUnread) request.preserveShortcutOpportunity = true
       if (result?.outcome === 'opened' || result?.outcome === 'dispatched') {
         request.attentionSettled = markAttentionOpened(taskForKey(target.key), request.context.attention,
           ['card-click', 'manual-row-open', 'manual-quick-jump', 'global-shortcut', 'local-shortcut', 'task-cycle'].includes(source),
-          request.attention)
+          request.attention, preserveUnread)
       }
-      const current = shortcutReadInputs.get(target.key)
-      if (shortcutReads.accept(token, current?.task, current?.members, result?.outcome, result?.confirmsRead === true)) {
+      if (applied) {
         publishPrivateTopology('shortcut-open-local-read')
-        record({ level: 'info', scope: 'task-kernel', event: 'shortcut-local-read',
-          outcome: 'applied', provider: target.provider, taskRef: target.key,
-          source: request?.source, operationId: request?.operationId,
-          packageRevision: currentPackage.packageRevision })
+        reportShortcut('applied')
+      } else if (timing) {
+        reportShortcut(confirmed ? 'stale' : 'unconfirmed')
       } else if (!isShortcutSource(source)) {
         acknowledgeOpenedTask(before?.task, result)
       }
@@ -1298,11 +1382,13 @@ function createCompanionTaskKernel(dependencies = {}) {
     if (!task) return
     if (currentPackage.focusedKey === key) return
     currentPackage = { ...currentPackage, focusedKey: key }
-    const semantic = semanticPackage(currentPackage)
+    const semantic = semanticPackage(currentPackage, lastSemantic)
     if (semantic === lastSemantic) return
     currentPackage.packageRevision = ++packageSequence
     currentPackage.publishedAt = now()
     lastSemantic = semantic
+    semanticFocus = currentPackage.focusedKey
+    semanticLease = activeLease
     sealDiagnosticRevision()
     retainVisiblePackage(currentPackage)
     emitPackage(currentPackage)
@@ -1466,8 +1552,16 @@ function createCompanionTaskKernel(dependencies = {}) {
           continue
         }
         const previous = interactionStore.get(key)
+        // A later execution item enriches an existing request. Its identity,
+        // opening time and attention-walk generation must not change.
+        const sameQuestion = interaction.asyncTurnKey && previous?.asyncTurnKey === interaction.asyncTurnKey
         if (interactionSupersedes(previous, interaction)) {
-          interactionStore.set(key, interaction)
+          interactionStore.set(key, sameQuestion && previous.executionContinued
+            ? { ...interaction, executionContinued: true } : interaction)
+          changed = true
+        } else if (sameQuestion && previous.sequence === interaction.sequence
+          && interaction.executionContinued && !previous.executionContinued) {
+          interactionStore.set(key, { ...previous, executionContinued: true })
           changed = true
         }
       }
@@ -1508,6 +1602,7 @@ function createCompanionTaskKernel(dependencies = {}) {
   }
 
   function taskOpenInteractions(task) {
+    if (!interactionStore.size) return noOpenInteractions
     if (openInteractionsByTask) return openInteractionsByTask.get(`${task.provider}\0${task.key}`) || noOpenInteractions
     return [...interactionStore.values()].filter((interaction) => (
       interaction.provider === task.provider
@@ -1540,6 +1635,18 @@ function createCompanionTaskKernel(dependencies = {}) {
       || (finiteInteger(task.turnStartedAt) || finiteInteger(task.terminalAt)) <= task.planLifecycleRevision)
   }
 
+  function onlyAsyncQuestions(task, interactions = taskOpenInteractions(task)) {
+    return task.provider === 'codex' && Boolean(task.causalKey) && interactions.length > 0
+      && interactions.every(request => request.kind === 'user-input' && request.exact === true
+        && request.taskKey === task.key && request.asyncTurnKey === task.causalKey)
+  }
+
+  function executingCodexTurn(task) {
+    return task.provider === 'codex' && task.activityPhase === 'running' && task.turnKind === 'turn-running'
+      && task.causalReliable === true && Boolean(task.causalKey) && task.codexState?.threadStatus !== 'systemError'
+      && !task.terminalAt && !task.codexState?.submissionPending
+  }
+
   /** RAW-207: an open interaction may coexist with the underlying Turn. */
   function applyInteractionProjection(task) {
     const turnPhase = isKnownTaskPhase(task.activityPhase) ? task.activityPhase : task.phase
@@ -1551,7 +1658,9 @@ function createCompanionTaskKernel(dependencies = {}) {
     const basePhase = goal === 'active' || task.goalVerificationRunning ? 'running' : goalStopped ? 'stopped'
       : verifiesGoal && isTerminalTaskPhase(turnPhase) ? 'unknown' : turnPhase
     const approval = interactions.some((interaction) => interaction.kind === 'approval')
-    const phase = approval ? 'waiting-approval' : interactions.length ? 'waiting-input' : basePhase
+    const continued = basePhase === 'running' && executingCodexTurn(task) && onlyAsyncQuestions(task, interactions)
+      && interactions.every(request => request.executionContinued === true)
+    const phase = approval ? 'waiting-approval' : interactions.length && !continued ? 'waiting-input' : basePhase
     const planImplementation = interactions.length > 0 && !approval
       && interactions.every(isPlanInteraction)
     // Before its first Turn, a Side can be known without having an activity phase.
@@ -1571,8 +1680,8 @@ function createCompanionTaskKernel(dependencies = {}) {
       planReady,
       submissionPending: task.codexState?.submissionPending === true
     } : undefined
-    // Exact current input/approval owns presentation even while the Turn is
-    // still running (Codex Questions, Cursor AskQuestion). A newer running
+    // Blocking input/approval owns presentation even while the Turn is
+    // still open. An async request stays in the store during work. A newer running
     // epoch without this instance clears the store first, so this cannot
     // resurrect stale waiting. Completed-unread stays a settled backlog
     // state, never a transition frame between running and waiting.
@@ -1608,8 +1717,13 @@ function createCompanionTaskKernel(dependencies = {}) {
     rebuildOpenInteractionIndex()
     try {
       for (const [key, task] of nodeStore) {
+        // Only memoize an actual fixed point. A changed task must pass the
+        // projection again before we can skip it, even with identical requests.
+        const prior = stableInteractionInputs?.get(task)
+        if (prior && sameInteractionRefs(prior, taskOpenInteractions(task))) continue
         const next = applyInteractionProjection(task)
         if (next !== task) nodeStore.set(key, next)
+        else stableInteractionInputs?.set(task, taskOpenInteractions(task))
       }
     } finally {
       openInteractionsByTask = null
@@ -1648,8 +1762,8 @@ function createCompanionTaskKernel(dependencies = {}) {
     const requests = new Set()
     const waiting = new Map()
     for (const node of nodes) {
-      if (!isAttentionTaskPhase(node.phase)) continue
       const interactions = taskOpenInteractions(node)
+      if (!isAttentionTaskPhase(node.phase) && !onlyAsyncQuestions(node, interactions)) continue
       waiting.set(node.key, {
         anchor: Math.max(finiteInteger(node.statusEnteredAt), finiteInteger(node.turnStartedAt)),
         exact: interactions.length > 0
@@ -1768,9 +1882,10 @@ function createCompanionTaskKernel(dependencies = {}) {
       && attentionInstance(receipt.kind, task) === receipt.instance
   }
 
-  function markAttentionOpened(task, receipts, rotate, requested) {
+  function markAttentionOpened(task, receipts, rotate, requested, preserveCompletedUnread = false) {
     let settled = false
     for (const kind of ['input', 'completedUnread']) {
+      if (kind === 'completedUnread' && preserveCompletedUnread) continue
       const selected = requested?.kind === kind
       const receipt = selected ? requested : receipts[kind]
       if (!currentAttention(receipt, task)) continue
@@ -2014,9 +2129,11 @@ function createCompanionTaskKernel(dependencies = {}) {
     codexPinMembers.clear()
     codexPinObservation = null
     tasksByKey.clear()
+    indexedTasks = null
     readAcknowledgements.clear()
     shortcutReads.clear()
     shortcutReadInputs.clear()
+    diagnosticProjection = null
     lastDraftRevisionByProducer.clear()
     const next = emptyPackage(providers)
     next.enabled = enabled
@@ -2027,6 +2144,8 @@ function createCompanionTaskKernel(dependencies = {}) {
     topologyMemberIndex = null
     currentPackage = next
     lastSemantic = semanticPackage(next)
+    semanticFocus = next.focusedKey
+    semanticLease = activeLease
     sealDiagnosticRevision()
     retainVisiblePackage(currentPackage)
     actions.sync({ enabled, ready: false, providers, targets: [], authoritative: true })
@@ -2119,11 +2238,17 @@ function createCompanionTaskKernel(dependencies = {}) {
     return changed || windowChanged
   }
 
+  function publicTaskIndex(tasks) {
+    if (reuseKernelResources && indexedTasks === tasks) return tasksByKey
+    return new Map(tasks.map(task => [task.key, task]))
+  }
+
   function syncConsumers(packageValue, reorder = false) {
     const freezeSpan = freezeTrace.begin('companion.sync-consumers')
     try {
     const retainedKeys = new Set(packageValue.tasks.map((task) => task.key))
-    tasksByKey = new Map(packageValue.tasks.map((task) => [task.key, task]))
+    tasksByKey = publicTaskIndex(packageValue.tasks)
+    indexedTasks = packageValue.tasks
     for (const key of taskIncarnations.keys()) if (!retainedKeys.has(key)) taskIncarnations.delete(key)
     for (const key of retainedKeys) if (!taskIncarnations.has(key)) taskIncarnations.set(key, {})
     const nextPinMembers = new Map()
@@ -2241,7 +2366,7 @@ function createCompanionTaskKernel(dependencies = {}) {
     // works. Otherwise aggregate all members: a historical side terminal must
     // never erase the main's newer running/Goal evidence.
     const preserveRootInput = providerTraits(root.provider).rootInputPriority
-      && members.length > 1 && isAttentionTaskPhase(root.phase)
+      && members.length > 1 && isAttentionTaskPhase(root.phase) && !onlyAsyncQuestions(root)
     const planReady = hasCurrentPlanArtifact(root)
     const codexRoot = root.provider === 'codex'
     const completedCodexRoot = codexRoot && root.phase === 'completed'
@@ -2301,7 +2426,14 @@ function createCompanionTaskKernel(dependencies = {}) {
     const machineFilteredMembers = historicalMachineMembers.length
       ? phaseMembers.filter((member) => !historicalMachineMembers.includes(member))
       : phaseMembers
-    const memberPhase = aggregateMemberPhase(machineFilteredMembers)
+    // One group per root. Its activity and its reply reminder have independent
+    // membership. A child's exact running Turn counts as work for the group,
+    // but a goal, a submission, an old failure or a stale open Turn does not.
+    const pendingReply = codexRoot
+      && machineFilteredMembers.some(member => member.phase === 'running' && executingCodexTurn(member))
+      && machineFilteredMembers.some(member => onlyAsyncQuestions(member))
+      && machineFilteredMembers.every(member => !isAttentionTaskPhase(member.phase) || onlyAsyncQuestions(member))
+    const memberPhase = pendingReply ? 'running' : aggregateMemberPhase(machineFilteredMembers)
     const settledMembers = rootTurnSettled && members.length > 1
       && machineFilteredMembers.every((member) => isTerminalTaskPhase(member.phase)
         && member.freshness === 'fresh' && member.causalReliable === true
@@ -2314,7 +2446,7 @@ function createCompanionTaskKernel(dependencies = {}) {
         || CODEX_STOPPED_GOALS.has(main?.goal) && root.codexState?.goal?.freshness === 'fresh')
     const unread = aggregateMemberUnread(members)
     const liveCount = members.filter((node) => isLiveTaskPhase(node.phase)).length
-    const attentionCount = members.filter((node) => isAttentionTaskPhase(node.phase)).length
+    const attentionCount = members.filter(node => isAttentionTaskPhase(node.phase) || onlyAsyncQuestions(node)).length
     const errorCount = members.filter((node) => node.error === true).length
     const currentInteractionWaiting = phaseMembers.some((node) => taskOpenInteractions(node).length > 0)
     const planInteractionWaiting = phaseMembers.some((node) => (
@@ -2381,6 +2513,7 @@ function createCompanionTaskKernel(dependencies = {}) {
     return {
       ...root,
       phase,
+      ...(pendingReply ? { pendingReply: true } : {}),
       planReady,
       ...(activityPhase === 'unknown' || blocked || main?.verifying ? { freshness: 'verifying' } : {}),
       ...(main ? {
@@ -2445,10 +2578,11 @@ function createCompanionTaskKernel(dependencies = {}) {
         if (!member) return null
         members.push(member)
       }
-      members.sort((left, right) => left.key.localeCompare(right.key))
+      // buildCompanionTaskTopology already sorted both levels before the index captured them.
+      if (!reuseKernelResources) members.sort((left, right) => left.key.localeCompare(right.key))
       groups.push({ root, members })
     }
-    groups.sort((left, right) => left.root.key.localeCompare(right.root.key))
+    if (!reuseKernelResources) groups.sort((left, right) => left.root.key.localeCompare(right.root.key))
     return groups
   }
 
@@ -2472,7 +2606,8 @@ function createCompanionTaskKernel(dependencies = {}) {
     return true
   }
 
-  function materializePrivateTopology(previousPublicByKey = new Map(currentPackage.tasks.map((task) => [task.key, task]))) {
+  function materializePrivateTopology() {
+    const previousPublicByKey = publicTaskIndex(currentPackage.tasks)
     // relationStore already applies generation admission on insert/removal.
     // A newer partial topology lane does not revoke older admitted relations
     // in other families. Only explicit current removal or complete replacement
@@ -2503,8 +2638,21 @@ function createCompanionTaskKernel(dependencies = {}) {
       for (const member of members) protectedPauseGroupKeys.add(member.key)
       return false
     }) : rootGroups
-    const tasks = eligibleGroups.map(({ root, members }) => {
+    // A stable index also preserves the input order of equal sort keys. Every
+    // public root must still match its own full semantic projection below.
+    let reuseTasks = reuseKernelResources && reuseUnchangedRoots && !pauseRecoveryPending
+      && eligibleGroups.length === currentPackage.tasks.length
+    // Incremental counts are safe only for the exact same set of roots.
+    // Keep sorting global when any visible task changes (including ties).
+    let counts = reuseTasks ? { ...currentPackage.views.counts } : null
+    let targetsChanged = false
+    const projectedTasks = eligibleGroups.map(({ root, members }) => {
       const previousInputs = shortcutReadInputs.get(root.key)
+      const priorRoot = previousInputs?.root
+      if (reuseKernelResources && priorRoot !== root && priorRoot && (
+        priorRoot.actionAlias !== root.actionAlias || priorRoot.codexNativePin !== root.codexNativePin
+        || !isDeepStrictEqual(priorRoot.archiveRequest, root.archiveRequest)
+      )) targetsChanged = true
       const inputsSame = reuseUnchangedRoots && !pauseRecoveryPending
         && rootInputsUnchanged(previousInputs, root, members, admittedRelationsByChild)
       const previousPublic = previousPublicByKey.get(root.key)
@@ -2573,7 +2721,7 @@ function createCompanionTaskKernel(dependencies = {}) {
         dynamicEligible: finalized.dynamicEligible === true, dynamicGroup: finalized.dynamicGroup
       }
       const stateSignature = JSON.stringify([
-        ...['phase', 'unread', 'unreadKnown', 'planReady', 'planLifecycleRevision'].map((field) => finalized[field]),
+        ...['phase', 'pendingReply', 'unread', 'unreadKnown', 'planReady', 'planLifecycleRevision'].map((field) => finalized[field]),
         visibility
       ])
       if (diagnosticStateSignatures.get(root.key) !== stateSignature) {
@@ -2586,11 +2734,22 @@ function createCompanionTaskKernel(dependencies = {}) {
             planState: root.planArtifactState || 'unknown', turnStartedAt: finiteInteger(root.turnStartedAt),
             terminalAt: finiteInteger(root.terminalAt), memberCount: members.length,
             runningMembers: members.filter((member) => member.phase === 'running').length,
+            pendingReply: finalized.pendingReply === true,
             interactionCount: members.reduce((count, member) => count + taskOpenInteractions(member).length, 0) } })
       }
       }
-      return assignSemanticRevision(previous, finalized).task
-    }).sort(compareByLatestQuestion)
+      const revision = assignSemanticRevision(previous, finalized)
+      if (revision.changed) {
+        reuseTasks = false
+        if (!previous) counts = null
+        if (counts) {
+          adjustBadgeCounts(counts, previous, -1)
+          adjustBadgeCounts(counts, revision.task, 1)
+        }
+      }
+      return revision.task
+    })
+    const tasks = reuseTasks ? currentPackage.tasks : projectedTasks.sort(compareByLatestQuestion)
     shortcutReadInputs = nextShortcutInputs
     for (const key of diagnosticMemberSignatures.keys()) if (!nextShortcutInputs.has(key)) diagnosticMemberSignatures.delete(key)
     for (const key of diagnosticStateSignatures.keys()) if (!nextShortcutInputs.has(key)) diagnosticStateSignatures.delete(key)
@@ -2604,7 +2763,9 @@ function createCompanionTaskKernel(dependencies = {}) {
     return {
       tasks,
       topologyRevision,
-      freshness: tasks.some((task) => task.freshness === 'verifying') ? 'verifying' : 'fresh'
+      counts,
+      targetsChanged,
+      freshness: reuseTasks ? currentPackage.freshness : tasks.some((task) => task.freshness === 'verifying') ? 'verifying' : 'fresh'
     }
     } finally {
       openInteractionsByTask = null
@@ -2623,16 +2784,20 @@ function createCompanionTaskKernel(dependencies = {}) {
       focusedKey: materialized.tasks.some((task) => task.key === currentPackage.focusedKey)
         ? currentPackage.focusedKey
         : '',
-      views: buildViews(materialized.tasks)
+      views: materialized.tasks === currentPackage.tasks ? currentPackage.views : buildViews(materialized.tasks, materialized.counts)
     }
-    return publishTaskPackage(next, { onChanged: () => record({
-      level: 'info',
-      scope: 'task-kernel',
-      event: 'private-graph-commit',
-      outcome: reason,
-      packageRevision: next.packageRevision,
-      count: next.tasks.length
-    }) })
+    return publishTaskPackage(next, {
+      targetsChanged: materialized.targetsChanged,
+      rescheduleNoop: reuseKernelResources && (reason === 'dynamic-window-changed' || reason === 'visibility-transition'),
+      onChanged: () => record({
+        level: 'info',
+        scope: 'task-kernel',
+        event: 'private-graph-commit',
+        outcome: reason,
+        packageRevision: next.packageRevision,
+        count: next.tasks.length
+      })
+    })
   }
 
   function markProviderDegraded(provider, errorCode) {
@@ -2670,16 +2835,25 @@ function createCompanionTaskKernel(dependencies = {}) {
     }) })
   }
 
-  function publishTaskPackage(next, { evidenceDraft, reusedProjection = false, rescheduleNoop = false, reorder = false, onChanged } = {}) {
+  function publishTaskPackage(next, { evidenceDraft, reusedProjection = false, rescheduleNoop = false,
+    reorder = false, targetsChanged = false, onChanged } = {}) {
     const previous = currentPackage
-    const diagnosis = collectCodexDiagnostics()
+    const diagnosis = collectCodexDiagnostics(next)
     const openIdentity = diagnosis.identity
-    const unchanged = reusedProjection && openIdentity === lastOpenIdentity
+    // configureConsumer can move focus without updating lastSemantic. An attach
+    // also starts a new lease even if its retained tasks are identical.
+    const sameViews = reuseKernelResources && !targetsChanged && activeLease === semanticLease
+      && next.tasks === previous.tasks && next.views === previous.views
+      && (reusedProjection || next.focusedKey === semanticFocus)
+      && next.enabled === previous.enabled && sameProviders(next.providers, previous.providers)
+      && next.topologyRevision === previous.topologyRevision && next.freshness === previous.freshness
+    const unchanged = (reuseKernelResources ? sameViews : reusedProjection) && openIdentity === lastOpenIdentity
       && next.complete === previous.complete && next.focusedKey === previous.focusedKey
       && PROVIDERS.every(provider => next.providerHealth[provider].status === previous.providerHealth[provider].status
         && next.providerHealth[provider].errorCode === previous.providerHealth[provider].errorCode)
     const semantic = unchanged ? lastSemantic : semanticPackage(next)
     if (semantic === lastSemantic && openIdentity === lastOpenIdentity) {
+      semanticLease = activeLease
       // Evidence watermarks advance even when there is no visible change.
       if (evidenceDraft) {
         currentPackage = { ...next, packageRevision: previous.packageRevision, publishedAt: previous.publishedAt }
@@ -2690,7 +2864,7 @@ function createCompanionTaskKernel(dependencies = {}) {
           packageRevision: previous.packageRevision, count: next.tasks.length
         })
       }
-      if (reorder) syncConsumers(currentPackage, true)
+      if (reorder || targetsChanged) syncConsumers(currentPackage, reorder)
       if ((evidenceDraft && !reusedProjection) || rescheduleNoop) scheduleVisibilityTransition()
       return currentPackage
     }
@@ -2698,6 +2872,8 @@ function createCompanionTaskKernel(dependencies = {}) {
     next.publishedAt = now()
     currentPackage = next
     lastSemantic = semantic
+    semanticFocus = next.focusedKey
+    semanticLease = activeLease
     lastOpenIdentity = openIdentity
     rememberDiagnosticPackage(next, diagnosis.byRoot)
     retainVisiblePackage(currentPackage)
@@ -2853,6 +3029,15 @@ function createCompanionTaskKernel(dependencies = {}) {
         && incoming.causalAuthority === 'terminal' && incoming.causalReliable === true
         && incoming.causalSequence > 0 && incoming.freshness === 'fresh') {
         activityDecisionReason = 'same-turn-terminal-confirmed'
+      } else if (provider === 'codex' && causalDecision?.reason === 'sequence-incomparable'
+        && previous.causalKey && previous.causalKey === incoming.causalKey && previous.causalDomain === incoming.causalDomain
+        && previous.turnKind === 'turn-failed' && previous.causalAuthority === 'inventory'
+        && previous.causalSequence === 0 && !previous.causalReliable && !previous.terminalAt
+        && previous.turnStartedAt > 0 && previous.turnStartedAt === incoming.turnStartedAt
+        && incoming.canonicalRunSequence > 0 && incoming.canonicalRunSequence === incoming.causalSequence
+        && incoming.phase === 'running' && incoming.causalAuthority === 'live-turn' && incoming.causalReliable
+        && incoming.freshness === 'fresh') {
+        activityDecisionReason = 'same-turn-owner-recovery'
       } else if (causalDecision?.reason === 'domain-incomparable' && incoming.codexState
         && !previous.causalKey && !previous.causalDomain && incoming.causalKey && incoming.causalDomain
         && incoming.turnKind === previous.turnKind
@@ -3085,7 +3270,7 @@ function createCompanionTaskKernel(dependencies = {}) {
 
   function reduceEvidenceBatches(draft, batches, incomingLaneGenerations, currentLaneGenerations, hostEvidence, enabledProviders, observedKeys, admission) {
     const producer = draftProducer(draft.producer)
-    const observedProviders = Object.keys(batches)
+    const observedProviders = Object.keys(batches).filter(provider => enabledProviders.has(provider))
     // A draft that carries no membership observation — an App Server event, a
     // phase-only push — asserts nothing about the inventory. Reading its absent
     // lane as zero would make it look strictly older than every real read and
@@ -3219,14 +3404,16 @@ function createCompanionTaskKernel(dependencies = {}) {
         familySnapshots.set(`${provider}:${family}`, new Set())
       }
     }
-    for (const incoming of incomingNodes) {
-      const present = familySnapshots.get(`${incoming.provider}:${incoming.family}`)
-      if (present) present.add(incoming.key)
-    }
-    for (const [key, task] of nextNodeStore) {
-      const present = familySnapshots.get(`${task.provider}:${task.family}`)
-      if (!present || present.has(key)) continue
-      nextNodeStore.delete(key)
+    if (familySnapshots.size) {
+      for (const incoming of incomingNodes) {
+        const present = familySnapshots.get(`${incoming.provider}:${incoming.family}`)
+        if (present) present.add(incoming.key)
+      }
+      for (const [key, task] of nextNodeStore) {
+        const present = familySnapshots.get(`${task.provider}:${task.family}`)
+        if (!present || present.has(key)) continue
+        nextNodeStore.delete(key)
+      }
     }
     const nextRelationStore = new Map(relationStore)
     const incomingRelations = observedProviders.flatMap((provider) => batches[provider].relations)
@@ -3438,7 +3625,7 @@ function createCompanionTaskKernel(dependencies = {}) {
     }
     if (hostEvidence && (!sameProviders(providers, draftProviders) || draftEnabled !== enabled)) return null
     const observedProviders = hostEvidence ? [...providerSet(sourceProviders || draftProviders)]
-      .filter(provider => enabledProviders.has(provider)) : PROVIDERS
+      .filter(provider => enabledProviders.has(provider)) : PROVIDERS.filter(provider => enabledProviders.has(provider))
     const revisionKey = provider => `${producer}:${provider}`
     const currentProviders = hostEvidence ? observedProviders.filter(provider => (
       draftRevision > (lastDraftRevisionByProducer.get(revisionKey(provider)) || 0)
@@ -3554,7 +3741,7 @@ function createCompanionTaskKernel(dependencies = {}) {
       && !continueReadinessChanged && (!nextVisibilityTransitionAt || nextVisibilityTransitionAt > now())
     if (!reusedProjection) refreshInteractionProjections()
     const materialized = reusedProjection ? currentPackage : materializePrivateTopology()
-    const reuseTaskViews = reusedProjection || materialized.tasks.length === currentPackage.tasks.length
+    const reuseTaskViews = materialized.tasks === currentPackage.tasks || materialized.tasks.length === currentPackage.tasks.length
       && materialized.tasks.every((task, index) => {
         const previous = currentPackage.tasks[index]
         return task.key === previous.key && task.semanticRevision === previous.semanticRevision
@@ -3610,13 +3797,14 @@ function createCompanionTaskKernel(dependencies = {}) {
         }]
       })),
       tasks: nextTasks,
-      views: reuseTaskViews ? currentPackage.views : buildViews(nextTasks)
+      views: reuseTaskViews ? currentPackage.views : buildViews(nextTasks, materialized.counts)
     }
     if (hostEvidence) {
       for (const provider of admittedProviders) lastDraftRevisionByProducer.set(revisionKey(provider), draftRevision)
     } else lastDraftRevisionByProducer.set(producer, draftRevision)
     if (replayPending) pending?.acknowledge?.()
-    const result = publishTaskPackage(next, { evidenceDraft: draft, reorder, reusedProjection })
+    const result = publishTaskPackage(next, { evidenceDraft: draft, reorder, reusedProjection,
+      targetsChanged: !reusedProjection && materialized.targetsChanged })
     if (result === currentPackage) {
       lastReducedEvidence = hostEvidence && !retryMigration && !before.length && !after.length
         ? { key: replayKey, package: result, lanes: incomingLanes, batches } : null
@@ -3950,28 +4138,55 @@ function createCompanionTaskKernel(dependencies = {}) {
     return timestampPrecisionMs(value) || null
   }
 
-  function collectCodexDiagnostics() {
+  function collectCodexDiagnostics(candidate = currentPackage) {
+    const cached = diagnosticProjection
+    // Only a retained projection can keep this map. Rematerialization replaces
+    // it, reusing individual inputs only after rootInputsUnchanged checked
+    // members, admitted edges, request sets, open interactions and readiness.
+    if (cached && cached.inputs === shortcutReadInputs && cached.tasks === candidate.tasks
+      && cached.complete === candidate.complete && cached.enabled === enabled
+      && cached.epoch === providerEpochs.codex && !disposed) return cached
+
     const byRoot = new Map()
-    const identity = []
-    for (const [key, { task, members }] of shortcutReadInputs) {
+    const identity = reuseKernelResources ? new Map() : []
+    const roots = reuseKernelResources ? new Map() : null
+    const candidates = reuseKernelResources ? publicTaskIndex(candidate.tasks) : tasksByKey
+    let sameIdentity = reuseKernelResources
+    for (const [key, inputs] of shortcutReadInputs) {
+      const { task, members, openByChild } = inputs
       if (task.provider !== 'codex') continue
+      const prior = cached && cached.epoch === providerEpochs.codex ? cached.roots.get(key) : null
+      const allowed = reuseKernelResources
+        ? canDispatchContinue(key, candidates.get(key), candidate.complete) : continueDispatchAllowed(key)
+      if (prior?.inputs === inputs && prior.rows.continueDispatchAllowed === allowed) {
+        roots.set(key, prior)
+        byRoot.set(key, prior.rows)
+        identity.set(key, prior.identity)
+        if (lastOpenIdentity.get(key) !== prior.identity) sameIdentity = false
+        continue
+      }
       const described = []
       const identityMembers = []
       for (const member of members) {
-        const refs = [...new Set(taskOpenInteractions(member).map((request) => request.interactionRef))].sort()
+        const requests = reuseKernelResources ? openByChild.get(member.key) : taskOpenInteractions(member)
+        const refs = [...new Set(requests.map((request) => request.interactionRef))].sort()
         const coverageIncomplete = member.requestCoverageIncomplete === true || refs.length > 32
         described.push({ member, refs, coverageIncomplete })
         identityMembers.push([member.key, member.causalKey || '', coverageIncomplete ? 1 : 0, refs])
       }
       identityMembers.sort((left, right) => left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0)
-      identity.push([key, identityMembers])
+      if (!reuseKernelResources) identity.push([key, identityMembers])
       const rows = []
       const visibleCount = Math.min(described.length, 32)
       for (let index = 0; index < visibleCount; index += 1) {
         const { member, refs, coverageIncomplete } = described[index]
+        // A newer lane can replace a node without changing either hash input.
+        const oldMember = prior?.inputs.members[index]
+        const oldRow = oldMember?.key === member.key ? prior.rows[index] : null
         rows.push({
-          memberRef: diagnosticTaskRef('codex', member.key),
-          turnRef: member.causalKey ? diagnosticTaskRef('codex', `turn:${member.causalKey}`) : '',
+          memberRef: oldRow ? oldRow.memberRef : diagnosticTaskRef('codex', member.key),
+          turnRef: oldRow && oldMember.causalKey === member.causalKey ? oldRow.turnRef
+            : member.causalKey ? diagnosticTaskRef('codex', `turn:${member.causalKey}`) : '',
           root: member.key === key,
           phase: member.phase,
           turn: member.memberStatus?.turn,
@@ -3984,8 +4199,25 @@ function createCompanionTaskKernel(dependencies = {}) {
         })
       }
       rows.totalCount = members.length
-      rows.continueDispatchAllowed = continueDispatchAllowed(key)
+      rows.continueDispatchAllowed = allowed
       byRoot.set(key, rows)
+      if (reuseKernelResources) {
+        // Include every member and request, even outside the bounded sample.
+        const signature = JSON.stringify(identityMembers)
+        roots.set(key, { inputs, rows, identity: signature })
+        identity.set(key, signature)
+        if (lastOpenIdentity.get(key) !== signature) sameIdentity = false
+      }
+    }
+    if (reuseKernelResources) {
+      // Keep one graph only. Published packages retain their own read-only rows
+      // through diagnosticByPackage, never the private inputs or a cache chain.
+      diagnosticProjection = {
+        inputs: shortcutReadInputs, tasks: candidate.tasks, complete: candidate.complete,
+        enabled, epoch: providerEpochs.codex, roots, byRoot,
+        identity: sameIdentity && identity.size === lastOpenIdentity.size ? lastOpenIdentity : identity
+      }
+      return diagnosticProjection
     }
     identity.sort((left, right) => left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0)
     return { byRoot, identity: JSON.stringify(identity) }
@@ -4110,6 +4342,8 @@ function createCompanionTaskKernel(dependencies = {}) {
         if (!currentPackage.enabled) {
           currentPackage = { ...currentPackage, enabled: true }
           lastSemantic = semanticPackage(currentPackage)
+          semanticFocus = currentPackage.focusedKey
+          semanticLease = activeLease
         }
         void refreshProviders(pending)
       })
@@ -4185,13 +4419,16 @@ function createCompanionTaskKernel(dependencies = {}) {
   }
 
   function continueDispatchAllowed(key) {
+    return canDispatchContinue(key, taskForKey(key), currentPackage.complete)
+  }
+
+  function canDispatchContinue(key, task, complete) {
     if (disposed || !enabled || typeof key !== 'string' || !key) return false
-    const task = taskForKey(key)
     const root = nodeStore.get(key)
     if (!task || task.provider !== 'codex' || root?.provider !== 'codex') return false
     if (task.freshness !== 'fresh' || task.phase !== 'stopped' || task.planReady) return false
     if (task.capabilities?.continueTask !== true) return false
-    return root.relationCoverage ? root.relationCoverage.complete === true : currentPackage.complete
+    return root.relationCoverage ? root.relationCoverage.complete === true : complete
   }
 
   function ephemeralOpenTarget(key, actionAlias = '') {
@@ -4824,6 +5061,7 @@ function createCompanionTaskKernel(dependencies = {}) {
       ...(numeric ? { count: value } : {}),
       details: {
         consumer: 'main-visible', presentation, revision, expected,
+        ...(Number.isSafeInteger(input.sampledAt) ? { sampledAt: input.sampledAt } : {}),
         ...(countStatus ? { countStatus } : {}),
         ...(numeric ? { activeCount: value } : {}),
         ...(measured ? { counts, expectedCounts: target.expectedCounts } : {}),
@@ -4846,7 +5084,8 @@ function createCompanionTaskKernel(dependencies = {}) {
     if ((consumer === 'main-received' || consumer === 'main-render') && revision > previous) {
       record({
         level: 'debug', scope: 'task-kernel', event: 'main-task-package-ack',
-        outcome: consumer === 'main-received' ? 'received' : 'applied', packageRevision: revision
+        outcome: consumer === 'main-received' ? 'received' : 'applied', packageRevision: revision,
+        ...(Number.isSafeInteger(input.sampledAt) ? { details: { sampledAt: input.sampledAt } } : {})
       })
     }
     return true
@@ -4894,6 +5133,7 @@ function createCompanionTaskKernel(dependencies = {}) {
     disposed = true
     shortcutReads.clear()
     shortcutReadInputs.clear()
+    diagnosticProjection = null
     clearVisibilityTimer()
     packageListeners.clear()
     codexRolloutWithdrawals.clear()

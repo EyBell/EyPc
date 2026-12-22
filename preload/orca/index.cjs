@@ -16,6 +16,7 @@
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const { randomBytes } = require('node:crypto')
 const ORCA_BRIDGE_REVISION = 'orca-agent-companion-v1'
 const ORCA_WAKE_STAT_MS = 200
 // Full CLI reads are slow while every live pane is covered by the status file;
@@ -174,6 +175,7 @@ function createOrcaBridge(dependencies = {}) {
   let freshSnapshot = null
   let cachedOpenHandles = new Map()
   let wakeCovered = null
+  const sourceInstances = new Map()
   // Orca keeps entries for closed panes; ones a full read did not return stop triggering reads.
   let stalePanes = new Set()
   const opener = createOpener({
@@ -182,6 +184,7 @@ function createOrcaBridge(dependencies = {}) {
     platform: dependencies.platform,
     windowsList: dependencies.windowsList,
     windowsActivate: dependencies.windowsActivate,
+    confirmShortcutForeground: dependencies.confirmShortcutForeground,
     lookupHandle: async (paneKey) => {
       const hit = cache.sessions.find((session) => session.paneKey === paneKey)
       if (hit && hit.handle) return hit.handle
@@ -201,13 +204,62 @@ function createOrcaBridge(dependencies = {}) {
   const archiver = createArchiver({ cli, lookupSession })
   const pinner = createPinner({ cli, lookupSession })
 
+  function identifySession(session) {
+    const paneKey = session?.paneKey
+    if (!paneKey) return null
+    const signature = JSON.stringify([
+      session.handle, session.incarnationId, session.state, session.stateStartedAt,
+      unreadBridge.recordFor?.(paneKey)?.completionEpoch || 0
+    ])
+    let instance = sourceInstances.get(paneKey)
+    if (!instance || instance.signature !== signature) {
+      instance = { signature, completionId: randomBytes(16).toString('hex') }
+      sourceInstances.set(paneKey, instance)
+    }
+    session.completionId = instance.completionId
+    return instance
+  }
+
+  function captureShortcutCompletion(paneKey) {
+    const key = String(paneKey || '').toLowerCase()
+    const session = cache.sessions.find((row) => row.paneKey === key)
+    if (!cache.available || !session || session.state !== 'done' || session.unread !== true
+      || !session.handle || !session.incarnationId || !wakeTime(session.stateStartedAt)) return null
+    const instance = identifySession(session)
+    return {
+      paneKey: key,
+      handle: session.handle,
+      incarnationId: session.incarnationId,
+      stateStartedAt: session.stateStartedAt,
+      completionId: instance.completionId,
+      completionEpoch: unreadBridge.recordFor?.(key)?.completionEpoch || 0,
+      nativeUnread: session.nativeUnread === true
+    }
+  }
+
+  function sameShortcutCompletion(selected) {
+    const current = selected && captureShortcutCompletion(selected.paneKey)
+    return Boolean(current && current.handle === selected.handle
+      && current.incarnationId === selected.incarnationId
+      && current.stateStartedAt === selected.stateStartedAt
+      && current.completionId === selected.completionId
+      && current.completionEpoch === selected.completionEpoch
+      && current.nativeUnread === selected.nativeUnread)
+  }
+
   function remember(snapshot) {
     cache.sessions = Array.isArray(snapshot.sessions) ? snapshot.sessions : []
     cache.available = snapshot.available === true
     cache.reason = typeof snapshot.reason === 'string' ? snapshot.reason : 'unknown'
     cache.readAt = Number(snapshot.readAt) || Date.now()
+    const retained = new Set()
+    for (const session of cache.sessions) {
+      identifySession(session)
+      retained.add(session.paneKey)
+    }
     cache.fingerprint = fingerprintOf(cache.sessions)
     if (cache.available && snapshot.truncated !== true) {
+      for (const key of sourceInstances.keys()) if (!retained.has(key)) sourceInstances.delete(key)
       cachedOpenHandles = new Map(cache.sessions.filter((session) => session.handle)
         .map((session) => [session.paneKey, session.handle]))
     }
@@ -249,17 +301,31 @@ function createOrcaBridge(dependencies = {}) {
       const agent = { state: row.state, interrupted: row.interrupted, agentType: row.agentType, toolName: row.toolName }
       const phase = sessionState(agent, session.connected, session.oscWorking === true, session.agentType)
       const interaction = waitingInteractionKind(agent, phase)
-      if (session.state !== phase) {
+      const phaseChanged = session.state !== phase
+      const timeChanged = row.stateStartedAt > (Number(session.stateStartedAt) || 0)
+      if (row.stateStartedAt > 0 && row.stateStartedAt < Number(session.stateStartedAt)) continue
+      // A prior CLI boolean belongs to the previous state. Await the new
+      // per-pane value instead of carrying it into a later completion.
+      if (session.nativeUnread && phase === 'done' && (phaseChanged || timeChanged)) {
+        sourceInstances.delete(session.paneKey)
+        needsRead = true
+        continue
+      }
+      if (phaseChanged) {
         if (phase !== 'working') needsRead = true
         session.state = phase
-        if (phase === 'working' && row.stateStartedAt) {
-          session.stateStartedAt = row.stateStartedAt
-          session.lastQuestionAt = row.stateStartedAt
-          session.lastUpdatedAt = row.stateStartedAt
-        } else if (phase !== 'working') {
-          session.lastQuestionAt = 0
-        }
+        if (phase !== 'working') session.lastQuestionAt = 0
         changed = true
+      }
+      if (timeChanged) {
+        session.stateStartedAt = row.stateStartedAt
+        session.lastUpdatedAt = row.stateStartedAt
+        if (phase === 'working') session.lastQuestionAt = row.stateStartedAt
+        changed = true
+      }
+      if (phaseChanged || timeChanged) {
+        unreadBridge.observe?.([session], clock())
+        identifySession(session)
       }
       if (session.interactionKind !== interaction) {
         session.interactionKind = interaction
@@ -374,6 +440,7 @@ function createOrcaBridge(dependencies = {}) {
     revision: ORCA_BRIDGE_REVISION,
     inspect,
     readInventory: () => readFresh(),
+    captureShortcutCompletion,
     // `isEnabled` keeps the wake from spawning the CLI while the Orca source is off.
     watchInventory(listener, options = {}) {
       if (typeof listener !== 'function') return () => {}
@@ -389,8 +456,36 @@ function createOrcaBridge(dependencies = {}) {
     openTask: async (paneKey, options) => {
       const key = String(paneKey || '').toLowerCase()
       const openOptions = options?.cacheOnly === true ? { ...options, handle: cachedOpenHandles.get(key) } : options
+      const selected = options?.shortcutCompletion
+      const shortcut = typeof options?.onShortcutView === 'function'
+        && selected?.paneKey === key && sameShortcutCompletion(selected)
+        && (!options.cacheOnly || selected.handle === openOptions.handle)
       const result = await opener.openTask(key, openOptions)
-      if (result?.outcome === 'opened' && result.confirmsRead === true) {
+      if (typeof options?.onShortcutView === 'function') {
+        let foreground = 'unconfirmed'
+        if (!selected) foreground = 'identity-unavailable'
+        else if (!shortcut || options.isCurrent?.() === false || !sameShortcutCompletion(selected)) foreground = 'stale'
+        else if (!['opened', 'dispatched'].includes(result?.outcome)) foreground = 'navigation-failed'
+        else foreground = await opener.confirmShortcutForeground({
+          paneKey: key, handle: selected.handle, incarnationId: selected.incarnationId, operationId: options.operationId,
+          stateStartedAt: selected.stateStartedAt, isCurrent: options.isCurrent
+        })
+        options.onShortcutTiming?.({ foreground, foregroundCheckedAt: Date.now() })
+        if (foreground === 'confirmed' && options.isCurrent?.() !== false && sameShortcutCompletion(selected)) {
+          options.onShortcutView(() => {
+            if (options.isCurrent?.() === false || !sameShortcutCompletion(selected)) return false
+            const current = cache.sessions.find((session) => session.paneKey === key)
+            if (!current) return false
+            if (!selected.nativeUnread) {
+              unreadBridge.markViewed(key, selected.completionEpoch || selected.stateStartedAt)
+              current.unread = false
+              cache.fingerprint = fingerprintOf(cache.sessions)
+            }
+            return true
+          })
+        }
+      }
+      if (typeof options?.onShortcutView !== 'function' && result?.outcome === 'opened' && result.confirmsRead === true) {
         const native = cache.sessions.find((session) => session.paneKey === key)?.nativeUnread === true
         if (typeof unreadBridge.ready === 'function') await unreadBridge.ready()
         if (!native) unreadBridge.markViewed(paneKey)

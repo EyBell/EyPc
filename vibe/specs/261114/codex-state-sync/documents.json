@@ -170,6 +170,77 @@
         "B04–B06",
         "Codex 更新后"
       ]
+    },
+    {
+      "id": "V7-SYNC-261214",
+      "path": "eypc-state-sync-supplement-261214.md",
+      "title": "任务状态同步九批增补方案",
+      "summary": "一秒体验、折叠角标、展开首帧、主子归属、Orca 快捷已读与原生订阅的实施顺序和判据。",
+      "role": "delivery",
+      "category": "增补方案",
+      "lifecycle": "current",
+      "tags": [
+        "一秒体验",
+        "首帧",
+        "任务同步"
+      ],
+      "aliases": [
+        "九批增补",
+        "一秒同步"
+      ]
+    },
+    {
+      "id": "V7-REVIEW-261214",
+      "path": "eypc-state-sync-review-plan-261214.md",
+      "title": "任务状态同步复审细化",
+      "summary": "用户确认的九批方案、十五项修正、一秒正确显示、前台查看条件及联合验收。",
+      "role": "delivery",
+      "category": "增补方案",
+      "lifecycle": "current",
+      "tags": [
+        "任务同步",
+        "子对话",
+        "快捷已读",
+        "前台确认"
+      ],
+      "aliases": [
+        "复审细化",
+        "新版九批"
+      ]
+    },
+    {
+      "id": "V7-RESOURCE-261217",
+      "path": "eypc-resource-report-261217.md",
+      "title": "EyPc 重装后系统资源与功能分析汇总报告",
+      "summary": "三段实机 CPU、内存、磁盘和进程采样，核对重复同步、启动响应与功能证据。",
+      "role": "evidence",
+      "category": "现场证据",
+      "lifecycle": "current",
+      "tags": [
+        "CPU",
+        "实载",
+        "常驻资源"
+      ],
+      "aliases": [
+        "重装资源报告"
+      ]
+    },
+    {
+      "id": "V7-RESOURCE-PLAN-261217",
+      "path": "eypc-resource-plan-261217.md",
+      "title": "常驻资源优化方案",
+      "summary": "四批常驻资源优化已构建。含隔离测量、分项回退与同机验收预算，实载效果待核。",
+      "role": "delivery",
+      "category": "优化方案",
+      "lifecycle": "current",
+      "tags": [
+        "性能",
+        "资源预算",
+        "功能验收"
+      ],
+      "aliases": [
+        "资源优化"
+      ]
     }
   ],
   "relations": [
@@ -473,6 +544,55 @@
       "target": "V7-PARITY",
       "type": "related",
       "source_ref": "rule-extraction.md#connection-and-evidence-validity"
+    },
+    {
+      "id": "V7-INDEX-SYNC-261214",
+      "source": "V7-NAV",
+      "target": "V7-SYNC-261214",
+      "type": "indexes",
+      "source_ref": "README.md#catalog"
+    },
+    {
+      "id": "V7-DELIVERY-SYNC-261214",
+      "source": "V7-DELIVERY",
+      "target": "V7-SYNC-261214",
+      "type": "related",
+      "source_ref": "delivery.md#codex-sync-batches-261214"
+    },
+    {
+      "id": "V7-INDEX-REVIEW-261214",
+      "source": "V7-NAV",
+      "target": "V7-REVIEW-261214",
+      "type": "indexes",
+      "source_ref": "README.md#catalog"
+    },
+    {
+      "id": "V7-DELIVERY-REVIEW-261214",
+      "source": "V7-DELIVERY",
+      "target": "V7-REVIEW-261214",
+      "type": "related",
+      "source_ref": "delivery.md#codex-review-implementation-261214"
+    },
+    {
+      "id": "V7-RESOURCE-BASIS-261217",
+      "source": "V7-RESOURCE-PLAN-261217",
+      "target": "V7-RESOURCE-261217",
+      "type": "related",
+      "source_ref": "eypc-resource-plan-261217.md#goal"
+    },
+    {
+      "id": "V7-DELIVERY-RESOURCE-261217",
+      "source": "V7-DELIVERY",
+      "target": "V7-RESOURCE-261217",
+      "type": "related",
+      "source_ref": "delivery.md#eypc-resource-261217"
+    },
+    {
+      "id": "V7-DELIVERY-OPTIMIZE-261217",
+      "source": "V7-DELIVERY",
+      "target": "V7-RESOURCE-PLAN-261217",
+      "type": "related",
+      "source_ref": "delivery.md#eypc-resource-261217"
     }
   ],
   "updates": [
@@ -814,7 +934,11 @@
       "recorded_at": "2026-11-20T14:59:00+08:00",
       "summary": "重开后原包对照运行中的置顶、已有 Plan 待输入和进入新轮。R22 同组仍未知。登记 R27 置顶增量和 R28 Plan 热取证。",
       "source_ref": "delivery.md#event-reopen-parity-261120",
-      "documents": ["V7-DELIVERY", "V7-FIELD", "V7-PARITY"],
+      "documents": [
+        "V7-DELIVERY",
+        "V7-FIELD",
+        "V7-PARITY"
+      ],
       "supersedes": []
     },
     {
@@ -823,7 +947,285 @@
       "recorded_at": "2026-11-20T14:59:00+08:00",
       "summary": "B07–B09 连接降级、置顶与 Side 补证、Plan 热更新及已核主停态续修完整构建通过。新包握手及原生同组验收开放。",
       "source_ref": "delivery.md#event-reopen-parity-build-261120",
-      "documents": ["V7-DELIVERY", "V7-FIELD", "V7-PARITY", "V7-RULES"],
+      "documents": [
+        "V7-DELIVERY",
+        "V7-FIELD",
+        "V7-PARITY",
+        "V7-RULES"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "V7-E25",
+      "occurred_at": "2026-12-13T11:08:36.061+08:00",
+      "recorded_at": "2026-12-13T11:11:35+08:00",
+      "summary": "新对话首轮延迟修复已构建，定向补读按目标核对项目归属。用户暂不安装，实载仍为 12 月 10 日版，同实例订阅与新包时延待核。",
+      "source_ref": "delivery.md#codex-new-thread-lag-261213",
+      "documents": [
+        "V7-DELIVERY"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "V7-E26",
+      "occurred_at": "2026-12-13T11:41:35.020+08:00",
+      "recorded_at": "2026-12-13T11:48:05+08:00",
+      "summary": "人工子对话漏计已复现并补上同轮活动核验。本地包已备份替换，uTools 另载 1.2.6，候选握手待核。",
+      "source_ref": "delivery.md#codex-attached-running-261213",
+      "documents": [
+        "V7-DELIVERY"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "V7-E27",
+      "occurred_at": "2026-12-13T11:50:00.283+08:00",
+      "recorded_at": "2026-12-13T11:53:10+08:00",
+      "summary": "用户重装 1.2.7，实载身份匹配，HE 四个成员终态已核。其他根仍有关系与轮次缺口，人工子对话开轮和新对话时延待验。",
+      "source_ref": "delivery.md#codex-attached-running-261213",
+      "documents": [
+        "V7-DELIVERY"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "V7-E28",
+      "occurred_at": "2026-12-13T12:06:17.871+08:00",
+      "recorded_at": "2026-12-13T12:08:41+08:00",
+      "summary": "已有对话新轮开始后 290 毫秒的包为运行，两个失败的机器子任务仍保留失败。新建对话与人工子轮首次可见时间待核。",
+      "source_ref": "delivery.md#codex-attached-running-261213",
+      "documents": [
+        "V7-DELIVERY"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "V7-E29",
+      "occurred_at": "2026-12-13T12:13:46+08:00",
+      "recorded_at": "2026-12-13T12:14:15+08:00",
+      "summary": "主子任务同步修复与配套校验、交付记录已推至 origin/main，远端回读 12eeb7c。本机实载内容一致。",
+      "source_ref": "delivery.md#codex-attached-running-261213",
+      "documents": [
+        "V7-DELIVERY"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "V7-E30",
+      "occurred_at": "2026-12-13T15:37:39+08:00",
+      "recorded_at": "2026-12-13T15:39:09+08:00",
+      "summary": "共用目录的主对话归属已修复，未决组单独暂缓。HE 主任务与机器子任务通过原生元数据核对，修复包待实载。",
+      "source_ref": "delivery.md#codex-shared-root-261213",
+      "documents": [
+        "V7-DELIVERY"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "V7-E31",
+      "occurred_at": "2026-12-13T18:30:44+08:00",
+      "recorded_at": "2026-12-13T18:43:22+08:00",
+      "summary": "重装后版本同内容，HE 主任务与全量同步恢复。子任务仍有缺漏，续跑和 Orca 快捷已读取得现场样本。",
+      "source_ref": "delivery.md#codex-wake-orca-view-261213",
+      "documents": [
+        "V7-DELIVERY"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "V7-E32",
+      "occurred_at": "2026-12-13T18:42:19+08:00",
+      "recorded_at": "2026-12-13T18:43:22+08:00",
+      "summary": "上一版已恢复 HE 主任务和全量读取。新包改进新建与续跑发现、子任务补读和 Orca 快捷清未读。构建通过，等待实载。",
+      "source_ref": "delivery.md#codex-wake-orca-view-261213",
+      "documents": [
+        "V7-DELIVERY"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "V7-E33",
+      "occurred_at": "2026-12-13T18:45:03+08:00",
+      "recorded_at": "2026-12-13T18:47:10+08:00",
+      "summary": "旧版新建首轮至浮窗应用耗时 2838 毫秒。复查改为最早到期优先并增加一次受限补读，包含子任务补读和 Orca 快捷查看修复。构建通过，待实载。",
+      "source_ref": "delivery.md#codex-wake-orca-view-261213",
+      "documents": [
+        "V7-DELIVERY"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "V7-E34",
+      "occurred_at": "2026-12-13T20:09:02+08:00",
+      "recorded_at": "2026-12-13T20:12:03+08:00",
+      "summary": "18:45 版实载后 HE 两组及 Orca 本地已读已核。独立新建首轮至浮窗应用 1219 毫秒。修复历史两条归属、三条压缩中断及新建排队，20:09 构建待实载。同实例广播方案已记录。",
+      "source_ref": "delivery.md#codex-history-subscription-261213",
+      "documents": [
+        "V7-DELIVERY"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "V7-E35",
+      "occurred_at": "2026-12-14T09:55:38+08:00",
+      "recorded_at": "2026-12-14T09:57:32+08:00",
+      "summary": "九批实施构建通过。新建定向读取、同包折叠角标、展开首帧和 Orca 快捷链路已补充。旧实载主子成员 14/14。候选效果与历史五条待核，桌面同实例订阅缺可用端点。",
+      "source_ref": "delivery.md#codex-sync-batches-261214",
+      "documents": [
+        "V7-DELIVERY",
+        "V7-SYNC-261214"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "V7-E36",
+      "occurred_at": "2026-12-14T10:44:29+08:00",
+      "recorded_at": "2026-12-14T10:47:30+08:00",
+      "summary": "新版九批候选通过构建与 108 组镜像核查。十五项逐项登记，旧版仍缺两条关系与三条轮次。正确可见一秒、Orca 前台确认和同实例订阅未验收。",
+      "source_ref": "delivery.md#codex-review-implementation-261214",
+      "documents": [
+        "V7-DELIVERY",
+        "V7-REVIEW-261214"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "V7-E37",
+      "occurred_at": "2026-12-14T11:22:40+08:00",
+      "recorded_at": "2026-12-14T11:23:42+08:00",
+      "summary": "10:44 版人工新建超时且同轮连续性失败，续跑连续，五条历史缺口已核清。补查名单、打开目标和新建时延修复已构建，待实载。Orca 等自然未读。",
+      "source_ref": "delivery.md#codex-running-roster-261214",
+      "documents": [
+        "V7-DELIVERY",
+        "V7-REVIEW-261214"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "V7-E38",
+      "occurred_at": "2026-12-15T11:02:28+08:00",
+      "recorded_at": "2026-12-15T11:03:36+08:00",
+      "summary": "上版人工新建首个正确包 929 毫秒，后台应用 1012 毫秒，角标 1024 毫秒。同轮连续，续跑单独核对。新建优先调度和文件核查并行版已构建，109 组镜像一致。等待新版多次实测。",
+      "source_ref": "delivery.md#codex-first-turn-261215",
+      "documents": [
+        "V7-DELIVERY",
+        "V7-REVIEW-261214"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "V7-E39",
+      "occurred_at": "2026-12-15T11:05:28+08:00",
+      "recorded_at": "2026-12-15T11:06:52+08:00",
+      "summary": "提速版已实载，30 个完整包的折叠角标与同包名单一致。首次全量核清超时，一次关系覆盖短缺后恢复。用户选择稍后再测新建，内部 800 毫秒和逐例一秒均待核。",
+      "source_ref": "delivery.md#codex-first-turn-live-261215",
+      "documents": [
+        "V7-DELIVERY",
+        "V7-REVIEW-261214"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "V7-E40",
+      "occurred_at": "2026-12-15T11:33:37+08:00",
+      "recorded_at": "2026-12-15T11:34:46+08:00",
+      "summary": "冷启动和父子关系回读统一修复，保留同一份索引、交叉确认首次登记、补查歧义主任务，分开记录索引失败与重试阶段。构建通过，待实载复核。人工新建继续暂停。",
+      "source_ref": "delivery.md#codex-inventory-cold-261215",
+      "documents": [
+        "V7-DELIVERY"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "V7-E41",
+      "occurred_at": "2026-12-15T11:46:09+08:00",
+      "recorded_at": "2026-12-15T12:06:14+08:00",
+      "summary": "11:33:37 版实载首次核清 22.972 秒、首完整包 23.724 秒。四次关系均全，连续 32 个包进行中成员正常，34 次折叠角标采样与同包计数相符。首轮 41 个子成员中有一条已核实空历史。",
+      "source_ref": "delivery.md#codex-inventory-retry-261215",
+      "documents": [
+        "V7-DELIVERY"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "V7-E42",
+      "occurred_at": "2026-12-15T12:03:38+08:00",
+      "recorded_at": "2026-12-15T12:06:14+08:00",
+      "summary": "首次登记逐条核对，严格确认空子对话，区分索引限时与其他终止，缩减传输并提前读取空闲主任务。完整构建通过，109 组一致，待换包核对。人工新建测速继续暂停。",
+      "source_ref": "delivery.md#codex-inventory-retry-261215",
+      "documents": [
+        "V7-DELIVERY"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "V7-E43",
+      "occurred_at": "2026-12-15T13:55:53+08:00",
+      "recorded_at": "2026-12-15T14:54:54+08:00",
+      "summary": "旧版实载异步提问令整组转待输入。20 个成员中 4 个仍在执行，同轮还有工作记录。压缩只见完成。记录到回复后 161 毫秒发包恢复运行。",
+      "source_ref": "delivery.md#codex-async-compaction-261215",
+      "documents": [
+        "V7-DELIVERY"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "V7-E44",
+      "occurred_at": "2026-12-15T14:53:53+08:00",
+      "recorded_at": "2026-12-15T14:54:54+08:00",
+      "summary": "执行中的精确异步问题保留运行分组和待回复提醒，两个角标各按根计一次。压缩保护要求同轮实时开始。完整构建和 109 组镜像核对通过，待换包验收。",
+      "source_ref": "delivery.md#codex-async-compaction-261215",
+      "documents": [
+        "V7-DELIVERY"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "V7-E45",
+      "occurred_at": "2026-12-15T19:29:37+08:00",
+      "recorded_at": "2026-12-15T19:48:48+08:00",
+      "summary": "代理创建的独立主对话在同轮问题开放时仍在执行。主子 5 个成员匹配。12 次折叠角标回执未计待输入，已观察到的漏报至少 32.178 秒。",
+      "source_ref": "delivery.md#codex-independent-question-261215",
+      "documents": [
+        "V7-DELIVERY"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "V7-E46",
+      "occurred_at": "2026-12-15T19:46:29+08:00",
+      "recorded_at": "2026-12-15T19:48:48+08:00",
+      "summary": "用户单项确认扩展独立主对话的同轮问题补读。全量、定向和显示均核对资格，保留现有分组、未读及机器子任务规则。完整构建与 109 组文件比对通过，待换包验收。",
+      "source_ref": "delivery.md#codex-independent-question-261215",
+      "documents": [
+        "V7-DELIVERY"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "V7-E47",
+      "occurred_at": "2026-12-17T14:21:29+08:00",
+      "recorded_at": "2026-12-17T14:31:29+08:00",
+      "summary": "V7 重装后两直接加载进程 CPU 合计均值约一核。角标与同包一致，来源覆盖和独立提问仍待验。方案未实施。",
+      "source_ref": "delivery.md#eypc-resource-261217",
+      "documents": [
+        "V7-DELIVERY",
+        "V7-RESOURCE-261217",
+        "V7-RESOURCE-PLAN-261217"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "V7-E48",
+      "occurred_at": "2026-12-17T15:00:11+08:00",
+      "recorded_at": "2026-12-17T15:07:35+08:00",
+      "summary": "四批常驻资源优化已构建。合成库无变化和每次改一行的查询 CPU 时间分别降 86.0%、23.8%。实载仍为旧版，现场收益与功能待核。",
+      "source_ref": "delivery.md#eypc-resource-implementation-261217",
+      "documents": [
+        "V7-DELIVERY",
+        "V7-RESOURCE-261217",
+        "V7-RESOURCE-PLAN-261217"
+      ],
       "supersedes": []
     },
     {

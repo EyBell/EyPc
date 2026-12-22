@@ -22,7 +22,7 @@ import CodexWaterBall from '../components/CodexWaterBall.vue'
 import CompanionQuotaResetRow from '../components/CompanionQuotaResetRow.vue'
 import DialogShell from '../components/DialogShell.vue'
 import { CodexAppearanceSession } from '../domain/codexAppearanceSession'
-import { blockHandledShortcutEvent } from '../runtime/keyboardEvent'
+import { blockHandledShortcutEvent, consumeLocalShortcut } from '../runtime/keyboardEvent'
 import {
   CODEX_THEME_PRESETS,
   codexThemeCssVars,
@@ -122,6 +122,7 @@ function acknowledgeTaskPresentation(observed: MainTaskObservation | null) {
   const accepted = window.eypcPlatform?.companionKernel?.acknowledge({
     consumer: 'main-visible',
     revision,
+    sampledAt: Date.now(),
     presentation: observed.presentation,
     ...(observed.countStatus ? { countStatus: observed.countStatus } : {}),
     ...(observed.activeCount === undefined ? {} : { activeCount: observed.activeCount }),
@@ -146,7 +147,7 @@ function acknowledgeRenderedTaskPackage() {
   if (revision <= renderedTaskRevision || props.snapshot.runtimeIdentity?.status !== 'host-loaded'
     || document.visibilityState === 'hidden' || !element?.isConnected
     || Number(element.dataset.companionPackageRevision) !== revision) return
-  if (window.eypcPlatform?.companionKernel?.acknowledge({ consumer: 'main-render', revision })) {
+  if (window.eypcPlatform?.companionKernel?.acknowledge({ consumer: 'main-render', revision, sampledAt: Date.now() })) {
     renderedTaskRevision = revision
   }
 }
@@ -277,6 +278,7 @@ function configPanelId(id: CodexConfigTabId): string {
 }
 
 function onConfigTabKeydown(event: KeyboardEvent, currentIndex: number) {
+  if (!consumeLocalShortcut(event, 'ArrowRight', 'ArrowLeft', 'Home', 'End')) return
   let nextIndex = currentIndex
   if (event.key === 'ArrowRight') nextIndex = (currentIndex + 1) % configTabs.length
   else if (event.key === 'ArrowLeft') nextIndex = (currentIndex - 1 + configTabs.length) % configTabs.length
@@ -284,7 +286,6 @@ function onConfigTabKeydown(event: KeyboardEvent, currentIndex: number) {
   else if (event.key === 'End') nextIndex = configTabs.length - 1
   else return
 
-  event.preventDefault()
   activeConfigTab.value = configTabs[nextIndex].id
   const tabButtons = (event.currentTarget as HTMLButtonElement)
     .closest('[role="tablist"]')
@@ -773,9 +774,7 @@ function confirmThemeNaming() {
 }
 
 function onThemeNameEnter(event: KeyboardEvent) {
-  if (event.isComposing || event.keyCode === 229) return
-  event.preventDefault()
-  confirmThemeNaming()
+  if (consumeLocalShortcut(event, 'Enter')) confirmThemeNaming()
 }
 
 function cancelThemeNaming() {
@@ -863,7 +862,7 @@ function handleThemeOutsidePointer(event: PointerEvent) {
 function moveThemeActionFocus(event: KeyboardEvent, direction: 1 | -1) {
   const menu = (event.currentTarget as HTMLElement)
   const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'))
-  if (!items.length) return
+  if (!items.length || !consumeLocalShortcut(event, 'ArrowDown', 'ArrowUp')) return
   const current = items.indexOf(document.activeElement as HTMLButtonElement)
   const next = current < 0 ? (direction > 0 ? 0 : items.length - 1) : (current + direction + items.length) % items.length
   items[next]?.focus()
@@ -1132,10 +1131,10 @@ function updateWaterDraft(section: 'inner' | 'outer', key: string, value: string
             </label>
             <div ref="themeActionRoot" class="appearance-theme-actions" @pointerenter="openThemeMenu" @pointerleave="scheduleThemeMenuClose">
               <button ref="themeActionTrigger" type="button" class="appearance-theme-action-trigger" aria-label="主题操作" aria-haspopup="menu" :aria-expanded="themeMenuOpen" @click="toggleThemeMenu">操作</button>
-              <div v-if="themeMenuOpen" class="appearance-theme-menu" role="menu" aria-label="主题操作选项" @keydown.down.prevent="moveThemeActionFocus($event, 1)" @keydown.up.prevent="moveThemeActionFocus($event, -1)">
-                <button type="button" role="menuitem" data-theme-action="rename" :disabled="!canEditTheme" @click="requestThemeAction('rename')" @keydown.enter.prevent="requestThemeAction('rename')">编辑</button>
-                <button type="button" role="menuitem" data-theme-action="save" @click="requestThemeAction('save')" @keydown.enter.prevent="requestThemeAction('save')">保存</button>
-                <button type="button" role="menuitem" data-theme-action="saveAs" @pointerenter="requestThemeAction('saveAs', null, false)" @click="requestThemeAction('saveAs')" @keydown.enter.prevent="requestThemeAction('saveAs')">另存</button>
+              <div v-if="themeMenuOpen" class="appearance-theme-menu" role="menu" aria-label="主题操作选项" @keydown.down="moveThemeActionFocus($event, 1)" @keydown.up="moveThemeActionFocus($event, -1)">
+                <button type="button" role="menuitem" data-theme-action="rename" :disabled="!canEditTheme" @click="requestThemeAction('rename')" @keydown.enter="consumeLocalShortcut($event, 'Enter') && requestThemeAction('rename')">编辑</button>
+                <button type="button" role="menuitem" data-theme-action="save" @click="requestThemeAction('save')" @keydown.enter="consumeLocalShortcut($event, 'Enter') && requestThemeAction('save')">保存</button>
+                <button type="button" role="menuitem" data-theme-action="saveAs" @pointerenter="requestThemeAction('saveAs', null, false)" @click="requestThemeAction('saveAs')" @keydown.enter="consumeLocalShortcut($event, 'Enter') && requestThemeAction('saveAs')">另存</button>
               </div>
               <form v-if="themeNamingAction" class="appearance-theme-naming" role="group" :aria-label="themeNamingAction === 'rename' ? '编辑主题名称' : '保存主题'" @submit.prevent="confirmThemeNaming">
                 <label class="codex-theme-name">

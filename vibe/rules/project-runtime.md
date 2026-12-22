@@ -69,6 +69,48 @@ node scripts/read-eypc-task-state.mjs --check-transitions --expect=manifest.json
 8. 开放窗内逐版核同一请求。完整包的漏收记录首个错版，缺开放字段或缺版则待核。`missingRevision` 给出第一处可能落入开放窗的缺版，`receiptBoundAt` 给出该版应用回执能确认的最早发包上界。原生解除后仍存在的请求记迟关，见到第一处正确关闭包时记录 `closePackageRevision` 和 `closeLatencyMs`。确认关闭后再次出现记复开。[L-开放窗回放](../specs/261114/codex-state-sync/delivery.md#async-question-continuity-261202)
 9. 新版定向回读及 `rollout-observation` 按匿名成员、Turn 和明确的结果配对。时延只采用 `admission=admitted` 且 `packageRevision` 等于首个正确包的观察。`held`、`expired`、`duplicate` 各保留自己的裁决。落盘观察提供 `nativeEventAt`、`callbackAt`、`parsedAt` 和 `decisionAt`，用同包时间和两窗回执继续核对。[L-换轮与补读回执](../specs/261114/codex-state-sync/reinstall-live-parity-261207.md#implementation-261207)
 10. 新对话延迟时，查看同一成员的 `targeted-dispatch`。有 `requestedAt` 才算已发出。`dispatchReason=registry-drift` 表示项目登记已变化，定向读取仍已发出。缺实发时间时可按 `dispatchReason` 区分超时、登记暂不可读、会话文件未就绪或轮次已变。已发出后仍未更新时，另查 `codex-task-sync` 的 `inventory-targeted-read`，其中 `held` 和 `project-unverified` 表示归属待核。旧包缺原因时不能据此推定超时。[L-新对话延迟记录](../specs/261114/codex-state-sync/delivery.md#codex-new-thread-lag-261213)
+11. 冷启动按同一宿主握手计时，分开记录首次 Codex 核清和首次全来源完整包。对照 `codex-inventory-guard` 与 `codex-inventory-read` 的 `firstRegistrations`、`confirmedAdditions`、`emptyAdditions`、`rejectedAdditions`、`registrationGaps` 和 `registrationIssues`。逐条通过数仅说明边和轮次核验结果，整批是否合并看 `registrationsMerged`。还要核实 `attachmentRetried`、`attachmentVerified`、`spawnCheck`、索引首尾、项目和归档变化。关系分段出现 `unverified-project` 时检查主任务归属、`unresolvedProjectCount` 与 `heldEdgeCount`。保留旧关系不增加打开权限。
+12. 索引失败从 `codex-inventory-index` 核对驱动、限时、`firstOutputMs`、`lastOutputMs`、`receivedBytes`、`timerLagMs` 和 `deadlineFired`。显式限时取消按 `timeout` 记录。单独的 `query-killed` 不能确定谁终止了读取。收到部分输出不能视作成功，也不能只凭计时延迟判断数据库锁定。普通索引与名单前后两次独立核实分开看。
+13. `warmRoots` 记录与子任务发现重叠的主任务预读。对照候选数、轮次返回数、正式读取采用页数、目标请求数、失败数和结束预读后等待在途请求的毫秒数。后续 `turnMs`、`goalMs` 是主读取阶段并行耗时。目标缓存命中可能来自本轮预读，不与预读数相加。全量缺口、公开包缺项、角标采样和屏幕显示分开记录。[L-冷启动首次回读](../specs/261114/codex-state-sync/delivery.md#codex-inventory-retry-261215)
+
+14. 异步提问与执行并行时，按当前成员、同一轮和请求逐项核对。根任务应只在 `groups.active` 出现一次，`pendingReply` 为真，`badgeMembers.active` 和 `badgeMembers.input` 各含可打开的根一次。检查主窗、浮窗计数、展开行的「待回复」和待输入快捷入口。逐一回复后，最后一个请求消失才撤提醒。阻塞输入、审批、Plan 确认、真实结束分别核对。
+15. 核对 `codex-task-sync` 的 `context-compaction` 记录。只有收到当前成员同一轮的实时开始才保护已有运行，最长 120 秒。完成、过期后检查定向回读。只有历史完成项或未收到开始时，记录覆盖不足。沉默时长不能代替压缩时长。[L-异步提问与压缩](../specs/261114/codex-state-sync/delivery.md#codex-async-compaction-261215)
+16. [L-独立主对话](../specs/261114/codex-state-sync/delivery.md#codex-independent-question-261215) 在断线时补读。核实由代理创建、未归档、无父级、在册且可打开，按第 14 项对照同一成员、轮次和问题。运行角标已有该根时，出现问题只新增待输入计数。用待输入快捷键验证打开同一根。逐一回复应只移除匹配请求，仍有问题时保留提醒。核对换轮、转为子对话、归档和来源冲突时不会借旧资格引入新提醒。机器子任务、内部评审、未读与原有阻塞规则保持不变。只留匿名回执。
+
+<a id="codex-visible-experience"></a>
+
+### 新建、续跑与浮窗一秒体验
+
+1. 先按 [#-实载核对](#loaded-core-version-check) 记录宿主代次和身份。在原生执行前启动 `node scripts/read-eypc-task-state.mjs --watch --experience-capture`，只在本地保留本次对账所需的匿名 NDJSON。首份完整快照会加监听起点。此模式不能与 `--summary` 或 `--task-refs` 合用。按上节的 `--check-transitions --expect=manifest.json --replay=events.ndjson` 核对。
+2. 每项沿用 `taskRef`、`memberRef`、`turnRef`、`phase` 以及必要的成员状态。把独立确认的本轮原生开始毫秒填入 `expectAt`，`expectAtPrecisionMs` 取 1 或 1000。秒级起点使用整秒乘 1000。不能用收到通知或发现文件的时刻替代。时间区间跨过 1000 毫秒、时钟倒序、首包前未监听或缺版时，相关项待核。
+3. 在该项增加 `experience`。其中 `kind` 取 `new`、`resume`、`tool`，分别对应人工新建、续跑和工具新建。填写目标浮窗的 `windowGeneration`、预期分组 `group` 和场景 `surface`。展开用 `expanded`，折叠用 `folded`。折叠另填 `badgeMembers`，以独立核对的匿名根引用数组分别给出 `active`、`input`、`unread`，包括空数组。勿从待核的角标直接抄录预期。
+4. `experience.items[].stages` 分开展示定向读取、首个匹配包、首个正确包、应用和可见时间。`targeted-response` 按成员及请求和响应时钟与 `targeted-inventory` 的轮次配对，`queuedAt` 为唤醒起点，`enqueuedAt` 为进入队列的时刻。先收到的空页若无对应轮次，单列原始阶段，不充当本轮成功。收起时按同包应用和可见角标的较晚时刻算，切换形态不重置原生起点。隐藏、透明、数量截断为 `99+`、窗口代次变化或缺少同包回执均须保留缺证原因。
+5. 每次展开用独立的 `expansionId`，分别核对 `frame.firstFrame` 和随后任务行。较晚展开或已进入另一轮时，在 `experience.expansions[]` 按次填写 `expansionId`、`memberRef`、`turnRef`、`phase`、`group` 及必要的成员状态。延后正确不会覆盖首帧错误。快照只保留同窗最近 12 个展开首帧，完整序列依赖事前监听。DOM 可见采样仍需结合真实屏幕手测。
+6. 先分开读目标、DOM、屏幕、连续性、全量覆盖与订阅结论。浮窗 `evidence=dom` 是页面采样，首个样本即使正确也不能说明屏幕首帧正确。动态页填写 `tab=dynamic` 和真实分组。已完成、隐藏、项目页对应 `completed`、`hidden`、`projects`，此时分组可以为空。跨形态仍沿用同一原生开始时间。迟到的旧轮包会单列回退，不覆盖已经测得的首次正确时间。
+7. 屏幕证据写入该项的 `experience.screenEvidence[]`。每条填独立的匿名 `evidenceRef`、`source`（`manual` 或 `recording`）、`kind`（`visible` 或 `first-frame`）、`surface`、`observedAt`、`precisionMs`（1 或 1000）、`windowGeneration`、`packageRevision`、`taskRef`、`memberRef`、`turnRef`、`phase` 和 `outcome`（`correct`、`mismatch`、`missing` 或 `unconfirmed`）。核对交互时带上 `requestRef`、`requestEdge`。展开需给 `expansionId` 和 `tab`，动态页另给 `group`。只有可见名单完整才可用 `completeRoster=true` 证明漏显。折叠需给 `counts` 三类实见数字和原生独立核过的 `experience.badgeMembers`。只在连续观察早于开始且能锁定首次正确时填 `firstCorrect=true` 及 `observationStartedAt`。晚于一秒才看到一次正确，不能据此断定首次正确超时。
+8. 独立核对原生变化范围时，在清单顶层用 `nativeHistory[]` 声明同宿主观察。每条带唯一匿名 `evidenceRef`（与 `taskRef` 同格式）、`source`（`native-event`、`recording` 或 `manual`）、`taskRef`、`memberRef`、`turnRef`、`phase`、`expectAt` 和 `expectAtPrecisionMs`。连续观察到状态仍成立时才给含末端的 `throughAt` 及本例涉及的成员、轮次、请求、未读和动作状态。无末端只用于给其他轮次划界。另一个成员的独立活动、同轮的第二问都要分别对照。历史只参与核验，不能增加计数。正常订阅和断线补读分别按原生事件去重，来源回执缺失、歧义或单改标签不计作新事件。手测清单需来自独立观察，脚本不能替代对屏幕和原生来源真实性的复核。
+
+<a id="codex-experience-parts-261214"></a>
+
+#### 长时间观察与回放
+
+在仓库根运行以下命令。选择私有目录中从未用过的子目录。按 Ctrl+C 结束本次监听，确认目录的索引已封口。将命令中的清单路径换为本次实际核对文件。
+
+```bash
+capture_dir="$(mktemp -d)/experience"
+node scripts/read-eypc-task-state.mjs --watch --experience-capture --capture-parts="$capture_dir"
+node scripts/read-eypc-task-state.mjs --check-transitions --expect=manifest.json --replay="$capture_dir"
+```
+
+1. 目录和文件分别限定为当前用户可访问。每段最多 24 MiB 或 2000 条，最多 128 段。记录起点、宿主代次、段号、首末事件序号、条数、大小和摘要。保留原始匿名信息，勿把录制或本地路径提交到仓库。旧版一次 17 秒录制有 88 条事件、4 份快照，单份最大 1,670,558 字节，现场流量会随任务数量变化。
+2. 按索引逐段复核序号和摘要，取出当前任务、回执行及指定名单核验包。重段和同一事件不能增加样本。旧的单文件回放仍可用。单次回放保留的数据上限为 64 MiB、5000 条。超限时可增加 `--parts=2-4` 等连续范围，保留第一份监听起点，并纳入目标出现前的基线、未闭合请求、第一次正确的包、展开首帧以及后续观察。不能把各段样本数直接相加。
+3. 切片仍会校验完整目录。漏段、断流、超限、代次变化、截断尾部或起点未覆盖均须保留缺证状态。跨段证据不全时扩大范围，整轮仍超限时分目标核实并单列覆盖限制。不得以分段通过代替全量验收。[L-复审实施](../specs/261114/codex-state-sync/delivery.md#codex-review-implementation-261214)
+
+<a id="orca-shortcut-foreground-check"></a>
+
+#### Orca 快捷查看
+
+在监听流中按 `inventory.shortcutRead` 的匿名 `taskRef`、`operationRef`、`completionRef` 和包号对照选中、派发、切换请求与返回、提窗返回、前台核查、提交和浮窗显示。只有同一次操作的 `foreground=confirmed` 且 `outcome=applied` 才能说明新版 EyPc 已清本轮本地未读。旧版单独的 `applied` 不能核实前台。后台、目标变更、缺少窗口或完成身份、导航失败、取消和迟到回执都要核实提醒仍可再次选中。下一完成轮另核。Orca 原生读态和 Codex 的一秒目标分别处理。[L-前台确认条件](../specs/260915/shortcut-immediate-read/spec.md#orca-foreground-261214)
 
 <a id="codex-completion-notify-check"></a>
 

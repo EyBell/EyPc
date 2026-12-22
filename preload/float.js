@@ -89,6 +89,8 @@ let lastBaseSnapshotRevision = 0
 let lastTaskPackageRevision = 0
 let taskWindowGeneration = 0
 let lastState = { expanded: false, pinned: false, resizing: false, resizeCorner: null, expandedSize: null }
+let expansionSequence = 0
+let currentExpansionId = 0
 const snapshotListeners = new Set()
 const stateListeners = new Set()
 const activationListeners = new Set()
@@ -164,7 +166,7 @@ function acceptTaskWindowGeneration(generation) {
   return true
 }
 
-function sendTaskPackageAck(stage, sentRevision, reason, keys, rows) {
+function sendTaskPackageAck(stage, sentRevision, reason, keys, rows, observation = {}) {
   const revision = Number.isInteger(sentRevision) && sentRevision > 0 ? sentRevision : lastTaskPackageRevision
   if (!revision) return false
   return sendToParent(CHANNELS.taskPackageAck, {
@@ -173,13 +175,16 @@ function sendTaskPackageAck(stage, sentRevision, reason, keys, rows) {
     currentRevision: lastTaskPackageRevision,
     windowGeneration: taskWindowGeneration,
     stage,
+    sampledAt: Number.isSafeInteger(observation.sampledAt) && observation.sampledAt > 0 ? observation.sampledAt : Date.now(),
+    ...(lastState.expanded && currentExpansionId ? { expansionId: currentExpansionId } : {}),
     ...(reason ? { reason } : {}),
-    ...(stage === 'visible' ? {
+    ...(['visible', 'badges', 'frame'].includes(stage) ? {
       keys,
       rows,
       hostAssetId: runtimeIdentityArtifact?.hostAssetId,
       rendererAssetId: runtimeIdentityArtifact?.rendererAssetId,
-      builtAt: runtimeIdentityArtifact?.builtAt
+      builtAt: runtimeIdentityArtifact?.builtAt,
+      ...observation
     } : {})
   })
 }
@@ -285,8 +290,13 @@ ipcRenderer.on(CHANNELS.state, (_event, state) => {
   const viewportSize = state.viewportSize && Number.isFinite(state.viewportSize.width) && state.viewportSize.width > 0
     && Number.isFinite(state.viewportSize.height) && state.viewportSize.height > 0
     ? { width: state.viewportSize.width, height: state.viewportSize.height } : undefined
+  if (state.expanded === true && !lastState.expanded) currentExpansionId = ++expansionSequence
+  if (state.expanded !== true) currentExpansionId = 0
   lastState = { ...extra, ...(viewportSize ? { viewportSize } : {}),
     ...(typeof state.nativeVisible === 'boolean' ? { nativeVisible: state.nativeVisible } : {}),
+    ...(state.nativeOpacity === null || Number.isFinite(state.nativeOpacity) ? { nativeOpacity: state.nativeOpacity } : {}),
+    ...(Number.isSafeInteger(state.latestTaskRevision) && state.latestTaskRevision > 0 ? { latestTaskRevision: state.latestTaskRevision } : {}),
+    ...(currentExpansionId ? { expansionId: currentExpansionId } : {}),
     expanded: state.expanded === true, pinned: state.pinned === true, resizing: state.resizing === true, resizeCorner, expandedSize }
   for (const listener of stateListeners) {
     try { listener(lastState) } catch {}
@@ -365,12 +375,11 @@ window.eypcFloat = {
   getState: () => lastState,
   getHealth: () => ({ heartbeatSequence, lastHeartbeatAckAt }),
   ackTaskSnapshot: (stage, revision, details) => {
-    if (!['applied', 'rejected', 'visible'].includes(stage) || stage !== 'rejected' && !runtimeIdentityCompatible) return false
+    if (!['applied', 'rejected', 'visible', 'badges', 'frame'].includes(stage) || stage !== 'rejected' && !runtimeIdentityCompatible) return false
     if (!Number.isInteger(revision) || revision <= 0 || revision > lastTaskPackageRevision) return false
-    if (stage === 'visible') {
-      if (revision !== lastTaskPackageRevision || !taskWindowGeneration || !Array.isArray(details?.keys)) return false
+    if (['visible', 'badges', 'frame'].includes(stage)) {
+      if (!taskWindowGeneration || !Number.isSafeInteger(details?.sampledAt) || details.sampledAt <= 0) return false
       const visibleTaskKey = (value) => typeof value === 'string' && /^(?:[a-f0-9]{32}|(?:claude|cursor|orca):[A-Za-z0-9._:-]{1,160})$/.test(value) ? value : ''
-      const keys = details.keys.slice(0, 40).filter(visibleTaskKey)
       const rows = (Array.isArray(details.rows) ? details.rows : []).flatMap((row) => {
         const key = visibleTaskKey(row?.key)
         if (!key) return []
@@ -383,10 +392,40 @@ window.eypcFloat = {
           group: typeof row.group === 'string' ? row.group.slice(0, 20) : '',
           ...(pinSource ? { pinSource } : {}),
           ...(pinned === undefined ? {} : { pinned }),
+          ...(typeof row.pendingReply === 'boolean' ? { pendingReply: row.pendingReply } : {}),
           ...(typeof row.continueTask === 'boolean' ? { continueTask: row.continueTask } : {})
         }]
       }).slice(0, 40)
-      return keys.length > 0 && sendTaskPackageAck(stage, revision, undefined, keys, rows)
+      const expansionId = Number.isSafeInteger(details.expansionId) && details.expansionId > 0 ? details.expansionId : 0
+      const observation = { sampledAt: details.sampledAt, ...(expansionId ? { expansionId } : {}) }
+      if (stage === 'visible') {
+        if (revision !== lastTaskPackageRevision || !expansionId || typeof details.firstFrame !== 'boolean'
+          || !['dynamic', 'completed', 'hidden', 'projects'].includes(details.tab) || !Array.isArray(details.keys)) return false
+        const keys = details.keys.slice(0, 40).filter(visibleTaskKey)
+        return keys.length > 0 && sendTaskPackageAck(stage, revision, undefined, keys, rows, {
+          ...observation, firstFrame: details.firstFrame, tab: details.tab
+        })
+      }
+      if (!['visible', 'mismatch', 'unconfirmed', 'hidden'].includes(details.outcome)) return false
+      if (stage === 'badges') {
+        if (!['ball', 'card', 'rail'].includes(details.layout) || !details.counts || typeof details.counts !== 'object') return false
+        const counts = {}
+        for (const key of ['active', 'input', 'unread']) {
+          const count = details.counts[key]
+          if (count !== null && (!Number.isSafeInteger(count) || count < 0)) return false
+          counts[key] = count
+        }
+        return sendTaskPackageAck(stage, revision, undefined, undefined, undefined, { ...observation, outcome: details.outcome, layout: details.layout, counts })
+      }
+      if (!expansionId || typeof details.firstFrame !== 'boolean' || typeof details.completeRoster !== 'boolean'
+        || !['dynamic', 'completed', 'hidden', 'projects'].includes(details.tab)
+        || !Number.isSafeInteger(details.renderedRevision) || details.renderedRevision < 0 || !Array.isArray(details.rows)) return false
+      const allRowsAccepted = details.rows.length <= 40 && rows.length === details.rows.length
+      return sendTaskPackageAck(stage, revision, undefined, undefined, rows, {
+        ...observation, outcome: !allRowsAccepted && details.outcome === 'visible' ? 'unconfirmed' : details.outcome,
+        firstFrame: details.firstFrame, tab: details.tab, completeRoster: details.completeRoster && allRowsAccepted,
+        renderedRevision: details.renderedRevision
+      })
     }
     return sendTaskPackageAck(stage, revision, stage === 'rejected' ? details : undefined)
   },
@@ -411,8 +450,20 @@ window.eypcFloat = {
     expanded: expanded === true, pinned: expanded === true && pinned === true,
     requestId: ++expansionRequestSequence
   }),
-  transitionReady: (id, windowGeneration) => sendToParent(CHANNELS.transitionReady, { id, windowGeneration }),
-  presentationReady: (id, windowGeneration) => sendToParent(CHANNELS.presentationReady, { id, windowGeneration }),
+  transitionReady: (id, windowGeneration, packageRevision) => {
+    if (packageRevision !== undefined && packageRevision !== lastTaskPackageRevision) return false
+    return sendToParent(CHANNELS.transitionReady, {
+      id, windowGeneration, presentationId: lastState.presentationId,
+      ...(Number.isSafeInteger(packageRevision) && packageRevision >= 0 ? { packageRevision } : {})
+    })
+  },
+  presentationReady: (id, windowGeneration, packageRevision) => {
+    if (packageRevision !== undefined && packageRevision !== lastTaskPackageRevision) return false
+    return sendToParent(CHANNELS.presentationReady, {
+      id, windowGeneration,
+      ...(Number.isSafeInteger(packageRevision) && packageRevision >= 0 ? { packageRevision } : {})
+    })
+  },
   setMousePassthrough: (enabled) => sendToParent(CHANNELS.mousePassthrough, { enabled: enabled === true }),
   observeInteraction: (event, details = {}) => {
     if (typeof process === 'undefined' || process.platform !== 'win32') return false

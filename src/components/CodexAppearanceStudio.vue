@@ -7,6 +7,7 @@ import { buildCompanionPresentationSlice, companionResetButtons, resolveCompanio
 import { codexThemeCssVars, resolveCodexExpandedCardTheme } from '../domain/codexAppearance'
 import type { CodexColorSettings, CodexCounterColors, CodexExpandedCardAppearanceSettings, CodexSettings } from '../domain/codex'
 import type { CodexRuntimeView } from '../runtime/codexController'
+import { consumeLocalShortcut } from '../runtime/keyboardEvent'
 
 const props = defineProps<{ snapshot: CodexRuntimeView; mode: 'water' | 'card' }>()
 const emit = defineEmits<{ dispatch: [actionId: string, args?: Record<string, unknown>]; 'update:mode': [mode: 'water' | 'card']; 'update:selectedPart': [part: string] }>()
@@ -56,7 +57,17 @@ function onStagePointerLeave() {
   pointerStart = null
   pointed.value = ''
 }
-function stageKey(event: KeyboardEvent) { if (event.key === 'Home') { yaw.value = 0; pitch.value = 0; event.preventDefault(); return } if (!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(event.key)) return; event.preventDefault(); yaw.value += event.key === 'ArrowRight' ? .1 : event.key === 'ArrowLeft' ? -.1 : 0; pitch.value = Math.max(-.7, Math.min(.7, pitch.value + (event.key === 'ArrowUp' ? .1 : event.key === 'ArrowDown' ? -.1 : 0))) }
+function stageKey(event: KeyboardEvent) {
+  if (event.target instanceof Element && event.target.closest('.appearance-studio-tabs')) return
+  if (!consumeLocalShortcut(event, 'Home', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown')) return
+  if (event.key === 'Home') {
+    yaw.value = 0
+    pitch.value = 0
+    return
+  }
+  yaw.value += event.key === 'ArrowRight' ? .1 : event.key === 'ArrowLeft' ? -.1 : 0
+  pitch.value = Math.max(-.7, Math.min(.7, pitch.value + (event.key === 'ArrowUp' ? .1 : event.key === 'ArrowDown' ? -.1 : 0)))
+}
 function pickBall(event: MouseEvent) { selectPart(partFromTarget(event.target)) }
 function sampleLayer(id: string) {
   const p = realBallProps.value
@@ -147,13 +158,19 @@ watch(selectedColor, loadColor, { immediate: true })
 function hsvHex() { const h=hue.value,s=saturation.value,v=brightness.value,c=v*s,x=c*(1-Math.abs((h/60)%2-1)),m=v-c; const rgb=h<60?[c,x,0]:h<120?[x,c,0]:h<180?[0,c,x]:h<240?[0,x,c]:h<300?[x,0,c]:[c,0,x];return '#'+rgb.map(n=>Math.round((n+m)*255).toString(16).padStart(2,'0')).join('').toUpperCase() }
 function pickSpectrum(event: PointerEvent) { if (props.mode === 'card' && selected.value === 'cursorQuota') return; const el=event.currentTarget as HTMLElement, r=el.getBoundingClientRect(); saturation.value=Math.max(0,Math.min(1,(event.clientX-r.left)/r.width));brightness.value=1-Math.max(0,Math.min(1,(event.clientY-r.top)/r.height));setColor(hsvHex()) }
 function startPick(event: PointerEvent) { if (props.mode === 'card' && selected.value === 'cursorQuota') return; (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId); pickSpectrum(event) }
-function spectrumKey(event: KeyboardEvent) { if (props.mode === 'card' && selected.value === 'cursorQuota') return; if (!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(event.key)) return; event.preventDefault(); saturation.value=Math.max(0,Math.min(1,saturation.value+(event.key==='ArrowRight'?.02:event.key==='ArrowLeft'?-.02:0)));brightness.value=Math.max(0,Math.min(1,brightness.value+(event.key==='ArrowUp'?.02:event.key==='ArrowDown'?-.02:0)));setColor(hsvHex()) }
+function spectrumKey(event: KeyboardEvent) {
+  if (props.mode === 'card' && selected.value === 'cursorQuota') return
+  if (!consumeLocalShortcut(event, 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown')) return
+  saturation.value = Math.max(0, Math.min(1, saturation.value + (event.key === 'ArrowRight' ? .02 : event.key === 'ArrowLeft' ? -.02 : 0)))
+  brightness.value = Math.max(0, Math.min(1, brightness.value + (event.key === 'ArrowUp' ? .02 : event.key === 'ArrowDown' ? -.02 : 0)))
+  setColor(hsvHex())
+}
 </script>
 
 <template>
   <div class="appearance-studio">
       <div class="appearance-studio-stage" tabindex="0" :aria-label="`模型预览，方向键旋转，Home 恢复视角，双击散开或聚合${mode === 'water' ? `${companion.ariaSuffix}${companion.quotaGrid.ariaSuffix}` : ''}`" @keydown="stageKey" @dblclick="toggleAll" @pointerdown="dragStart" @pointermove="onStagePointerMove" @pointerup="pointerStart = null" @pointerleave="onStagePointerLeave">
-        <div class="appearance-studio-tabs" @pointerdown.stop @pointermove.stop @pointerup.stop @click.stop @dblclick.stop @keydown.stop>
+        <div class="appearance-studio-tabs" @pointerdown.stop @pointermove.stop @pointerup.stop @click.stop @dblclick.stop>
           <button type="button" :class="{ active: mode === 'water' }" :aria-pressed="mode === 'water'" @click="emit('update:mode','water')">水球</button>
           <button type="button" :class="{ active: mode === 'card' }" :aria-pressed="mode === 'card'" @click="emit('update:mode','card')">卡片</button>
           <button type="button" class="appearance-assembly" :aria-pressed="exploded" @click="toggleAll">{{ exploded ? '聚合' : '散开' }}</button>

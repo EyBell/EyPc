@@ -61,6 +61,21 @@ describe('Action Runner UI contract', () => {
       await root.trigger('keydown', { key: 'f', code: 'KeyF' })
       const forward = layer().props('targets').map((target: { label: string }) => target.label)
       expect(forward.length).toBeGreaterThan(1)
+      const down = vi.fn()
+      root.element.addEventListener('keydown', down)
+      for (const init of [
+        { key: 'Meta', metaKey: true }, { key: 'Shift', shiftKey: true }, { key: 'Alt', altKey: true },
+        { key: 'Escape', altKey: true }, { key: 'ArrowUp', metaKey: true }, { key: 'Enter', shiftKey: true },
+        { key: 'w', code: 'KeyW', metaKey: true, isComposing: true }
+      ]) {
+        const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init })
+        root.element.dispatchEvent(event)
+        expect(event.defaultPrevented, init.key).toBe(false)
+      }
+      expect(down).toHaveBeenCalledTimes(7)
+      expect(bridge.hide).not.toHaveBeenCalled()
+      expect(layer().props('targets').map((target: { label: string }) => target.label)).toEqual(forward)
+      root.element.removeEventListener('keydown', down)
       await root.trigger('keydown', { key: 'Escape' })
       await root.trigger('keydown', { key: 'F', code: 'KeyF', shiftKey: true })
       expect(layer().props('targets').map((target: { label: string }) => target.label)).toEqual([...forward].reverse())

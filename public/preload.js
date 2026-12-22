@@ -814,6 +814,7 @@ try {
   if (typeof projectionModule?.createCodexDesktopRequestProjection === 'function') {
     codexDesktopRequestProjection = projectionModule.createCodexDesktopRequestProjection({
       record: codexRecord,
+      causalKey: companionCausalKey,
       timestampMs: codexTimestampMs,
       crypto,
       correlationSalt: readCompanionInteractionIdentitySalt(),
@@ -883,6 +884,17 @@ try {
       validThreadId: validCodexThreadId,
       nativeString: codexNativeString,
       threadKey: codexThreadKey,
+      questionIndex: () => codexNativeInventorySample,
+      isOpenQuestionRoot: (id, verifiedOpenKeys) => {
+        const root = codexActivityInventory.get(id)
+        if (!root?.projectKey || root.minimalMembership || root.inventoryMissingSince || root.codexhostExternal
+          || codexRetiredThreadIds.has(id) || codexSideParentThreadId(id) || codexhostDiscovery?.isExternalThreadId?.(id)
+          || codexActivityThreadIds.get(root.key) !== id || root.key !== codexThreadKey(id)
+          || codexSubagentDiscovery?.codexGetThreadSourceIdentity?.(id) !== 'unknown') return false
+        if (verifiedOpenKeys?.has(root.key)) return true
+        const target = companionCodexOpenEntries.get(root.key)
+        return target?.threadId === id && companionCodexOpenEntryCurrent(root.key, target)
+      },
       recordDiagnostic: recordCompanionDiagnosticEvent
     })
   }
@@ -1012,7 +1024,43 @@ try {
   if (typeof rolloutRuntimeModule?.createCodexRolloutRuntimeState === 'function') {
     codexRolloutRuntimeState = rolloutRuntimeModule.createCodexRolloutRuntimeState({
       record: codexRecord,
-      rolloutTimestampMs: codexRolloutTimestampMs
+      rolloutTimestampMs: codexRolloutTimestampMs,
+      compactionScope(tracker, turnId) {
+        const { threadId, parentThreadId, dev, ino } = tracker
+        const root = parentThreadId || threadId
+        const domain = codexCausalDomain
+        const stream = codexDesktopBridge?.streamGeneration
+        const processRef = codexProcess
+        const shadow = () => parentThreadId ? codexDesktopBridge?.sideShadows.get(threadId)
+          : codexDesktopBridge?.shadows.get(threadId)
+        const owner = shadow()?.ownerClientId
+        const disconnected = shadow()?.ownerDisconnectedAt
+        const live = () => parentThreadId ? codexAppServerSideActivity(parentThreadId, threadId)
+          : codexActivityInventory.get(threadId)
+        const sequence = live()?.appServerLiveSequence
+        const current = () => {
+          const member = live()
+          const turn = parentThreadId ? member?.turn : null
+          return codexRolloutDecisionTrackers.get(threadId) === tracker && dev === tracker.dev && ino === tracker.ino
+            && domain === codexCausalDomain && processRef === codexProcess && stream === codexDesktopBridge?.streamGeneration
+            && owner === shadow()?.ownerClientId && disconnected === shadow()?.ownerDisconnectedAt
+            && codexActivityInventory.has(root) && codexSideParentThreadId(threadId) === parentThreadId
+            && !codexRetiredThreadIds.has(threadId) && !codexRetiredThreadIds.has(root)
+            && member?.appServerLiveActive === true && sequence > 0 && member.appServerLiveSequence === sequence
+            && !member.activeFlags?.length && !tracker.decisionState?.input?.pending && !tracker.decisionState?.plan?.planReady
+            && (parentThreadId ? turn?.id === turnId && turn.status === 'inProgress' && !turn.interruptedAt
+              : member.lastTurnId === turnId && member.lastTurnStatus === 'inProgress' && !codexHasConfirmedTerminalEvidence(member))
+        }
+        if (!current()) return null
+        const trace = outcome => recordCodexTaskSync(root, 'context-compaction', { outcome }, threadId)
+        return { current, limitMs: CODEX_ROLLOUT_SIDE_ACTIVITY_MAX_AGE_MS, started: () => trace('started'),
+          recheck(outcome) {
+            trace(outcome)
+            markCodexThreadTurnStatusDirty(threadId)
+            queueCodexTargetedInventoryRead(threadId)
+            codexScheduleRolloutProcessProbe(0)
+          } }
+      }
     })
   }
 } catch { codexRolloutRuntimeState = null }
@@ -1315,16 +1363,20 @@ try {
   }
   if (typeof subagentDiscoveryModule?.createCodexSubagentDiscovery === 'function') {
     codexSubagentDiscovery = subagentDiscoveryModule.createCodexSubagentDiscovery({
-      fs,
+      fs, spawn,
       execFile,
       path,
       validThreadId: validCodexThreadId,
-      readThread: (threadId, isCurrent) => requestCodexRpc(
+      readThread: (threadId, isCurrent, batch) => requestCodexRpc(
         'thread/read',
         { threadId, includeTurns: false },
         CODEX_THREAD_TURN_STATUS_TIMEOUT_MS,
-        isCurrent
+        isCurrent, { observeMembership: !batch }
       ),
+      retainMembership: codexRetainReferencedThreadIdentities,
+      rejectInternal: codexRejectInternalReviewThread,
+      listDirectChild: (params, current) => requestCodexRpc('thread/list', params,
+        CODEX_THREAD_TURN_STATUS_TIMEOUT_MS, current, { observeMembership: false }),
       record: (entry) => recordCompanionDiagnosticEvent(entry)
     })
   }
@@ -1486,9 +1538,9 @@ async function resolveCodexProxyEnvironment() {
 // A failed load leaves every rollout tail unreadable rather than misread: an
 // `unknown` answer makes callers widen the tail and then abstain, which is the
 // same path a genuinely inconclusive tail takes.
-function codexRolloutPendingUserInputStateText(text, initialCorrelations, knownTurnId, previousQuestions, previousTerminal, previousOverflow, previousFinalAnswer) {
+function codexRolloutPendingUserInputStateText(text, initialCorrelations, knownTurnId, previousQuestions, previousTerminal, previousOverflow, previousFinalAnswer, previousBlocking, reader) {
   return codexRolloutEvidence
-    ? codexRolloutEvidence.codexRolloutPendingUserInputStateText(text, initialCorrelations, knownTurnId, previousQuestions, previousTerminal, previousOverflow, previousFinalAnswer)
+    ? codexRolloutEvidence.codexRolloutPendingUserInputStateText(text, initialCorrelations, knownTurnId, previousQuestions, previousTerminal, previousOverflow, previousFinalAnswer, previousBlocking, reader)
     : { known: false, pending: false, correlations: new Set(), edge: 'none', waitingSince: 0 }
 }
 
@@ -1500,9 +1552,9 @@ function codexRolloutTimestampMs(...values) {
   return codexRolloutEvidence ? codexRolloutEvidence.codexRolloutTimestampMs(...values) : 0
 }
 
-function codexRolloutPendingPlanStateText(text) {
+function codexRolloutPendingPlanStateText(text, reader) {
   return codexRolloutEvidence
-    ? codexRolloutEvidence.codexRolloutPendingPlanStateText(text)
+    ? codexRolloutEvidence.codexRolloutPendingPlanStateText(text, reader)
     : { known: false, pending: false, planReady: false, planLifecycleState: 'unknown', planLifecycleRevision: 0, planClearReason: '', turnMode: 'unknown' }
 }
 const CODEX_ACTION_RUNNER_MIN_WIDTH = codexRunnerBounds?.CODEX_ACTION_RUNNER_MIN_WIDTH ?? 720
@@ -1616,7 +1668,7 @@ let codexInventoryMembershipForcePending = false
 const codexInventoryMembershipWatchers = new Map()
 const codexInventoryMembershipStatPaths = new Set()
 const CODEX_WATCHED_ROLLOUT_LIMIT = 100
-const CODEX_WATCHED_ROLLOUT_WAKE_DELAYS_MS = [300, 1_000, 3_000]
+const CODEX_WATCHED_ROLLOUT_WAKE_DELAYS_MS = [160, 340, 1_000, 3_000]
 const CODEX_TARGETED_INVENTORY_BATCH_SIZE = 4
 const CODEX_TARGETED_INVENTORY_BATCH_LIMIT = 4
 const CODEX_INVENTORY_RECHECK_DEADLINE_MS = 1_000
@@ -1629,6 +1681,19 @@ let codexWatchedRolloutWakeTimer = null
 const codexTargetedInventoryPending = new Map()
 const codexTargetedInventoryFences = new Map()
 const codexTargetedInventoryReads = new Map()
+const rolloutLines = codexCliModules.load('rollout-lines.cjs', 'createRolloutLines', {}, true)
+const inventoryWork = codexCliModules.load('inventory-work.cjs', 'createInventoryWork', {
+  prepare: codexThreadPersistedPlanLifecycle, resolve: codexThreadRolloutCandidate, reduce: codexRolloutDecisionState,
+  trackerFor: id => codexRolloutDecisionTrackers.get(id), inputFor: path => codexThreadPendingInputCache.get(path)
+}, true)
+const codexRolloutObserver = codexCliModules.load('rollout-observer.cjs', 'createRolloutObserver', {
+  fs, process, execFile, ownPidOf: () => codexProcess?.pid, resolve: codexThreadRolloutCandidate
+}, true)
+const codexFirstTurns = codexCliModules.load('first-turn-scheduling.cjs', 'createFirstTurnScheduling', {
+  timers: codexNativeIndexTimers, reads: codexTargetedInventoryReads, scopeCurrent: codexSnapshotScopeCurrent,
+  probe: codexProbeExternalRolloutProcesses, proofOf: codexRolloutProof, sameProof: codexSameRolloutProof,
+  readTail: codexReadRolloutTail, runtimeState: codexRolloutRuntimeState
+})
 let codexInventoryRelationRevision = 0
 let codexInventoryArchiveRevision = 0
 let codexNativeInventoryWake = null
@@ -1638,7 +1703,7 @@ let codexNativeInventoryPrimed = null
 let codexNativeInventoryCoverageWake = null
 let codexNativeRosterRefreshVersion = null
 let codexLastNativeInventoryCoverageAt = 0
-const codexLocalArchiveRecoverySuppressions = new Set()
+const codexLocalArchiveRecoverySuppressions = new Map()
 let codexLiveEvidenceSequence = 0
 let codexCausalDomain = crypto.randomBytes(16).toString('hex')
 const codexSourceIdentityPublishes = new Map()
@@ -1905,6 +1970,8 @@ function writeState(state) {
       return false
     }
     globalThis.utools.dbStorage.setItem(STORAGE_KEY, state)
+    resourceUsage?.count('stateWrites')
+    resourceUsage?.count('stateWriteMs', Date.now() - startedAt)
   } catch (error) {
     try {
       runtimeDiagnostics.record?.({
@@ -2121,6 +2188,10 @@ try {
   }
 } catch {}
 
+const resourceUsage = codexCliModules.load('resource-usage.cjs', 'createResourceUsage', {
+  record: entry => runtimeDiagnostics.record({ ...entry, level: 'info' }), timing: () => runtimeDiagnostics.getWriteTiming?.(),
+  settings: () => runtimeDiagnostics.getSettings?.(), state: () => codexDesktopBridge?.state
+}, true)
 const codexRuntimeDiagnostics = codexCliModules.load('runtime-diagnostics.cjs', 'createCodexRuntimeDiagnostics', {
   runtimeDiagnostics, startCodexServer, sendCodexRpc, process, modules: codexCliModules.summary,
   recordStreamAdmission: event => companionTaskStateBridge?.recordReceipt(event)
@@ -3661,24 +3732,11 @@ function codexObserveAppServerSideActivity(parentThreadId, threadId, activity, t
   const active = activity.status === 'active'
   if (active && !turn?.id && codexSubagentDiscovery?.codexIsMachineRunThread?.(threadId) === true
     && (previous?.fromRollout || previous?.status !== 'active' || previous.turn?.status !== 'inProgress')) return null
-  const { flags, waitingSince } = codexReduceWaitingEdge({
-    active,
-    flags: activity.activeFlags,
-    previousFlags: previous?.activeFlags,
-    previousWaitingSince: previous?.waitingSince
+  const entry = codexDesktopActivityResolution?.codexNextSideActivity({
+    parentThreadId, activity, turn, previous, fromRollout,
+    nextSequence: codexNextLiveEvidenceSequence, compareTurns: codexInventoryTurnFieldsModule?.compareInventoryTurns
   })
-  const observeNew = !previous || previous.status !== activity.status || Boolean(previous.fromRollout) !== fromRollout
-    || turn && (previous.turn?.id !== turn.id || previous.turn?.startedAt !== turn.startedAt)
-    || JSON.stringify(previous.activeFlags) !== JSON.stringify(flags)
-  if (!observeNew) return previous
-  const entry = {
-    parentThreadId, status: activity.status, activeFlags: flags, waitingSince,
-    appServerLiveActive: active, appServerLiveSequence: codexNextLiveEvidenceSequence(),
-    ...(fromRollout ? { fromRollout: true } : {}),
-    statusReceivedAt: turn?.statusReceivedAt || Date.now(),
-    turn: turn || previous?.turn || null,
-    lastTurnStartedAt: turn?.startedAt || previous?.lastTurnStartedAt || 0
-  }
+  if (!entry || entry === previous) return previous || null
   codexAppServerSideActivities.set(threadId, entry)
   return entry
 }
@@ -4139,6 +4197,7 @@ async function readCodexThreadGoals(rows, scope = null, relations = null) {
   ])].filter(validCodexThreadId)
   const stats = { goalReads: 0, goalReused: 0, goalStopped: false }
   let nextMember = 0
+  let slice = Date.now()
   const onRead = () => { stats.goalReads += 1 }
   const workers = Array.from(
     { length: Math.min(CODEX_THREAD_TURN_STATUS_CONCURRENCY, queue.length) },
@@ -4147,6 +4206,11 @@ async function readCodexThreadGoals(rows, scope = null, relations = null) {
         if (scope && !codexSnapshotScopeCurrent(scope)) {
           stats.goalStopped = true
           return
+        }
+        if (queue.length > 64 && Date.now() - slice >= CODEX_INVENTORY_PROJECTION_SLICE_MS) {
+          slice = Date.now()
+          await new Promise(resolve => setImmediate(resolve))
+          if (scope && !codexSnapshotScopeCurrent(scope)) { stats.goalStopped = true; return }
         }
         const threadId = queue[nextMember++]
         if (!threadId) return
@@ -5259,6 +5323,7 @@ function codexApplySideTerminalNotification(bridge, parentThreadId, threadId, va
   const cached = codexThreadTurnStatusCache.get(threadId)?.turn
   const previous = codexReadPrivateBranchTerminal(parentThreadId, threadId)
   const current = live?.turn || cached
+  if (live?.orderAnchor && candidate.id === current?.id && predecessorId !== live.orderAnchor.id) return false
   const transition = codexInventoryTurnFieldsModule?.codexTerminalTurnTransition(current, candidate, predecessorId)
   if (!transition) return false
   const { turn } = transition
@@ -5773,7 +5838,7 @@ class CodexDesktopCompanionBridge {
           return
         }
         if (Date.now() - refresh.startedAt > CODEX_WAITING_EDGE_REFRESH_DEADLINE_MS) return
-        if (delay === 0 && !preserveOwner) this.resubscribe(threadId)
+        if (delay === 0 && !preserveOwner) this.resubscribe(threadId, context)
         else {
           this.followAny(threadId, false)
           this.followAny(threadId, true)
@@ -5968,7 +6033,7 @@ class CodexDesktopCompanionBridge {
     })
     if (!diagnostic) return
     shadow.terminalDecisionReason = diagnostic.details.reason
-    runtimeDiagnostics.record(diagnostic)
+    runtimeDiagnostics.record({ ...diagnostic, level: diagnostic.level })
   }
 
   confirmTrackedRolloutInterruption(threadId, shadow, liveStartedAt) {
@@ -6053,29 +6118,32 @@ class CodexDesktopCompanionBridge {
         || !page.data.length && !codexInventoryTurnFieldsModule?.codexExactEmptyTurnPage(page)) return
       const queried = sanitizeCodexTurnStatusPage(page, observation)
       if (page.data.length && !queried) return
-      const tail = before ? codexReadRolloutTail(before.candidate, before.stat, CODEX_ROLLOUT_PENDING_INPUT_TAIL_BYTES) : ''
+      const compressedTail = !page.data.length && compressed && metadata.attachedToThreadId
+        ? await codexReadCompressedSideHistory(compressed, threadId) : ''
+      const tail = before ? codexReadRolloutTail(before.candidate, before.stat, CODEX_ROLLOUT_PENDING_INPUT_TAIL_BYTES) : compressedTail
       const runtime = codexRolloutRuntimeStateText(tail)
       const order = codexInventoryTurnFieldsModule?.codexOrderedTurnPair({ id: runtime.turnId }, queried, page, observation)
       const candidate = resolution.codexDesktopUnloadedSideTerminal(order?.turn || queried, runtime)
       if (!candidate) {
         if (!stillEligible()) return
         emptyHistory = await codexRememberEmptySideHistory(metadata, parentId, page, historyScope,
-          before || compressed, before ? tail : undefined, stillEligible)
+          before || compressed, before || metadata.attachedToThreadId ? tail : undefined, stillEligible)
         if (emptyHistory) emitCodexActivityDelta([codexActivityInventory.get(parentId)], false, 'normal', [], {
           allowWithoutFingerprint: true
         })
         return emptyHistory
       }
       reason = 'rollout-unavailable'
-      if (!before) return
+      if (!before && (!compressedTail || candidate.status !== 'interrupted' || !candidate.interruptedAt
+        || codexRolloutPendingUserInputStateText(tail, undefined, candidate.id).pending
+        || codexRolloutPendingPlanStateText(tail).planReady)) return
       reason = 'pending-decision'
       const currentGoal = codexPrivateThreadGoalEvidence(threadId) || goal
       if (currentGoal?.goalFreshness !== 'fresh' || !['none', 'complete'].includes(currentGoal.goalStatus)
         || codexThreadPersistedInputEvidence(thread, candidate)?.pending) return
       reason = 'context-changed'
-      const after = codexThreadRolloutCandidate(thread)
-      if (!after || after.candidate !== before.candidate || after.stat.size !== before.stat.size
-        || after.stat.mtimeMs !== before.stat.mtimeMs || after.stat.ino !== before.stat.ino || !stillEligible()) return
+      if (!codexSideHistoryRolloutCurrent(before || compressed) || !stillEligible()
+        || !codexSideHistoryScopeCurrent(historyScope) || historyScope.dirty !== codexThreadTurnStatusDirty.get(threadId)) return
       turn = candidate
       codexRememberPrivateBranchTerminal(parentId, threadId, turn, 'targeted-after-exit', {
         terminalEvidenceSequence: codexNextLiveEvidenceSequence(), idleConfirmed: thread.status.type === 'idle',
@@ -6455,8 +6523,11 @@ class CodexDesktopCompanionBridge {
         const emptyTurnPage = codexInventoryTurnFieldsModule?.codexExactEmptyTurnPage(page) === true
         if (emptyTurnPage) refresh.exactEmptyTurnPages += 1
         let queriedTurn = sanitizeCodexTurnStatusPage(page, observation)
+        const sideLive = member ? codexAppServerSideActivity(threadId, queryThreadId) : null
+        const orderAnchor = refresh.confirmCompletionEvent && sideLive?.orderAnchor && refresh.eventTurnId === sideLive.turn?.id
+          ? sideLive.orderAnchor : null
         const previousTurn = queryThreadId === threadId && turnId ? known
-          : codexAppServerSideActivity(threadId, queryThreadId)?.turn || options.branchTurn || cachedTurn?.turn
+          : orderAnchor || sideLive?.turn || options.branchTurn || cachedTurn?.turn
         let order = codexInventoryTurnFieldsModule?.compareInventoryTurns(previousTurn, queriedTurn)
         const previousTurnId = previousTurn?.lastTurnId || previousTurn?.id
         if (queriedTurn?.id && previousTurnId && previousTurnId !== queriedTurn.id && order === 'unknown') {
@@ -6682,6 +6753,8 @@ class CodexDesktopCompanionBridge {
     if (this.state === state) return
     this.state = state
     this.connectionStateSince = Date.now()
+    resourceUsage?.count('connectionChange')
+    if (['failed', 'not-running', 'incompatible'].includes(state)) resourceUsage?.count('connectionFailed')
     if (state === 'connected') requestCodexPinReconciliation('desktop-connected')
     emitCodexActivityDelta([...codexActivityInventory.values()].map(codexActivityPublicEntry), false)
   }
@@ -6695,6 +6768,7 @@ class CodexDesktopCompanionBridge {
     if (this.closed || this.reconnectTimer || this.state === 'incompatible') return
     const delay = Math.min(CODEX_DESKTOP_IPC_RECONNECT_MAX_MS, 250 * (2 ** Math.min(this.reconnectAttempt, 5)))
     this.reconnectAttempt += 1
+    resourceUsage?.count('reconnect')
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null
       this.ensure()
@@ -6795,7 +6869,7 @@ class CodexDesktopCompanionBridge {
       this.followAll(true)
       if (codexInventoryMembershipEnabled()) {
         ensureCodexInventoryMembershipWatchers({ reconcile: false })
-        codexWakeNativeInventory()
+        codexWakeNativeInventory('connected')
         if (!codexVerifiedOfficialThreadIds) queueCompanionHostReconciliation('codex', false)
         for (const threadId of codexThreadTurnStatusDirty.keys()) queueCodexTargetedInventoryRead(threadId)
       }
@@ -6931,10 +7005,10 @@ class CodexDesktopCompanionBridge {
     }
     if (message.method === 'thread-archived' || message.method === 'thread-unarchived') {
       if (params.hostId === 'local' && validCodexThreadId(params.conversationId)) {
-        if (message.method === 'thread-archived') revokeCodexThreadMapping(params.conversationId, 'thread-archived')
-        else restoreCodexThreadMapping(params.conversationId)
         if (message.method === 'thread-archived'
           && (codexArchiveBridge?.observeNativeAck(params.conversationId, 'desktop', message.sourceClientId) ?? false)) return
+        if (message.method === 'thread-archived') revokeCodexThreadMapping(params.conversationId, 'thread-archived')
+        else restoreCodexThreadMapping(params.conversationId)
         const archivedKey = message.method === 'thread-archived'
           ? codexArchivedActivityKey(params.conversationId)
           : ''
@@ -7080,6 +7154,7 @@ class CodexDesktopCompanionBridge {
         shadow.activityEvidence = 'activity-event'
         shadow.activityEventSequence = codexNextLiveEvidenceSequence()
         shadow.desktopActiveSince = codexTimestampMs(shadow.currentCanonicalTurn.startedAt)
+        shadow.canonicalRunSequence = shadow.activityEventSequence
         delete shadow.suppressUncorroboratedActive
       }
       recordCodexStreamSync(threadId, shadow, decision.kind, receivedAt, this, previousShadow)
@@ -7749,7 +7824,7 @@ class CodexDesktopCompanionBridge {
     return codexDesktopRequestProjection?.codexDesktopRefreshInventoryOwner?.(this, threadId, undefined, parentId)
   }
 
-  resubscribe(threadId) {
+  resubscribe(threadId, recoveryContext) {
     // Instrumented because the error memory guarding this path counts
     // resubscribe activity to tell stream-continuity failure apart from real
     // task deletion — and an unlogged path makes "no events" prove nothing.
@@ -7772,6 +7847,12 @@ class CodexDesktopCompanionBridge {
     } else {
       this.shadows.delete(threadId)
       this.sideShadows.delete(threadId)
+    }
+    // The retry owns this shadow reset. Keep the connection fence and reject
+    // subsequent owner or parent changes, including a replacement snapshot.
+    if (recoveryContext) {
+      if (preserveWaiting) recoveryContext.ownerDisconnectedAt = stickyShadow.ownerDisconnectedAt
+      else Object.assign(recoveryContext, { ownerClientId: '', ownerDisconnectedAt: 0, parentThreadId: '' })
     }
     this.liveUnread.delete(threadId)
     this.refreshPersistedUnread(false)
@@ -8311,7 +8392,7 @@ class CodexDesktopCompanionBridge {
     }
     for (const threadId of this.unreadRefreshes.keys()) if (!next.has(threadId)) this.cancelCompletionUnreadRefresh(threadId)
     for (const [threadId, shadow] of this.sideShadows) {
-      if (next.has(shadow.parentThreadId)) continue
+      if (next.has(shadow.parentThreadId) || options.heldEdges?.get(threadId) === shadow.parentThreadId) continue
       this.sideShadows.delete(threadId)
       this.forgetStreamProtocol(threadId)
       this.sideRecoveryPending.delete(threadId)
@@ -8319,7 +8400,7 @@ class CodexDesktopCompanionBridge {
     }
     if (options.preserveSideRelations !== true) {
       for (const [threadId, parentThreadId] of codexAllSideRelations()) {
-        if (next.has(parentThreadId)) continue
+        if (next.has(parentThreadId) || options.heldEdges?.get(threadId) === parentThreadId) continue
         if (this.state === 'connected') this.followAny(threadId, false)
         this.sideRecoveryPending.delete(threadId)
         this.persistedUnread.delete(threadId)
@@ -8505,7 +8586,7 @@ function resetCodexThreadSessionState(options = {}) {
   codexInventoryMembershipReconcileInFlight = null
   codexInventoryMembershipReconcilePending = false
   codexInventoryMembershipForcePending = false
-  clearTimeout(codexWatchedRolloutWakeTimer)
+  codexNativeIndexTimers.clearTimeout(codexWatchedRolloutWakeTimer?.handle)
   codexWatchedRolloutWakeTimer = null
   codexWatchedRolloutCandidates.clear()
   codexTargetedInventoryPending.clear()
@@ -8514,6 +8595,7 @@ function resetCodexThreadSessionState(options = {}) {
   codexNativeIndexTimers.clearTimeout(codexNativeInventoryWake)
   codexNativeInventoryWake = null
   codexNativeInventoryWakePending = false
+  codexWakeNativeInventory.forceFull = false
   codexNativeInventorySample = null
   codexNativeInventoryPrimed = null
   clearTimeout(codexNativeInventoryCoverageWake)
@@ -8729,21 +8811,30 @@ function codexInventoryMembershipRoots() {
 }
 
 function codexWakeWatchedRolloutCandidates() {
-  if (codexWatchedRolloutWakeTimer || !codexInventoryMembershipEnabled()) return
+  if (!codexInventoryMembershipEnabled()) return
   const now = Date.now()
   const candidates = [...codexWatchedRolloutCandidates].filter(([, hint]) =>
     hint.wakes < CODEX_WATCHED_ROLLOUT_WAKE_DELAYS_MS.length
     && now - hint.observedAt <= CODEX_MISSING_ACTIVITY_MAPPING_RETENTION_MS)
   if (!candidates.length) return
   const nextWake = Math.min(...candidates.map(([, hint]) => hint.nextWakeAt))
-  codexWatchedRolloutWakeTimer = setTimeout(() => {
+  // Hidden renderer timers can be throttled. A new first Turn must also
+  // preempt an older candidate's long backoff, even across overlapping reads.
+  const timers = typeof codexNativeIndexTimers === 'undefined' ? globalThis : codexNativeIndexTimers
+  const previous = codexWatchedRolloutWakeTimer
+  if (previous && previous.nextWake <= nextWake) return
+  if (previous) timers.clearTimeout(previous.handle)
+  const wake = { nextWake }
+  codexWatchedRolloutWakeTimer = wake
+  wake.handle = timers.setTimeout(() => {
+    if (codexWatchedRolloutWakeTimer !== wake) return
     codexWatchedRolloutWakeTimer = null
     if (!codexInventoryMembershipEnabled()) return
     const at = Date.now()
     let exhausted = false
     let rosterChanged = false
-    for (const [id, hint] of candidates) {
-      if (codexWatchedRolloutCandidates.get(id) !== hint || at < hint.nextWakeAt
+    for (const [id, hint] of codexWatchedRolloutCandidates) {
+      if (hint.wakes >= CODEX_WATCHED_ROLLOUT_WAKE_DELAYS_MS.length || at < hint.nextWakeAt
         || at - hint.observedAt > CODEX_MISSING_ACTIVITY_MAPPING_RETENTION_MS) continue
       hint.wakes += 1
       hint.nextWakeAt = at + (CODEX_WATCHED_ROLLOUT_WAKE_DELAYS_MS[hint.wakes] || 0)
@@ -8756,7 +8847,7 @@ function codexWakeWatchedRolloutCandidates() {
     if (exhausted) scheduleCodexNativeInventoryCoverage(rosterChanged)
     codexWakeWatchedRolloutCandidates()
   }, Math.max(0, nextWake - now))
-  codexWatchedRolloutWakeTimer.unref?.()
+  wake.handle.unref?.()
 }
 
 function scheduleCodexNativeInventoryCoverage(rosterChanged = false) {
@@ -8800,15 +8891,23 @@ function codexApplyNativeInventoryIndex(sample, previous, queuedAt) {
   let attachmentChanged = !previous
   let rosterChanged = false
   let pinChanged = false
+  const delta = previous && sample.delta?.baseRows === previous.rows ? sample.delta : null
+  // Even identical native rows can affect a newly admitted or retired task.
+  // Keep those checks, including revoking in-flight fences for archived ids.
   for (const [threadId, row] of sample.rows) {
     const before = previous?.rows.get(threadId)
+    if (delta && !delta.changedIds.has(threadId) && !row.archived && !codexRetiredThreadIds.has(threadId)) continue
+    if (previous && row !== before) resourceUsage?.changes(row, before)
     const rosterMember = codexVerifiedOfficialThreadIds?.has(threadId)
       || !row.attachedParent && !row.spawnParent && !['subagent', 'guardian_review'].includes(row.kind)
     if (previous && rosterMember && (before?.archived !== row.archived)
       && (before?.archived === 0 || row.archived === 0)) rosterChanged = true
     if ((row.attachedParent || before?.attachedParent) && (!before || row.attachedParent !== before.attachedParent
       || row.readRevision !== before.readRevision || row.archived !== before.archived)) attachmentChanged = true
-    const parentChanged = previous && (row.attachedParent !== before?.attachedParent || row.spawnParent !== before?.spawnParent)
+    // SQLite returns null for both parents on a new standalone thread.
+    // Its first index appearance must not cancel the read triggered by the file.
+    const parentChanged = previous && ((row.attachedParent ?? null) !== (before?.attachedParent ?? null)
+      || (row.spawnParent ?? null) !== (before?.spawnParent ?? null))
     if (parentChanged) {
       codexTargetedInventoryFences.delete(threadId)
       for (const id of [threadId, row.attachedParent, row.spawnParent, before?.attachedParent, before?.spawnParent].filter(Boolean)) {
@@ -8816,8 +8915,10 @@ function codexApplyNativeInventoryIndex(sample, previous, queuedAt) {
         if (root) uncertainRoots.set(root.key, root)
       }
     }
-    const known = codexActivityInventory.has(threadId) || Boolean(codexSideParentThreadId(threadId))
     if (row.archived === 1) {
+      const known = codexActivityInventory.has(threadId) || Boolean(codexSideParentThreadId(threadId))
+      // A first read may still be in flight before the root has a mapping.
+      codexTargetedInventoryFences.delete(threadId)
       if (!codexLocalArchiveRecoverySuppressions.has(threadId) && known) {
         codexForgetExternallyArchivedThread(threadId, archive)
         changed += 1
@@ -8832,7 +8933,7 @@ function codexApplyNativeInventoryIndex(sample, previous, queuedAt) {
         restoreCodexThreadMapping(threadId)
       }
     }
-    if (before && Object.keys(row).every(key => key === 'pinned' || row[key] === before[key])) {
+    if (before === row || before && Object.keys(row).every(key => key === 'pinned' || row[key] === before[key])) {
       pinChanged ||= row.pinned !== before.pinned
       continue
     }
@@ -8842,9 +8943,9 @@ function codexApplyNativeInventoryIndex(sample, previous, queuedAt) {
     if (queueCodexTargetedInventoryRead(threadId, codexWatchedRolloutCandidates.get(threadId), queuedAt)) targeted += 1
   }
   if (archive.archivedKeys.size || archive.removedMemberKeys.size) {
-    publishCodexInventoryArchive(archive, false)
+    publishCodexInventoryArchive(archive, archive.archivedKeys.size > 0)
   }
-  const missingIds = [...(previous?.rows.keys() || [])].filter(id => !sample.rows.has(id))
+  const missingIds = delta ? [...delta.removedIds] : [...(previous?.rows.keys() || [])].filter(id => !sample.rows.has(id))
   for (const id of missingIds) {
     if (codexVerifiedOfficialThreadIds?.has(id)) rosterChanged = true
     const root = codexActivityInventory.get(codexSideParentThreadId(id) || id)
@@ -8857,6 +8958,7 @@ function codexApplyNativeInventoryIndex(sample, previous, queuedAt) {
     })
   }
   const lostCoverage = missingIds.length > 0
+  if (lostCoverage) resourceUsage?.count('missing', missingIds.length)
   if (pinChanged) requestCodexPinReconciliation('state-file', { fence: false })
   if (attachmentChanged || lostCoverage) codexWakeNativeSideRecovery()
   if (rosterChanged || lostCoverage || changed > targeted + archive.archivedKeys.size + archive.removedMemberKeys.size) {
@@ -8880,24 +8982,52 @@ function codexPrimeNativeInventory(scope, sample) {
   }
 }
 
-function codexWakeNativeInventory() {
+function codexWakeNativeInventory(source = 'manual') {
   if (!codexInventoryMembershipEnabled()) return
+  resourceUsage?.count(source)
+  if (source === 'connected') codexWakeNativeInventory.forceFull = true
+  if (codexNativeInventoryWakePending && codexNativeInventoryWake) {
+    resourceUsage?.count('mergedWake')
+    return
+  }
   codexNativeInventoryWakePending ||= Date.now()
-  if (codexNativeInventoryWake) return
   const queuedAt = codexNativeInventoryWakePending
   const scope = { ...currentCodexInventoryScope(), listVersion: null }
   const directory = codexStateSqliteDirectory()
   const current = () => codexSnapshotScopeCurrent(scope) && directory === codexStateSqliteDirectory()
+  if (codexSubagentDiscovery?.codexRecentRootWakes && ['failed', 'not-running', 'incompatible'].includes(codexDesktopBridge?.state)) {
+    const baseline = codexNativeInventorySample
+    void codexSubagentDiscovery.codexRecentRootWakes(directory, baseline, current).then(ids => {
+      if (!current() || !codexInventoryMembershipEnabled() || baseline !== codexNativeInventorySample) return
+      for (const id of ids) {
+        const known = codexActivityInventory.get(id)
+        if (known?.status === 'active' && !known.activeFlags?.length && !known.minimalMembership) continue
+        const tracker = codexRolloutDecisionTrackers.get(id)
+        queueCodexTargetedInventoryRead(id, codexWatchedRolloutCandidates.get(id), queuedAt)
+        if (tracker && !tracker.parentThreadId && known && !codexRetiredThreadIds.has(id)) {
+          codexArmRolloutFileWatcher(tracker)
+          codexRefreshRolloutDecisionTracker(id)
+        }
+      }
+    }).catch(() => {}) // The full read below remains authoritative.
+  }
+  if (codexNativeInventoryWake) return
   const wake = codexNativeIndexTimers.setTimeout(async () => {
     if (codexNativeInventoryWake !== wake) return
     codexNativeInventoryWakePending = 0
     try {
       if (!current()) return
       const startedAt = Date.now()
-      const sample = await readCodexNativeInventoryIndex(scope, directory)
-      if (!current()) return
+      const observation = {}
+      const forceFull = codexWakeNativeInventory.forceFull === true
+      codexWakeNativeInventory.forceFull = false
+      resourceUsage?.count('indexReads')
+      const sample = await readCodexNativeInventoryIndex(scope, directory, { observation, previous: codexNativeInventorySample, forceFull })
+      resourceUsage?.elapsed('index', Date.now() - startedAt)
+      if (!current()) { resourceUsage?.count('superseded'); return }
       const baseline = codexNativeInventorySample
       if (!sample?.complete) {
+        resourceUsage?.count('indexError')
         if (baseline?.complete) {
           codexNativeInventorySample = null
           emitCodexActivityDelta([], true, 'urgent')
@@ -8906,7 +9036,8 @@ function codexWakeNativeInventory() {
         scheduleCodexNativeInventoryCoverage()
         noteCodexInventorySample('native-index', 'sampled', {
           segment: 'page', segmentIndex: 0, segmentCount: 1, coverage: 'unknown', disposition: 'fallback',
-          readCount: 0, totalCount: 0, truncated: false, durationMs: Date.now() - queuedAt
+          readCount: 0, totalCount: 0, truncated: false, durationMs: Date.now() - queuedAt,
+          indexIssue: observation.issue || 'incomplete', indexReadMs: Date.now() - startedAt, ...observation.progress
         })
         return
       }
@@ -8918,20 +9049,25 @@ function codexWakeNativeInventory() {
       codexNativeInventorySample = sample
       const { changed, targeted, lostCoverage } = codexApplyNativeInventoryIndex(
         sample, baseline?.identity === sample.identity ? baseline : null, queuedAt)
+      resourceUsage?.count('indexRows', observation.progress?.indexRowsReturned ?? sample.rows.size)
+      resourceUsage?.count('changed', changed)
+      resourceUsage?.count('targeted', targeted)
+      if (lostCoverage) codexWakeNativeInventory.forceFull = true
       codexPrimeNativeInventory(scope, sample)
       if (!baseline?.complete && codexInventoryListVersion === codexThreadListVersion) emitCodexActivityDelta([], true, 'urgent')
       noteCodexInventorySample('native-index', 'sampled', {
         segment: 'page', segmentIndex: 0, segmentCount: 1, coverage: lostCoverage ? 'partial' : 'complete',
         readCount: sample.rows.size, totalCount: sample.rows.size, truncated: false,
         disposition: changed || lostCoverage ? 'changed' : baseline ? 'unchanged' : 'seeded',
-        queuedAt, startedAt, durationMs: Date.now() - queuedAt, changed, targeted
+        queuedAt, startedAt, durationMs: Date.now() - queuedAt, indexReadMs: Date.now() - startedAt, changed, targeted,
+        ...observation.progress
       })
     } catch {
       if (current()) scheduleCodexNativeInventoryCoverage()
     } finally {
       if (codexNativeInventoryWake === wake) {
         codexNativeInventoryWake = null
-        if (codexNativeInventoryWakePending) codexWakeNativeInventory()
+        if (codexNativeInventoryWakePending) codexWakeNativeInventory('replay')
       }
     }
   }, Math.max(0, queuedAt + CODEX_NATIVE_INDEX_WAKE_DELAY_MS - Date.now()))
@@ -8945,13 +9081,18 @@ function queueCodexTargetedInventoryRead(threadId, hint, queuedAt = Date.now(), 
   const pending = codexTargetedInventoryPending.get(threadId)
   const inFlight = [...codexTargetedInventoryReads.values()].find(targets => targets.has(threadId))?.get(threadId)
   if (!registryRetry && inFlight?.requestedAt >= queuedAt && codexSnapshotScopeCurrent(inFlight.scope)
-    && (!hint || hint === inFlight.hint)) return true
+    && (!hint || hint === inFlight.hint)) {
+    resourceUsage?.count('mergedTarget')
+    return true
+  }
   if (!pending && codexTargetedInventoryPending.size >= CODEX_WATCHED_ROLLOUT_LIMIT) {
+    resourceUsage?.count('dropped')
     noteCodexInventorySample('targeted-inventory', 'capacity', { queuedAt })
     scheduleCodexNativeInventoryCoverage()
     return false
   }
   if (pending) {
+    resourceUsage?.count('mergedTarget')
     pending.hint = hint || pending.hint
     const promoted = pending.background && !background
     pending.background &&= background
@@ -8960,8 +9101,10 @@ function queueCodexTargetedInventoryRead(threadId, hint, queuedAt = Date.now(), 
   }
   const delayMs = Math.max(0, Date.now() - queuedAt)
   const target = { hint, queuedAt, requestedAt: 0, background, registryRetry,
+    discoveredAt: hint?.observedAt || Date.now(), enqueuedAt: Date.now(),
     queuedMonotonicAt: (globalThis.performance?.now() ?? Date.now()) - delayMs }
   codexTargetedInventoryPending.set(threadId, target)
+  resourceUsage?.count('pendingPeak', codexTargetedInventoryPending.size)
   const scope = { ...currentCodexInventoryScope(), listVersion: null }
   setTimeout(() => {
     if (target.requestedAt || target.settled || !codexSnapshotScopeCurrent(scope)) return
@@ -8990,7 +9133,13 @@ function recordCodexTargetedInventoryDispatch(threadId, target, requestedAt, rea
   if (requestedAt) {
     target.requestedAt = requestedAt
     target.connectionEvidence = codexHotUpdateConnectionEvidence(codexDesktopBridge, threadId)
-  } else target.expired = true
+    resourceUsage?.count(target.connectionEvidence?.connectionMode === 'normal' ? 'verified'
+      : target.connectionEvidence?.connectionMode === 'disconnected' ? 'disconnected' : 'uncertain')
+  } else {
+    target.expired = true
+    resourceUsage?.count('expired')
+  }
+  resourceUsage?.elapsed('dispatch', durationMs)
   recordCodexTaskSync(parent, 'inventory-targeted-read', {
     outcome: requestedAt ? 'requested' : 'expired', receivedAt: requestedAt || Date.now(),
     queuedAt: target.queuedAt, requestedAt, durationMs, reason
@@ -9000,6 +9149,7 @@ function recordCodexTargetedInventoryDispatch(threadId, target, requestedAt, rea
     noteCodexInventorySample('targeted-dispatch', 'sampled', {
       segment: 'targeted', segmentIndex: 1, segmentCount: 2, coverage: 'unknown',
       readCount: requestedAt ? 1 : 0, totalCount: 1, truncated: !requestedAt,
+      discoveredAt: target.discoveredAt, enqueuedAt: target.enqueuedAt,
       queuedAt: target.queuedAt, requestedAt, durationMs, emittedAt: requestedAt || Date.now(), dispatchReason: reason,
       taskRef: companionDiagnosticTaskRef('codex', codexThreadKey(parent)),
       members: [{ memberRef: companionDiagnosticTaskRef('codex', memberKey), root: parent === threadId }]
@@ -9018,14 +9168,15 @@ function drainCodexTargetedInventoryReads() {
   const scope = { ...currentCodexInventoryScope(), listVersion: null }
   const busy = new Set([...codexTargetedInventoryReads.values()].flatMap(targets => [...targets.keys()]))
   const pending = [...codexTargetedInventoryPending].filter(([id]) => !busy.has(id))
-    .sort((left, right) => Number(left[1].background) - Number(right[1].background) || left[1].queuedAt - right[1].queuedAt)
+  if (codexFirstTurns) codexFirstTurns.prioritize(pending, codexNativeInventorySample, id =>
+    !codexActivityInventory.has(id) && !codexSideParentThreadId(id) && !codexRolloutDecisionTrackers.has(id))
+  else pending.sort((a, b) => Number(a[1].background) - Number(b[1].background) || a[1].queuedAt - b[1].queuedAt)
   while (pending.length && codexTargetedInventoryReads.size < CODEX_TARGETED_INVENTORY_BATCH_LIMIT) {
     const background = pending[0][1].background
     if (background && codexTargetedInventoryReads.size >= CODEX_TARGETED_INVENTORY_BATCH_LIMIT - 2) break
-    const nextPriority = pending.findIndex(([, target]) => target.background !== background)
-    const batchSize = nextPriority < 0
-      ? CODEX_TARGETED_INVENTORY_BATCH_SIZE : Math.min(nextPriority, CODEX_TARGETED_INVENTORY_BATCH_SIZE)
-    const targets = new Map(pending.splice(0, batchSize))
+    const targets = codexInventoryThreadTopologyModule?.codexTakeRootBatch?.(
+      pending, CODEX_TARGETED_INVENTORY_BATCH_SIZE, codexSideParentThreadId, codexNativeInventorySample
+    ) || new Map([pending.shift()])
     for (const [id, target] of targets) {
       target.scope = scope
       codexTargetedInventoryPending.delete(id)
@@ -9040,6 +9191,18 @@ function drainCodexTargetedInventoryReads() {
         if (!target.requestedAt && !target.expired && codexSnapshotScopeCurrent(scope)) {
           recordCodexTargetedInventoryDispatch(id, target, 0, target.dispatchReason || 'read-unavailable')
         }
+        // The index can identify a root before its file or first Turn exists.
+        // Give an unadmitted foreground read without a file wake one retry.
+        if (!target.requestedAt || target.background || target.registryRetry || target.hint
+          || !codexSnapshotScopeCurrent(scope) || codexActivityInventory.has(id)
+          || codexTargetedInventoryPending.has(id) || codexWatchedRolloutCandidates.has(id)) continue
+        const row = codexNativeInventorySample?.rows.get(id)
+        if (!['user', 'agent_created_thread'].includes(row?.kind) || row.archived || row.spawnParent || row.attachedParent) continue
+        codexNativeIndexTimers.setTimeout(() => {
+          if (!codexSnapshotScopeCurrent(scope) || codexActivityInventory.has(id) || codexRetiredThreadIds.has(id)
+            || codexWatchedRolloutCandidates.has(id) || codexSideParentThreadId(id)) return
+          queueCodexTargetedInventoryRead(id, undefined, Date.now(), true)
+        }, Math.max(0, target.queuedAt + CODEX_WATCHED_ROLLOUT_WAKE_DELAYS_MS[0] - Date.now())).unref?.()
       }
       drainCodexTargetedInventoryReads()
     })
@@ -9118,7 +9281,7 @@ async function reconcileCodexInventoryMembership(reason, forceTasksOnly, scope) 
 
   const unarchivedIds = new Set(unarchivedRows.map((row) => codexRecord(row).id).filter(validCodexThreadId))
   const archivedIds = new Set(archivedRows.map((row) => codexRecord(row).id).filter(validCodexThreadId))
-  for (const threadId of [...codexLocalArchiveRecoverySuppressions]) {
+  for (const threadId of codexLocalArchiveRecoverySuppressions.keys()) {
     if (unarchivedIds.has(threadId) && !archivedIds.has(threadId)) codexLocalArchiveRecoverySuppressions.delete(threadId)
   }
 
@@ -9237,13 +9400,21 @@ function ensureCodexInventoryMembershipWatchers(options = {}) {
           ? codexSubagentDiscovery?.codexRolloutFilenameThreadId?.(path.basename(String(filename))) : ''
         const unknownRollout = Boolean(rolloutId && !codexCompleteInventoryThreadIds?.has(rolloutId)
           && !codexVerifiedOfficialThreadIds?.has(rolloutId))
-        // A disconnected desktop may materialize a file with just a change
-        // event. Wake once for that new member, never for ordinary appends.
+        // A rename can precede the first readable bytes. Do not make that
+        // first write wait for the next retry timer.
         if (eventType === 'change') {
-          if (!unknownRollout || codexWatchedRolloutCandidates.has(rolloutId)
-            || !['failed', 'not-running', 'incompatible'].includes(codexDesktopBridge?.state)
+          if (!unknownRollout) return
+          const pending = codexWatchedRolloutCandidates.get(rolloutId)
+          if (pending && (pending.firstWrite || pending.path !== path.resolve(root, String(filename))
+            || !codexRolloutProof(pending))) return
+          if (!['failed', 'not-running', 'incompatible'].includes(codexDesktopBridge?.state)
             || codexActivityInventory.has(rolloutId) || codexRolloutDecisionTrackers.has(rolloutId)
             || codexRetiredThreadIds.has(rolloutId) || codexSideParentThreadId(rolloutId)) return
+          if (pending) {
+            pending.firstWrite = true
+            queueCodexTargetedInventoryRead(rolloutId, pending)
+            return
+          }
         } else ensureCodexInventoryMembershipWatchers()
         const emptySide = Boolean(rolloutId && codexThreadTurnStatusCache.get(rolloutId)?.emptySideHistory)
         if (emptySide) markCodexThreadTurnStatusDirty(rolloutId)
@@ -9263,7 +9434,7 @@ function ensureCodexInventoryMembershipWatchers(options = {}) {
         if (emptySide && queueCodexTargetedInventoryRead(rolloutId)) return
         if (rolloutId && codexRolloutProof({ id: rolloutId, path: path.resolve(root, String(filename)) })
           && queueCodexTargetedInventoryRead(rolloutId)) return
-        codexWakeNativeInventory()
+        codexWakeNativeInventory('rollout')
       }
       try {
         watcher = fs.watch(root, { persistent: false, recursive: true }, listener)
@@ -9289,7 +9460,7 @@ function ensureCodexInventoryMembershipWatchers(options = {}) {
           interval: CODEX_INVENTORY_MEMBERSHIP_RECOVERY_INTERVAL_MS
         }, () => {
           ensureCodexInventoryMembershipWatchers()
-          codexWakeNativeInventory()
+          codexWakeNativeInventory('stat')
         })
         statWatcher?.unref?.()
         codexInventoryMembershipStatPaths.add(root)
@@ -9298,12 +9469,13 @@ function ensureCodexInventoryMembershipWatchers(options = {}) {
     }
   }
   if (options.reconcile !== false && (rebuilt || options.forceReconcile === true)) {
-    codexWakeNativeInventory()
+    codexWakeNativeInventory('rebuild')
   }
   return rebuilt
 }
 
 function closeCodexInventoryMembershipWatchers() {
+  codexSubagentDiscovery?.closeInventoryReader?.()
   for (const watcher of codexInventoryMembershipWatchers.values()) {
     try { watcher.close() } catch {}
   }
@@ -9445,6 +9617,8 @@ function emitCodexActivityDelta(entries, inventoryChanged, inventoryRefreshPrior
         return {
           branchRef: interaction.branchRef,
           interactionRef: interaction.interactionRef,
+          asyncTurnKey: interaction.asyncTurnKey,
+          executionContinued: interaction.executionContinued,
           kind: interaction.kind,
           state: interaction.state,
           sequence: interaction.sequence,
@@ -9790,12 +9964,20 @@ function handleCodexServerMessage(message) {
       }, threadId)
       const activityThreadId = method === 'turn/started' ? bridge.parentThreadIdFor(threadId) : threadId
       const known = codexActivityInventory.get(activityThreadId)
-      if (known && method === 'turn/started'
-        && codexApplyStartedTurnNotification(bridge, known, activityThreadId, params.turn, threadId)) {
-        bridge.refreshSubscribedOwner(threadId, activityThreadId)
+      const started = method === 'turn/started'
+      const accepted = known && (started
+        ? codexApplyStartedTurnNotification(bridge, known, activityThreadId, params.turn, threadId)
+        : codexApplyCompletedTurnNotification(bridge, known, threadId, params.turn))
+      if (accepted) {
+        // Only update an already admitted, identified root before the first inventory.
+        if (!codexActivitySourceFingerprint && known.minimalMembership === true
+          && codexActivityInventory.get(threadId) === known && !codexRetiredThreadIds.has(threadId)
+          && params.turn?.id && known.lastTurnId === params.turn.id && known.lastTurnStatus === params.turn.status) {
+          emitCodexActivityDelta([known], false, 'normal', [], { allowWithoutFingerprint: true })
+        }
+        if (started) bridge.refreshSubscribedOwner(threadId, activityThreadId)
         return true
       }
-      if (known && method === 'turn/completed' && codexApplyCompletedTurnNotification(bridge, known, threadId, params.turn)) return true
       if (method === 'turn/completed') {
         const parentThreadId = bridge.parentThreadIdFor(threadId)
         const parent = codexActivityInventory.get(parentThreadId)
@@ -9818,15 +10000,16 @@ function handleCodexServerMessage(message) {
       let registry = null
       let native = null
       let metadataErrorCode = ''
+      const unverifiedProjects = new Set()
       try {
         registry = readCodexNativeRegistry()
-        native = codexThreadNativeProject({ ...startedThread, id: threadId }, registry)
+        native = codexThreadNativeProject({ ...startedThread, id: threadId }, registry, { unverifiedProjects })
       } catch {
         metadataErrorCode = 'native-project-unavailable'
       }
       if (!native && chatgptLiveProject) native = { project: chatgptLiveProject, reason: 'chatgpt-project' }
       const project = native?.project || chatgptLiveProject || { key: 'chats', name: 'Chats', kind: 'chats' }
-      if (startedThread?.threadSource === 'user' && validCodexThreadId(startedThread.attachedToThreadId)) {
+      if (unverifiedProjects.size || (startedThread?.threadSource === 'user' && validCodexThreadId(startedThread.attachedToThreadId))) {
         markCodexThreadTurnStatusDirty(threadId)
         if (!queueCodexTargetedInventoryRead(threadId)) emitCodexActivityDelta([], true, 'urgent', [], { allowWithoutFingerprint: true })
         return true
@@ -9868,11 +10051,16 @@ function handleCodexServerMessage(message) {
     if (!queueCodexTargetedInventoryRead(threadId)) emitCodexActivityDelta([], true, 'urgent')
     return true
   }
-  if (method === 'item/completed') {
+  if (method === 'item/completed' || method === 'item/started') {
     const threadId = typeof params.threadId === 'string' ? params.threadId : ''
     const known = codexActivityInventory.get(threadId)
     const item = codexRecord(params.item)
-    if (known && String(item.type || '').toLowerCase() === 'plan') {
+    if (item.type === 'contextCompaction' && validCodexThreadId(threadId)) {
+      codexRolloutRuntimeState?.compactionItem?.(codexRolloutDecisionTrackers.get(threadId),
+        params.turnId, item.id, method === 'item/started')
+      return true
+    }
+    if (method === 'item/completed' && known && String(item.type || '').toLowerCase() === 'plan') {
       const turnId = typeof params.turnId === 'string' ? params.turnId : ''
       if (!turnId || !known.lastTurnId || turnId === known.lastTurnId) {
         known.pendingCompletedPlanItem = turnId || true
@@ -9882,8 +10070,8 @@ function handleCodexServerMessage(message) {
   }
   if (method === 'thread/archived') {
     const threadId = typeof params.threadId === 'string' ? params.threadId : typeof params.conversationId === 'string' ? params.conversationId : ''
-    if (validCodexThreadId(threadId)) revokeCodexThreadMapping(threadId, 'thread-archived')
     if (validCodexThreadId(threadId) && (codexArchiveBridge?.observeNativeAck(threadId, 'app-server') ?? false)) return true
+    if (validCodexThreadId(threadId)) revokeCodexThreadMapping(threadId, 'thread-archived')
     if (validCodexThreadId(threadId)) {
       const archive = { roots: new Set(), archivedKeys: new Set(), removedMemberKeys: new Set() }
       codexForgetExternallyArchivedThread(threadId, archive, 'thread-archived')
@@ -9966,7 +10154,10 @@ function handleCodexStdout(chunk) {
       Object.assign(error, codexRuntimeDiagnostics?.rpcFailure?.(message.error))
       pending.reject(error)
     } else {
-      if (pending.observation) pending.observation.statusReceivedAt = Date.now()
+      if (pending.observation) {
+        pending.observation.statusReceivedAt = Date.now()
+        try { pending.observation.onReceived?.(pending.observation.statusReceivedAt) } catch {}
+      }
       pending.resolve(codexRecord(message.result))
     }
   }
@@ -10267,7 +10458,7 @@ function noteCodexInventorySample(reason, outcome, details = {}) {
         ...entry.details, listReads: { ...codexRosterReadCounts } }
     })
   }
-  runtimeDiagnostics.record(entry)
+  runtimeDiagnostics.record({ ...entry, level: entry.level })
 }
 
 function revokeCodexThreadMapping(threadId, reason, invalidateList = true) {
@@ -10479,7 +10670,7 @@ function codexRefreshSpawnEdgeEvidence(threadIds) {
     })
 }
 
-function codexSyncInventorySideTopology(relations, depths, rowById, turns, unreadIds, orphanCount = 0, attached, complete = true, targeted = false) {
+function codexSyncInventorySideTopology(relations, depths, rowById, turns, unreadIds, orphanCount = 0, attached, complete = true, targeted = false, additionsOnly = false) {
   if (complete) {
     codexCompleteInventoryThreadIds = new Set(rowById.keys())
     for (const [threadId, parentThreadId] of [...codexInventorySideRelations]) {
@@ -10489,18 +10680,16 @@ function codexSyncInventorySideTopology(relations, depths, rowById, turns, unrea
   }
   const nextEvidence = new Map()
   const recoveredLiveByParent = new Map()
+  // Remove obsolete root actions once, not once per member.
+  if (relations.size) for (const [alias, action] of codexThreadActions) {
+    if (relations.has(action.threadId)) codexThreadActions.delete(alias)
+  }
   for (const [threadId, parentThreadId] of relations) {
     if (codexRejectInternalReviewThread(threadId)) continue
     const desktopParent = codexDesktopSideRelations.get(threadId)
     const inventoryParent = codexInventorySideRelations.get(threadId)
     if (desktopParent && desktopParent !== parentThreadId || inventoryParent && inventoryParent !== parentThreadId) {
       codexForgetInventorySideRelation(threadId)
-    }
-    // A row that was previously standalone may already have a public action
-    // alias. Once verified as a Side Chat it must not remain a direct-open
-    // target while the new root-only package replaces an older Renderer row.
-    for (const [alias, action] of codexThreadActions) {
-      if (action.threadId === threadId) codexThreadActions.delete(alias)
     }
     const row = codexRecord(rowById.get(threadId))
     const statusSource = codexRecord(row.status)
@@ -10545,6 +10734,14 @@ function codexSyncInventorySideTopology(relations, depths, rowById, turns, unrea
       || previous?.spawnEdgeParentId !== spawnEdgeParentId) {
       codexTargetedInventoryFences.delete(threadId)
       codexInventoryRelationRevision += 1
+      if (targeted && !complete && additionsOnly && !inventoryParent && !previous
+        && (!desktopParent || desktopParent === parentThreadId) && !row.attachmentReadFailed
+        && (turns.readSucceededIds?.has(threadId) || turns.reusedIds?.has(threadId)) && !turns.unresolvedIds?.has(threadId)) {
+        codexVerifiedInventoryInFlight?.additions?.set(codexInventoryRelationRevision, {
+          id: threadId, root: parentThreadId, direct: spawnEdgeParentId, attachment: row.attachedToThreadId || '',
+          emptyProof: turns.emptySideProofs?.get(threadId)
+        })
+      }
     }
     codexInventorySideRelations.set(threadId, parentThreadId)
     if (turnLive) {
@@ -10772,10 +10969,15 @@ function codexPrivateBranchEvidence(parentThreadId, known) {
       && turnFields.turnRef === codexDesktopRequestCorrelation({ id: question.turnId })
       ? codexDesktopRequestCorrelation({ id: question.itemId }) : ''
     const questionInput = tracker && codexThreadPendingInputCache.get(tracker.candidate)
-    const localQuestionTurn = turnFields.turnRef && sourceIdentity === 'human'
+    const independentQuestion = row.threadId === parentThreadId && tracker?.questionRootIdentity
+      && !tracker.parentThreadId && !row.shadow?.ephemeral && !row.shadow?.parentThreadId && sourceIdentity === 'unknown'
+      && tracker.questionRootIdentity === codexInventoryThreadTopologyModule?.codexIndependentQuestionRoot({ id: row.threadId })
+    const localQuestionTurn = turnFields.turnRef && (sourceIdentity === 'human' || independentQuestion)
       && !codexhostDiscovery?.isExternalThreadId?.(row.threadId)
     const questionEvidence = localQuestionTurn && codexDesktopRequestProjection?.codexDesktopQuestionEvidence(
-      row.threadId, row.shadow, questionInput, turnFields.turnRef)
+      row.threadId, row.shadow, questionInput, turnFields.turnRef,
+      tracker?.parentThreadId === parentThreadId && tracker.sideDomain === codexCausalDomain
+        ? { side: row.inventoryEvidence, parentThreadId, turnFields } : undefined)
     const desktopUnread = codexDesktopUnreadObservation(bridge, row.threadId === parentThreadId ? known : null,
       row.threadId, row.shadow)
     const main = row.threadId === parentThreadId
@@ -10892,6 +11094,7 @@ function codexPrivateBranchEvidence(parentThreadId, known) {
       ...(turnPredecessorKey ? { turnPredecessorKey } : {}),
       causalDomain: causalKey ? codexCausalDomain : '',
       terminalSnapshotRevision: terminalDecision?.turn?.turnRef === turnFields.turnRef ? row.shadow.revision : -1,
+      ...codexDesktopActivityResolution?.codexOwnerRunningEvidence(row.shadow, turnFields),
       status: row.activity?.status || 'notLoaded',
       groupActivityConfirmed: row.threadId === parentThreadId && known.groupActivityConfirmed === true
         && !(row.shadow?.activityEvidence === 'activity-event' && row.activity?.status !== 'active'),
@@ -10951,11 +11154,12 @@ function codexPrivateBranchEvidence(parentThreadId, known) {
   }
 }
 
-function codexThreadAlias(threadId, now, metadata = {}) {
+function codexThreadAlias(threadId, now, metadata = {}, batch = null) {
   const key = codexThreadKey(threadId)
   if (codexRetiredThreadIds.has(threadId)) return { key, alias: '' }
   if (metadata.sourceFingerprint) cacheCompanionCodexOpenTarget(key, threadId, metadata.sourceFingerprint)
-  for (const [alias, entry] of codexThreadActions) {
+  const candidates = batch ? (batch.has(threadId) ? [batch.get(threadId)] : []) : codexThreadActions
+  for (const [alias, entry] of candidates) {
     if (entry.expiresAt <= now) codexThreadActions.delete(alias)
     else if (entry.key === key && entry.threadId === threadId) {
       entry.expiresAt = now + CODEX_THREAD_ALIAS_TTL_MS
@@ -10976,6 +11180,7 @@ function codexThreadAlias(threadId, now, metadata = {}) {
     cwd: metadata.cwd || '',
     ...(metadata.codexhostExternal === true ? { codexhostExternal: true } : {})
   })
+  batch?.set(threadId, [alias, codexThreadActions.get(alias)])
   return { key, alias }
 }
 
@@ -11088,9 +11293,9 @@ function readCodexDesktopUnreadIdsInner() {
 
 // A failed load leaves the runtime phase unknown rather than misread: the
 // caller already widens its evidence search on an unknown result.
-function codexRolloutRuntimeStateText(text, appendedBytes, orderedTurn, observedTurnId) {
+function codexRolloutRuntimeStateText(text, appendedBytes, orderedTurn, observedTurnId, reader) {
   return codexRolloutRuntimeState
-    ? codexRolloutRuntimeState.codexRolloutRuntimeStateText(text, appendedBytes, orderedTurn, observedTurnId)
+    ? codexRolloutRuntimeState.codexRolloutRuntimeStateText(text, appendedBytes, orderedTurn, observedTurnId, reader)
     : { known: false, phase: 'unknown', edge: 'none', startedAt: 0, edgeAt: 0 }
 }
 
@@ -11126,10 +11331,10 @@ function codexThreadPersistedInputEvidence(thread, lastTurn, options = {}) {
   // A failed read has no range. Never advance the signature on that result.
   if (sample.start === undefined) return null
   const seed = sample.start > 0 && codexNativeStatePathsModule.continuousRolloutInput(stat, mtimeMs, turnId, sample, cached)
-  const state = blocking || options.targeted || seed?.asyncQuestionEdges?.length || seed?.asyncQuestionTerminal || seed?.asyncQuestionFinalAnswer
+  const state = blocking || options.targeted || seed?.blockingQuestionEdges?.length || seed?.asyncQuestionEdges?.length || seed?.asyncQuestionTerminal || seed?.asyncQuestionFinalAnswer
     || text.includes('"questions"') || text.includes('<send_user_message_question_reply>')
     ? codexRolloutPendingUserInputStateText(text, undefined, turnId,
-      seed?.asyncQuestionEdges, seed?.asyncQuestionTerminal, seed?.asyncQuestionIdentityOverflow, seed?.asyncQuestionFinalAnswer)
+      seed?.asyncQuestionEdges, seed?.asyncQuestionTerminal, seed?.asyncQuestionIdentityOverflow, seed?.asyncQuestionFinalAnswer, seed?.blockingQuestionEdges, options.reader)
     : {}
   const inputCurrent = blocking && (!turnId || state.turnId === turnId)
   const evidence = {
@@ -11144,9 +11349,10 @@ function codexThreadPersistedInputEvidence(thread, lastTurn, options = {}) {
     correlations: inputCurrent ? state.correlations : new Set(),
     requestCoverageRevision: codexNextLiveEvidenceSequence(),
     ...codexNativeStatePathsModule.rolloutInputSample(stat, sample, state, turnId, seed),
-    ...(needsRuntime ? { runtime: codexRolloutRuntimeStateText(text, 0, undefined, turnId) } : {})
+    ...(needsRuntime ? { runtime: codexRolloutRuntimeStateText(text, 0, undefined, turnId, options.reader) } : {})
   }
-  codexThreadPendingInputCache.set(candidate, evidence)
+  if (options.draft) options.draft.stage(codexThreadPendingInputCache, candidate, evidence)
+  else codexThreadPendingInputCache.set(candidate, evidence)
   return evidence
 }
 
@@ -11191,7 +11397,7 @@ function codexTargetedRootTerminal(thread, turn, known, bridge = codexDesktopBri
   return { turn, evidence: 'targeted-after-exit' }
 }
 
-function codexThreadPersistedPlanLifecycle(thread, lastTurn) {
+function codexThreadPersistedPlanLifecycle(thread, lastTurn, draft) {
   const empty = { known: false, planReady: false, planLifecycleState: 'unknown', planLifecycleRevision: 0, planClearReason: '', turnMode: 'unknown' }
   if (!lastTurn) return empty
   const rollout = codexThreadRolloutCandidate(thread)
@@ -11200,13 +11406,14 @@ function codexThreadPersistedPlanLifecycle(thread, lastTurn) {
   const mtimeMs = codexTimestampMs(stat.mtimeMs)
   const cached = codexThreadPendingPlanCache.get(candidate)
   if (cached && cached.dev === stat.dev && cached.ino === stat.ino && cached.size === stat.size && cached.mtimeMs === mtimeMs) {
-    codexThreadPersistedInputEvidence(thread, lastTurn, { rollout })
+    codexThreadPersistedInputEvidence(thread, lastTurn, { rollout, draft })
     return codexRolloutEvidence?.codexRolloutNormalizedPlanLifecycle(cached, lastTurn) || empty
   }
   let state = empty
   let sample
   let text = ''
   let sampledBytes = 0
+  const reader = rolloutLines?.reader()
   for (const maximumBytes of CODEX_ROLLOUT_PENDING_PLAN_TAIL_BYTES) {
     const attempt = {}
     const read = codexReadRolloutTail(candidate, stat, maximumBytes, attempt)
@@ -11214,15 +11421,16 @@ function codexThreadPersistedPlanLifecycle(thread, lastTurn) {
     sample = attempt
     sampledBytes = maximumBytes
     text = read
-    state = codexRolloutPendingPlanStateText(text)
+    state = codexRolloutPendingPlanStateText(text, reader)
     if (state.known || maximumBytes >= stat.size) break
   }
   // Plan coverage can end before an unanswered Question in the same Turn.
   const inputCovered = sampledBytes >= Math.min(stat.size, CODEX_ROLLOUT_PENDING_INPUT_TAIL_BYTES)
     || Boolean(lastTurn.id && state.latestStartedTurnId === lastTurn.id)
-  codexThreadPersistedInputEvidence(thread, lastTurn, { rollout, ...(inputCovered ? { sample, text } : {}) })
+  codexThreadPersistedInputEvidence(thread, lastTurn, { rollout, draft, reader, ...(inputCovered ? { sample, text } : {}) })
+  reader?.finish()
   const normalized = codexRolloutEvidence?.codexRolloutNormalizedPlanLifecycle(state) || empty
-  if (sample) codexThreadPendingPlanCache.set(candidate, {
+  const evidence = sample && {
     dev: stat.dev,
     ino: stat.ino,
     size: stat.size,
@@ -11230,7 +11438,9 @@ function codexThreadPersistedPlanLifecycle(thread, lastTurn) {
     pending: normalized.planReady,
     ...normalized,
     ...(state.questionCard ? { questionCard: state.questionCard } : {})
-  })
+  }
+  if (evidence && draft) draft.stage(codexThreadPendingPlanCache, candidate, evidence)
+  else if (evidence) codexThreadPendingPlanCache.set(candidate, evidence)
   return codexRolloutEvidence?.codexRolloutNormalizedPlanLifecycle(normalized, lastTurn) || empty
 }
 
@@ -11243,6 +11453,7 @@ function codexCloseRolloutFileWatcher(tracker) {
 function codexCloseRolloutDecisionTracker(tracker) {
   if (!tracker) return
   codexDeferredRolloutObservations.delete(tracker)
+  if (tracker.compaction) codexRolloutRuntimeState?.closeCompaction?.(tracker)
   if (tracker.rolloutActivityTimer) clearTimeout(tracker.rolloutActivityTimer)
   tracker.rolloutActivityTimer = null
   codexCloseRolloutFileWatcher(tracker)
@@ -11273,9 +11484,10 @@ function codexRolloutDecisionState(candidate, stat, initialCorrelations, appende
   const cached = codexNativeStatePathsModule.continuousRolloutInput(stat, mtimeMs, knownTurnId, sample, codexThreadPendingInputCache.get(candidate))
   const continuous = sample.start <= stat.size - appendedBytes
   const seed = sample.start > 0 && (cached || (continuous ? previousInput : undefined))
+  const reader = rolloutLines?.reader()
   const input = codexRolloutPendingUserInputStateText(inputText, continuous ? initialCorrelations : undefined,
-    knownTurnId, seed?.asyncQuestionEdges, seed?.asyncQuestionTerminal, seed?.asyncQuestionIdentityOverflow, seed?.asyncQuestionFinalAnswer)
-  const runtime = codexRolloutRuntimeStateText(inputText, appendedBytes, orderedTurn, knownTurnId)
+    knownTurnId, seed?.asyncQuestionEdges, seed?.asyncQuestionTerminal, seed?.asyncQuestionIdentityOverflow, seed?.asyncQuestionFinalAnswer, seed?.blockingQuestionEdges, reader)
+  const runtime = codexRolloutRuntimeStateText(inputText, appendedBytes, orderedTurn, knownTurnId, reader)
   let plan = { known: false, pending: false, planReady: false, planLifecycleState: 'unknown', planLifecycleRevision: 0, planClearReason: '', turnMode: 'unknown' }
   let planRead = false
   for (const maximumBytes of CODEX_ROLLOUT_PENDING_PLAN_TAIL_BYTES) {
@@ -11283,9 +11495,10 @@ function codexRolloutDecisionState(candidate, stat, initialCorrelations, appende
     const text = codexReadRolloutTail(candidate, stat, maximumBytes, attempt)
     if (attempt.start === undefined) continue
     planRead = true
-    plan = codexRolloutPendingPlanStateText(text)
+    plan = codexRolloutPendingPlanStateText(text, reader)
     if (plan.known || maximumBytes >= stat.size) break
   }
+  reader?.finish()
   const inputEvidence = {
     dev: stat.dev,
     ino: stat.ino,
@@ -11513,6 +11726,21 @@ function codexApplyRolloutSideRuntime(tracker, state, emit, options) {
 }
 
 function codexRestoreRolloutFallback(tracker, emit = true) {
+  // Only silence/writer loss can be deferred. Detach, replacement, terminal
+  // events and blocking interactions retain their own authority.
+  if (emit && tracker.compaction && codexRolloutRuntimeState?.protectCompaction?.(tracker)) {
+    if (tracker.parentThreadId && !tracker.rolloutActivityTimer) {
+      const sequence = tracker.rolloutLiveSequence
+      tracker.compaction.onRelease = () => {
+        if (codexRolloutDecisionTrackers.get(tracker.threadId) === tracker && tracker.rolloutLiveSequence === sequence
+          && !tracker.rolloutActivityTimer && tracker.rolloutActivityExpiresAt <= Date.now()) {
+          codexRefreshRolloutDecisionTracker(tracker.threadId)
+          if (!tracker.rolloutActivityTimer && tracker.rolloutLiveSequence === sequence) codexRestoreRolloutFallback(tracker)
+        }
+      }
+    }
+    return false
+  }
   if (tracker.parentThreadId) {
     const live = codexAppServerSideActivity(tracker.parentThreadId, tracker.threadId)
     const sequence = tracker.rolloutLiveSequence
@@ -11749,6 +11977,7 @@ function codexRefreshRolloutDecisionTracker(threadId, options = {}) {
   const knownTurnId = known?.lastTurnId || known?.connectorLastTurnId || tracker.lastTurnId || ''
   const previousQuestion = tracker.decisionState?.plan?.questionCard
   const previousQuestionEdges = tracker.decisionState?.input?.asyncQuestionEdges || []
+  const previousBlocking = tracker.decisionState?.input?.blockingQuestionEdges || []
   const previousQuestionCoverage = tracker.decisionState?.inputEvidence?.asyncQuestionCovered
   let rollout // Cached parsing never suppresses live evidence application.
   let appendedBytes = 0
@@ -11776,8 +12005,9 @@ function codexRefreshRolloutDecisionTracker(threadId, options = {}) {
       ? tracker.inputCorrelations : undefined
     const previousInput = appendedBytes > 0 && tracker.decisionState?.inputEvidence?.turnId === knownTurnId
       ? tracker.decisionState.inputEvidence : undefined
-    rollout = sameSample && !turnChanged && !orderedRootTurn && tracker.decisionState ? tracker.decisionState
-      : codexRolloutDecisionState(tracker.candidate, stat, inputCorrelations, appendedBytes, knownTurnId, previousInput, orderedRootTurn)
+    rollout = sameSample && !turnChanged && !orderedRootTurn
+      && (tracker.decisionState || options.prepared?.(stat, knownTurnId, inputCorrelations))
+    if (!rollout) rollout = codexRolloutDecisionState(tracker.candidate, stat, inputCorrelations, appendedBytes, knownTurnId, previousInput, orderedRootTurn)
     if (!rollout) return false
     if (writable || appendedBytes || orderedRootTurn || options.observeRuntime === true) {
       const current = fs.statSync(tracker.candidate)
@@ -11801,6 +12031,13 @@ function codexRefreshRolloutDecisionTracker(threadId, options = {}) {
   tracker.inputCorrelations = rollout.input.correlations
   const observedAt = Date.now()
   const runtime = rollout.runtime
+  if (tracker.compaction) {
+    const guard = tracker.compaction
+    if (!sameRolloutHistory || !guard.current() || runtime?.turnId === guard.turnId
+      && ['failed', 'completed', 'interrupted'].includes(runtime.phase)) codexRolloutRuntimeState.closeCompaction(tracker)
+    else if (appendedBytes > 0 && runtime?.compactionEnd) codexRolloutRuntimeState.compactionItem(tracker,
+      runtime.compactionEnd.turnId, runtime.compactionEnd.itemId, false)
+  }
   const pendingRoot = !tracker.parentThreadId && appendedBytes > 0
     ? codexRolloutRuntimeState?.codexRolloutPendingRootStart?.(runtime, known) : null
   if (pendingRoot && (tracker.rolloutPendingRootStart?.turnId !== pendingRoot.turnId
@@ -11856,10 +12093,17 @@ function codexRefreshRolloutDecisionTracker(threadId, options = {}) {
   const newQuestionEdges = rollout.input.asyncQuestionEdges?.length
     ? codexDesktopRequestProjection?.codexDesktopRolloutQuestionEvidence(threadId, rollout.input.asyncQuestionEdges, '', previousQuestionEdges) || [] : []
   const parentThreadId = tracker.parentThreadId || threadId
+  if (matchingSide && side.verifiedAttachedParent && rollout.input.blockingQuestionEdges?.length) {
+    const turnRef = codexDesktopRequestCorrelation({ id: side.latestTurn?.id })
+    const edges = codexDesktopRequestProjection?.codexDesktopSideQuestionEdges?.(
+      { side, parentThreadId }, codexDesktopBridge?.sideShadows?.get(threadId), rollout.inputEvidence)
+    if (turnRef && edges?.length) newQuestionEdges.push(...codexDesktopRequestProjection
+      .codexDesktopRolloutQuestionEvidence(threadId, edges, turnRef, previousBlocking))
+  }
   if (appendedBytes > 0 && newQuestionEdges.length && codexActivityInventory.has(parentThreadId)) {
     const connection = codexHotUpdateConnectionEvidence(codexDesktopBridge, threadId)
-    if (connection?.connectionMode === 'disconnected') for (const { turnRef, ...request } of newQuestionEdges) {
-      recordCodexHotUpdateEvidence('rollout-evidence', parentThreadId, threadId, turnRef, connection, observedAt, request)
+    if (connection?.connectionMode === 'disconnected') for (const { turnRef, requestRef, requestEdge } of newQuestionEdges) {
+      recordCodexHotUpdateEvidence('rollout-evidence', parentThreadId, threadId, turnRef, connection, observedAt, { requestRef, requestEdge })
     }
   }
   const changed = codexApplyRolloutDecisionState(
@@ -11881,7 +12125,10 @@ function codexRefreshRolloutDecisionTracker(threadId, options = {}) {
   if (options.emit !== false && tracker.rolloutPendingRootStart) codexClearPublishedRolloutStart(tracker, known)
   const questionChanged = question?.itemId !== previousQuestion?.itemId || question?.turnId !== previousQuestion?.turnId
   const incompleteCoverageChanged = (rollout.inputEvidence?.asyncQuestionCovered === false) !== (previousQuestionCoverage === false)
-  if (questionChanged || newQuestionEdges.length || incompleteCoverageChanged) tracker.questionPublicationPending = true
+  const executionFollowed = rollout.input.asyncQuestionEdges?.some(edge => edge.executionContinued
+    && !previousQuestionEdges.some(old => old.executionContinued && old.turnId === edge.turnId
+      && old.callId === edge.callId && old.slot === edge.slot))
+  if (questionChanged || newQuestionEdges.length || incompleteCoverageChanged || executionFollowed) tracker.questionPublicationPending = true
   if (options.emit === false) return changed
   const persistedTurnId = changed && runtime?.appended && (runtime.startAppended && !itemAt || runtime.terminalAtPrecisionMs)
     ? runtime.turnId : questionChanged && appendedBytes > 0 ? question?.turnId : ''
@@ -11905,93 +12152,11 @@ function codexRefreshRolloutDecisionTrackers(options = {}) {
 }
 
 function codexProbeExternalRolloutProcesses(candidates, options = {}) {
-  if (process.platform !== 'darwin' || typeof execFile !== 'function') return Promise.resolve(null)
-  const paths = [...new Set((Array.isArray(candidates) ? candidates : [])
-    .filter((candidate) => typeof candidate === 'string' && candidate && !/[\r\n]/.test(candidate)))]
-  if (!paths.length) return Promise.resolve(new Map())
-  const budgetMs = options.timeoutMs ?? 3_000
-  const deadline = Date.now() + budgetMs
-  const probeGroup = (group, timeout) => new Promise((resolve) => {
-    const finish = (error, stdout) => {
-      const code = codexRecord(error).code
-      if (error && ['E2BIG', 'ETIMEDOUT', 'ENOBUFS', 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'].includes(code) && group.length > 1) {
-        resolve('split')
-        return
-      }
-      if (error && code !== 1 && String(code) !== '1') {
-        resolve(null)
-        return
-      }
-      const exact = new Set(group)
-      const opened = new Map()
-      const ownPid = Number(codexProcess?.pid) || 0
-      let pid = 0
-      let command = ''
-      let access = ''
-      for (const line of String(stdout || '').split(/\r?\n/)) {
-        if (!line) continue
-        if (line[0] === 'p') {
-          pid = Number(line.slice(1)) || 0
-          command = ''
-          access = ''
-        } else if (line[0] === 'c') command = line.slice(1).toLowerCase()
-        else if (line[0] === 'f') access = ''
-        else if (line[0] === 'a') access = line.slice(1)
-        else if (line[0] === 'n') {
-          const candidate = line.slice(1)
-          if (pid > 0 && pid !== ownPid && command.startsWith('codex') && exact.has(candidate)) {
-            opened.set(candidate, access === 'w' || access === 'u' || opened.get(candidate) === true)
-          }
-        }
-      }
-      for (const candidate of group) if (!opened.has(candidate)) opened.set(candidate, null)
-      resolve(opened)
-    }
-    try {
-      execFile('/usr/sbin/lsof', ['-n', '-Fpcfan', '--', ...group], {
-        windowsHide: true, timeout, maxBuffer: 256 * 1024
-      }, finish)
-    } catch (error) {
-      finish(error)
-    }
-  })
-  const visit = async (group, timeout) => {
-    if (timeout <= 0) return null
-    const opened = await probeGroup(group, timeout)
-    if (opened !== 'split') return opened
-    const merged = new Map()
-    const midpoint = Math.ceil(group.length / 2)
-    for (const part of [group.slice(0, midpoint), group.slice(midpoint)]) {
-      const result = await visit(part, deadline - Date.now())
-      if (result) for (const [candidate, writable] of result) merged.set(candidate, writable)
-    }
-    return merged
-  }
-  return visit(paths, budgetMs)
+  return codexRolloutObserver?.probe(candidates, options) || Promise.resolve(null)
 }
 
-async function codexProbeColdRolloutActivity(rows, turns, sideRelations) {
-  if (process.platform !== 'darwin' || typeof execFile !== 'function') return null
-  const candidates = new Map()
-  for (const thread of rows) {
-    const turn = turns.latest.get(thread.id)
-    const detachedRootStop = turn?.status === 'interrupted' && sideRelations && !sideRelations.has(thread.id)
-    if (thread.codexhostExternal === true || !turns.readSucceededIds.has(thread.id)
-      || !turn?.id || !turn.startedAt || turn.interruptedAt && !detachedRootStop
-      || !['inProgress', 'interrupted'].includes(turn.status)
-      || !(['notLoaded', 'active'].includes(thread.status?.type) || detachedRootStop && thread.status?.type === 'idle')
-      || thread.status?.activeFlags?.length) continue
-    const rollout = codexThreadRolloutCandidate(thread)
-    if (!rollout) continue
-    candidates.set(thread.id, rollout)
-  }
-  if (!candidates.size) return null
-  const opened = await codexProbeExternalRolloutProcesses([...candidates.values()].map(({ candidate }) => candidate), {
-    timeoutMs: CODEX_COLD_ROLLOUT_PROBE_TIMEOUT_MS
-  }).catch(() => null)
-  if (!opened) return null
-  for (const rollout of candidates.values()) rollout.writable = opened.get(rollout.candidate) === true
-  return candidates
+async function codexProbeColdRolloutActivity(rows, turns, sideRelations, targeted = false, firstWriter) {
+  return codexRolloutObserver?.cold(CODEX_COLD_ROLLOUT_PROBE_TIMEOUT_MS, rows, turns, sideRelations, targeted, firstWriter) ?? null
 }
 
 function codexScheduleRolloutProcessProbe(delay = 0) {
@@ -12010,8 +12175,17 @@ function codexScheduleRolloutProcessProbe(delay = 0) {
     codexRolloutProcessProbeTimer = null
     if (generation !== codexRolloutProcessProbeGeneration || !codexRolloutDecisionTrackers.size) return
     const trackers = [...codexRolloutDecisionTrackers.values()]
-      .filter((tracker) => fullProbe || tracker.coldWriterRetry
-        || tracker.externalOpen === true || Number(tracker.rolloutLiveSequence) > 0)
+      .filter(tracker => {
+        if (tracker.coldWriterRetry || tracker.externalOpen === true || Number(tracker.rolloutLiveSequence) > 0) return true
+        if (!fullProbe || !codexRolloutObserver?.enabled) return fullProbe
+        if (tracker.parentThreadId || !tracker.lastTurnId || tracker.rolloutPendingRootStart
+          || tracker.questionPublicationPending || codexThreadTurnStatusDirty.has(tracker.threadId)) return true
+        const owner = codexDesktopBridge?.shadows?.get(tracker.threadId)
+        return !(owner?.canonicalLatestComplete && tracker.lastTurnStatus === 'completed'
+          && owner.currentCanonicalTurn?.status === 'completed'
+          && owner.currentCanonicalTurn.turnRef === codexDesktopRequestCorrelation({ id: tracker.lastTurnId })
+          && codexHotUpdateConnectionEvidence(codexDesktopBridge, tracker.threadId, owner)?.connectionMode === 'normal')
+      })
     if (!trackers.length) return
     codexRolloutProcessProbeInFlight = true
     const scope = { bridge: codexDesktopBridge, stream: codexDesktopBridge?.streamGeneration,
@@ -12027,7 +12201,7 @@ function codexScheduleRolloutProcessProbe(delay = 0) {
     try {
       opened = await codexProbeExternalRolloutProcesses(trackers.map((tracker) => tracker.candidate))
     } catch {}
-    const probeAvailable = opened instanceof Map && codexSnapshotScopeCurrent(scope)
+    const probeAvailable = typeof opened?.get === 'function' && codexSnapshotScopeCurrent(scope)
     if (generation === codexRolloutProcessProbeGeneration && probeAvailable) {
       for (const tracker of trackers) {
         const sample = samples.get(tracker.threadId)
@@ -12134,12 +12308,15 @@ function codexArmRolloutDecisionWatcher(tracker) {
   }
   if (!tracker.watcher && typeof fs.watch === 'function') {
     try {
-      const watcher = fs.watch(path.dirname(tracker.candidate), { persistent: false }, (_event, filename) => {
+      const directory = path.dirname(tracker.candidate)
+      const receive = (_event, filename) => {
         if (!isCurrent() || tracker.watcher !== watcher) return
         if (filename && String(filename) !== path.basename(tracker.candidate)) return
         tracker.watcherRetryAvailable = true
         if (codexRefreshRolloutDecisionTracker(tracker.threadId)) codexArmRolloutFileWatcher(tracker)
-      })
+      }
+      const watcher = codexRolloutObserver?.watchDirectory(directory, path.basename(tracker.candidate), receive)
+        || fs.watch(directory, { persistent: false }, receive)
       tracker.watcher = watcher
       watcher.unref?.()
       watcher.on?.('error', () => {
@@ -12157,7 +12334,7 @@ function codexArmRolloutDecisionWatcher(tracker) {
   }
 }
 
-function codexSyncRolloutDecisionTrackers(rows, turns, coldRollouts, dirtySnapshot, complete = true, targets) {
+function codexSyncRolloutDecisionTrackers(rows, turns, coldRollouts, dirtySnapshot, complete = true, targets, questionRoot, prepared) {
   const retained = new Set()
   for (const raw of rows) {
     const thread = codexRecord(raw)
@@ -12186,7 +12363,7 @@ function codexSyncRolloutDecisionTrackers(rows, turns, coldRollouts, dirtySnapsh
       // Inventory refreshes and fs.watch callbacks race on the same rollout.
       // Reduce an unseen append before advancing the tracker's baseline, or the
       // refresh can consume the only live edge and leave stale terminal state.
-      codexRefreshRolloutDecisionTracker(thread.id, { emit: false,
+      codexRefreshRolloutDecisionTracker(thread.id, { emit: false, prepared: prepared?.get(tracker),
         orderedRootTurn: !parentThreadId && turns.readSucceededIds?.has(thread.id) ? lastTurn : undefined })
     }
     const lastTurnEvidence = ['interrupted', 'failed'].includes(lastTurn.status)
@@ -12226,6 +12403,7 @@ function codexSyncRolloutDecisionTrackers(rows, turns, coldRollouts, dirtySnapsh
       tracker.lastTurnEvidence = lastTurnEvidence
       tracker.idleConfirmed = idleConfirmed
     }
+    tracker.questionRootIdentity = !parentThreadId && questionRoot?.(thread)
     const inputCache = codexThreadPendingInputCache.get(rollout.candidate)
     const inputSampleCurrent = inputCache?.dev === rollout.stat.dev && inputCache?.ino === rollout.stat.ino
       && inputCache?.size === rollout.stat.size && inputCache.mtimeMs === codexTimestampMs(rollout.stat.mtimeMs)
@@ -12247,18 +12425,23 @@ function codexSyncRolloutDecisionTrackers(rows, turns, coldRollouts, dirtySnapsh
     if (coldRollout?.candidate === rollout.candidate && coldRollout.stat.ino === rollout.stat.ino
       && coldRollout.stat.dev === rollout.stat.dev
       && dirtySnapshot.get(thread.id) === codexThreadTurnStatusDirty.get(thread.id)) {
-      tracker.coldWriterRetry = !coldRollout.writable
-      if (coldRollout.writable) {
+      const writable = coldRollout.writable && (!coldRollout.writerProof || coldRollout.writerProof.current(rollout, lastTurn))
+      tracker.coldWriterRetry = !writable
+      if (writable) {
         codexRefreshRolloutDecisionTracker(thread.id, { force: true, emit: false, writableFile: coldRollout.stat })
         if (tracker.rolloutLiveSequence > 0) {
           tracker.externalOpen = true
           if (!parentThreadId) recordCodexTaskSync(thread.id, 'cold-rollout', { outcome: 'admitted', phase: 'inProgress', turnStartedAt: lastTurn.startedAt })
         }
+      } else if (targets?.get(thread.id)?.firstTurnUntil) {
+        // One focused retry for a late writer, never a whole-roster probe.
+        tracker.retryTargetedWriter = queueCodexTargetedInventoryRead(thread.id, targets.get(thread.id).hint, Date.now(), true)
       }
     }
     codexArmRolloutDecisionWatcher(tracker)
     const lastActivityAt = Math.max(lastTurn.startedAt || 0, lastTurn.completedAt || 0, lastTurn.interruptedAt || 0)
-    if (!targets && thread.threadSource === 'user' && inputSampleCurrent && inputCache.asyncQuestionCovered === false
+    if (!targets && (thread.threadSource === 'user' || tracker.questionRootIdentity)
+      && inputSampleCurrent && inputCache.asyncQuestionCovered === false
       && inputCache.readStart > Math.max(0, rollout.stat.size - codexNativeStatePathsModule.rolloutTailCacheBytes)
       && (lastTurn.status === 'inProgress' || Date.now() - lastActivityAt <= CODEX_MISSING_ACTIVITY_MAPPING_RETENTION_MS)) {
       queueCodexTargetedInventoryRead(thread.id, undefined, Date.now(), true)
@@ -12329,7 +12512,7 @@ function codexProjectActionAlias(project, sourceFingerprint, now) {
   return alias
 }
 
-function codexThreadNativeProject(thread, registry) {
+function codexThreadNativeProject(thread, registry, { unverifiedProjects, forArchive = false } = {}) {
   const threadId = thread.id
   if (registry.assignments.has(threadId)) {
     const project = registry.projectById.get(registry.assignments.get(threadId))
@@ -12342,17 +12525,29 @@ function codexThreadNativeProject(thread, registry) {
   if (!cwd) return null
   const pathApi = process.platform === 'win32' ? path.win32 : path
   const matches = []
+  let depth = 0
   for (const project of registry.projects) {
     for (const root of project.roots) {
-      if (cwd === root || cwd.startsWith(`${root}${pathApi.sep}`)) matches.push({ project, depth: root.length })
+      if (root.length < depth || (cwd !== root && !cwd.startsWith(`${root}${pathApi.sep}`))) continue
+      if (root.length > depth) matches.length = 0
+      depth = root.length
+      matches.push(project)
     }
   }
-  matches.sort((left, right) => right.depth - left.depth || left.project.insertionOrder - right.project.insertionOrder)
-  if (matches.length > 1 && matches[0].depth === matches[1].depth && matches[0].project.key !== matches[1].project.key) throw codexError('protocol-error', 'Codex native project roots are ambiguous')
-  return matches[0] ? { project: matches[0].project, reason: 'cwd' } : null
+  if (matches.length <= 1) return matches.length ? { project: matches[0], reason: 'cwd' } : null
+  // A new user conversation starts at roots[0]. Shared auxiliary roots and
+  // descendants alone cannot establish ownership, regardless of sidebar order.
+  if (!forArchive && thread.threadSource === 'user' && !thread.ephemeral && !thread.codexhostExternal
+    && !thread.parentThreadId && !thread.attachedToThreadId && !thread.forkedFromId) {
+    const primary = matches.filter(project => project.roots[0] === cwd)
+    if (primary.length === 1) return { project: primary[0], reason: 'cwd' }
+  }
+  if (!unverifiedProjects) throw codexError('protocol-error', 'Codex native project roots are ambiguous')
+  unverifiedProjects.add(threadId)
+  return null
 }
 
-function codexInventoryProjectAssignments(rows, registry, relations, retainedRoots) {
+function codexInventoryProjectAssignments(rows, registry, relations, retainedRoots, unverifiedProjects) {
   const assignments = new Map()
   const sideRelations = new Map()
   const chatsAssignment = {
@@ -12360,14 +12555,15 @@ function codexInventoryProjectAssignments(rows, registry, relations, retainedRoo
     reason: 'projectless'
   }
   const assignStandalone = (thread) => {
-    const native = codexThreadNativeProject(thread, registry)
+    const native = codexThreadNativeProject(thread, registry, { unverifiedProjects })
     if (native) assignments.set(thread.id, native)
-    else if (thread.codexhostExternal === true) assignments.set(thread.id, chatsAssignment)
+    else if (thread.codexhostExternal === true && !unverifiedProjects?.has(thread.id)) assignments.set(thread.id, chatsAssignment)
   }
   for (const thread of rows) {
     if (relations.has(thread.id)) continue
     assignStandalone(thread)
-    if (assignments.has(thread.id) || registry.assignments.has(thread.id) || thread.ephemeral || thread.codexhostExternal
+    if (unverifiedProjects?.has(thread.id) || assignments.has(thread.id) || registry.assignments.has(thread.id)
+      || thread.ephemeral || thread.codexhostExternal
       || thread.parentThreadId || thread.attachedToThreadId || thread.forkedFromId
       || (thread.threadSource != null && thread.threadSource !== 'user')) continue
     const retained = retainedRoots?.get(thread.id)
@@ -12387,7 +12583,8 @@ function codexInventoryProjectAssignments(rows, registry, relations, retainedRoo
     if (parentAssignment) {
       assignments.set(thread.id, parentAssignment)
       sideRelations.set(thread.id, parentId)
-    } else assignStandalone(thread)
+    } else if (unverifiedProjects?.has(parentId)) unverifiedProjects.add(thread.id)
+    else assignStandalone(thread)
   }
   return { assignments, sideRelations }
 }
@@ -12487,7 +12684,7 @@ function listAllCodexThreads(archived, options = {}) {
 async function codexInventoryRosterProof(rows, scope) {
   if (!codexAppServerRosterIdentity || !codexSubagentDiscovery?.codexReadInventoryIndex || !rows.length) return null
   const directory = codexStateSqliteDirectory()
-  const index = await readCodexNativeInventoryIndex(scope, directory)
+  const index = await readCodexNativeInventoryIndex(scope, directory, { forceFull: true })
   if (!index?.complete || !codexSnapshotScopeCurrent(scope)) return null
   const directories = codexSubagentDiscovery.codexInventoryDirectories?.(codexInventoryMembershipRoots())
   if (!directories?.stamps) return null
@@ -12706,14 +12903,18 @@ async function recoverCodexTargetedInventory(targets, scope) {
       }
     }
   }
+  // Independent first samples. Neither one grants membership, and both
+  // are still checked after the Turn read before applying the result.
+  const attachmentRead = readCodexAttachedSides(scope, directory)
+  attachmentRead?.catch?.(() => {}) // the registry can fail before any member awaits it
   let registry
   try { registry = await readCodexNativeRegistry({ refresh: true }) } catch { return registryUnavailable() }
   if (!current()) return
+  const registryAt = Date.now()
   // A new thread itself changes the registry. Rebuild the global roster in
   // the background without holding its first Turn behind the coverage timer.
   const registryDrift = Boolean(codexActivitySourceFingerprint && codexActivitySourceFingerprint !== registry.fingerprint)
   if (registryDrift) scheduleCodexNativeInventoryCoverage()
-  const attachmentRead = readCodexAttachedSides(scope, directory)
   const completionReadIds = [...targets.keys()].filter(id => {
     const known = codexActivityInventory.get(id)
     return !codexSideParentThreadId(id) && (!known || known.minimalMembership
@@ -12732,7 +12933,10 @@ async function recoverCodexTargetedInventory(targets, scope) {
   const reads = new Map()
   const guards = new Map()
   const proofs = new Map()
+  const spawnProofs = new Map()
   const prefetchedTurns = new Map()
+  const timings = { registryMs: registryAt - startedAt }
+  let firstWriter
   function read(threadId) {
     if (reads.has(threadId)) return reads.get(threadId)
     const parent = codexSideParentThreadId(threadId)
@@ -12743,6 +12947,7 @@ async function recoverCodexTargetedInventory(targets, scope) {
     codexTargetedInventoryFences.set(threadId, fence)
     const memberCurrent = () => current() && codexTargetedInventoryFences.get(threadId) === fence
       && !codexRetiredThreadIds.has(threadId)
+      && (!target?.firstTurnUntil || codexNativeInventorySample?.rows.get(threadId)?.archived !== 1)
       && !codexLocalArchiveRecoverySuppressions.has(threadId)
       && !codexSubagentDiscovery?.codexIsInternalReviewThread?.(threadId)
       && codexSideParentThreadId(threadId) === parent
@@ -12767,10 +12972,38 @@ async function recoverCodexTargetedInventory(targets, scope) {
           return valid
         }
         const observation = {
+          onReceived: receivedAt => {
+            if (targets.size === 1 && observation.statusRequestedAt) timings.turnResponseMs = receivedAt - observation.statusRequestedAt
+            if (target.background || !current() || !companionTaskStateBridge?.isWatching?.()) return
+            const root = parent || threadId
+            const key = parent ? `codex-child:${codexPrivateBranchRef(parent, threadId)}` : codexThreadKey(threadId)
+            noteCodexInventorySample('targeted-response', 'sampled', {
+              segment: 'targeted', segmentIndex: 1, segmentCount: 2, coverage: 'unknown',
+              readCount: 1, totalCount: 1, truncated: false, emittedAt: receivedAt, receivedAt,
+              discoveredAt: target.discoveredAt, enqueuedAt: target.enqueuedAt,
+              queuedAt: target.queuedAt, requestedAt: target.requestedAt,
+              taskRef: companionDiagnosticTaskRef('codex', codexThreadKey(root)),
+              members: [{ memberRef: companionDiagnosticTaskRef('codex', key), root: !parent,
+                statusRequestedAt: observation.statusRequestedAt, statusReceivedAt: receivedAt }]
+            })
+          },
           onSent: requestedAt => {
             if (!current()) return
             target.statusRequestedAt = observation.statusRequestedAt
             recordCodexTargetedInventoryDispatch(threadId, target, requestedAt, registryDrift ? 'registry-drift' : '')
+            if (!hintedFile || parent || targets.size !== 1 || process.platform !== 'darwin'
+              || !(target.firstTurnUntil > requestedAt) || !turnCurrent()
+              || codexSubagentDiscovery?.codexRolloutFilenameThreadId?.(path.basename(hintedFile.candidate)) !== threadId) return
+            firstWriter = codexFirstTurns?.prefetchWriter({
+              id: threadId, hint, proof: hintedFile, requestedAt, deadline: target.firstTurnUntil, timings,
+              valid: turn => {
+                const saved = codexThreadTurnStatusCache.get(threadId)?.turn
+                return guard() && codexThreadTurnStatusDirty.get(threadId) === dirty && liveSequence() === live
+                  && turn?.statusRequestedAt === observation.statusRequestedAt && saved?.id === turn?.id
+                  && saved?.statusReceivedAt === turn?.statusReceivedAt && saved?.status === turn?.status
+                  && !codexSideParentThreadId(threadId) && attached?.verified && !attached.parents.has(threadId)
+              }
+            })
           }
         }
         const result = requestCodexRpc('thread/turns/list', {
@@ -12778,13 +13011,27 @@ async function recoverCodexTargetedInventory(targets, scope) {
         }, CODEX_THREAD_TURN_STATUS_TIMEOUT_MS, turnCurrent, { observation }).catch(() => null)
         prefetchedTurns.set(threadId, { result, observation, current: turnCurrent })
       }
-      const [thread, attachmentSample] = await Promise.all([
+      const [metadata, attachmentSample] = await Promise.all([
         readCodexThreadMembershipRow(threadId, memberCurrent).catch(() => null), attachmentRead
       ])
       if (!attached) attached = attachmentSample
       const indexedParent = attached?.parents.get(threadId)
-      if (!thread || !guard() || thread.ephemeral === true || thread.threadSource === 'guardian_review') return null
-      const proof = codexRolloutProof(thread)
+      if (!metadata || !guard() || metadata.ephemeral === true || metadata.threadSource === 'guardian_review') return null
+      const machine = codexSubagentDiscovery?.isSubAgentThreadSource?.(metadata.threadSource)
+      const thread = machine ? await codexSubagentDiscovery.codexTargetedSpawnMember?.(
+        metadata, directory, guard, spawnProofs) : metadata
+      if (machine && !thread && current()) scheduleCodexNativeInventoryCoverage()
+      const spawnParent = spawnProofs.get(threadId)?.parent
+      if (!thread || !guards.get(threadId)()) return null
+      // Historical children and their already admitted root can both have
+      // compressed rollouts. Never use one to admit a new standalone root.
+      let proof = codexRolloutProof(thread)
+      if (!proof && !hint && ['idle', 'notLoaded'].includes(thread.status?.type) && !thread.status.activeFlags?.length
+        && (spawnParent && thread.parentThreadId === spawnParent || indexedParent && attached.verified
+          || codexActivityInventory.has(threadId) && !codexActivityInventory.get(threadId).minimalMembership
+            && codexVerifiedOfficialThreadIds?.has(threadId))) {
+        proof = codexNativeStatePathsModule?.codexCompressedSideHistoryCandidate(thread)
+      }
       if (!proof && !indexedParent && !thread.attachedToThreadId) return null
       if (hintedFile && (!proof || hintedFile.candidate !== proof.candidate
         || hintedFile.dev !== proof.dev || hintedFile.ino !== proof.ino)) return null
@@ -12845,7 +13092,8 @@ async function recoverCodexTargetedInventory(targets, scope) {
   const validRows = [...rows.values()].filter(row => !topology.isolated.has(row.id)
     && (!directParent(row) || topology.relations.has(row.id)))
   const retainedRoots = codexActivitySourceFingerprint === registry.fingerprint ? codexActivityInventory : undefined
-  const initialProjects = codexInventoryProjectAssignments(validRows, registry, topology.relations, retainedRoots)
+  const unverifiedProjects = new Set()
+  const initialProjects = codexInventoryProjectAssignments(validRows, registry, topology.relations, retainedRoots, unverifiedProjects)
   const { assignments, sideRelations } = initialProjects
   const eligibleRows = validRows.filter(row => assignments.has(row.id)
     && (sideRelations.has(row.id) || !directParent(row)))
@@ -12853,15 +13101,63 @@ async function recoverCodexTargetedInventory(targets, scope) {
   const dirtyIds = new Set(eligibleRows.filter(row => targets.has(row.id)
     || !codexThreadTurnStatusCache.has(row.id)).map(row => row.id))
   const turns = await readCodexThreadTurnStatuses(eligibleRows, dirtyIds, sideRelations, scope, pathCurrent, prefetchedTurns)
+  const turnsAt = Date.now()
+  timings.memberAndTurnMs = turnsAt - registryAt
+  const reportCoverage = (admitted, members) => noteCodexInventorySample('targeted-inventory', 'sampled', {
+    segment: 'targeted', segmentIndex: 0, segmentCount: 2,
+    coverage: admitted === targets.size ? 'complete' : 'partial',
+    readCount: admitted, totalCount: targets.size, truncated: admitted < targets.size,
+    firstReadback: admitted > 0, emittedAt: Date.now(), durationMs: Date.now() - startedAt, members, ...timings
+  })
+  // A file may be created before its first Turn. Release the empty read
+  // before the next armed file wake, even if that wake has not fired yet.
+  // No extra retry and no admission without the second membership check.
+  if (targets.size === 1 && rows.size <= 1 && !turns.latest.size && current()) {
+    const [[id, target]] = targets
+    const hint = target.hint
+    const fileRetry = hint && !target.background && !target.registryRetry
+      && codexWatchedRolloutCandidates.get(id) === hint && hint.wakes < CODEX_WATCHED_ROLLOUT_WAKE_DELAYS_MS.length
+      && codexWatchedRolloutWakeTimer && hint.nextWakeAt >= startedAt
+    if (!codexActivityInventory.has(id) && !codexSideParentThreadId(id)
+      && (!rows.size || rows.has(id) && !directParent(rows.get(id)))
+      && (fileRetry || codexTargetedInventoryPending.has(id))) {
+      void Promise.allSettled([completionRead, desktopUnread])
+      reportCoverage(0, [])
+      return
+    }
+  }
+  const measureCheck = (name, operation) => Promise.resolve(operation).then(value => {
+    timings[name] = Date.now() - turnsAt
+    return value
+  })
+  const coldRows = eligibleRows.filter(row => {
+    const tracker = codexRolloutDecisionTrackers.get(row.id)
+    if (!tracker) return true
+    if (!tracker.retryTargetedWriter || !targets.has(row.id)) return false
+    delete tracker.retryTargetedWriter
+    return tracker.coldWriterRetry
+  })
   const [cold, attachmentCheck, completionReceipts] = await Promise.all([
-    codexProbeColdRolloutActivity(eligibleRows.filter(row => !codexRolloutDecisionTrackers.has(row.id)), turns, sideRelations),
-    attached?.verified ? readCodexAttachedSides(scope, directory) : null,
+    measureCheck('writerWaitMs', codexProbeColdRolloutActivity(coldRows, turns, sideRelations, true,
+      rows.get(firstWriter?.id)?.threadSource === 'user' ? firstWriter : null)),
+    attached?.verified ? measureCheck('attachmentRecheckMs', readCodexAttachedSides(scope, directory)) : null,
     completionRead,
     desktopUnread
   ])
   if (!current()) return
+  const checkedAt = Date.now()
+  timings.probeAndAttachmentMs = checkedAt - turnsAt
   let currentRegistry
   try { currentRegistry = await readCodexNativeRegistry({ refresh: true }) } catch { return registryUnavailable() }
+  timings.projectRecheckMs = Date.now() - checkedAt
+  if (spawnProofs.size && current()) {
+    const check = await codexSubagentDiscovery.codexTargetedSpawnEdges(directory, [...spawnProofs.keys()], current)
+    for (const [id, proof] of spawnProofs) {
+      if (check?.file === proof.file && check.database === proof.database && check.parents.get(id) === proof.parent) continue
+      guards.set(id, () => false)
+      if (current()) scheduleCodexNativeInventoryCoverage()
+    }
+  }
   if (!current()) return
   if (!attachmentCurrent() || attached?.verified && !attachmentCheck?.verified
     && (attachmentCheck?.readSequence || 0) <= attached.readSequence) {
@@ -12871,10 +13167,10 @@ async function recoverCodexTargetedInventory(targets, scope) {
   const changedDuringRead = registry.fingerprint !== currentRegistry.fingerprint
   const baselineChanged = Boolean(codexActivitySourceFingerprint && codexActivitySourceFingerprint !== registry.fingerprint)
   const finalProjects = changedDuringRead || (retainedRoots && baselineChanged)
-    ? codexInventoryProjectAssignments(validRows, currentRegistry, topology.relations) : initialProjects
+    ? codexInventoryProjectAssignments(validRows, currentRegistry, topology.relations, undefined, new Set()) : initialProjects
   const conflicts = registryDrift || changedDuringRead || baselineChanged
     ? codexInventoryThreadTopologyModule.codexTargetedProjectConflicts(validRows, initialProjects, finalProjects, codexActivityInventory)
-    : null
+    : unverifiedProjects
   if (changedDuringRead || (baselineChanged && !registryDrift)) scheduleCodexNativeInventoryCoverage()
   for (const [id, target] of targets) {
     const parent = topology.relations.get(id) || id
@@ -12894,6 +13190,7 @@ async function recoverCodexTargetedInventory(targets, scope) {
     if (conflicts?.has(row.id)) return false
     if (dirty.get(row.id) !== codexThreadTurnStatusDirty.get(row.id)) return false
     const before = proofs.get(row.id)
+    if (before?.logicalPath) return codexSideHistoryRolloutCurrent(before)
     const after = codexRolloutProof(row)
     return before ? after?.candidate === before.candidate && after.ino === before.ino && after.dev === before.dev : !after
   }).map(row => row.id))
@@ -12913,13 +13210,14 @@ async function recoverCodexTargetedInventory(targets, scope) {
     const key = parent ? `codex-child:${codexPrivateBranchRef(parent, row.id)}` : codexThreadKey(row.id)
     return [row.id, companionTaskKernel?.getActivityCheckpoint?.(key)]
   }))
-  const targetedMembership = { parents: new Map(), replacements: new Map() }
+  const targetedMembership = { parents: new Map(), replacements: new Map(), openable: new Set() }
   for (const row of liveRows) {
     if (sideRelations.has(row.id)) continue
     const known = codexActivityInventory.get(row.id)
     // A concurrent live event owns its current Turn. Only missing or
     // still-minimal roots take their initial evidence from this read.
     const turn = turns.latest.get(row.id)
+    if (!known && targets.get(row.id)?.firstTurnUntil && turn?.connectorOnly) continue
     if ((!known || known.minimalMembership) && turn) {
       const [projection] = sanitizeCodexThreads([row], currentRegistry, finalProjects.assignments, turns.latest, unreadIds, turns.unresolvedIds)
       if (!projection) continue
@@ -12934,6 +13232,7 @@ async function recoverCodexTargetedInventory(targets, scope) {
         key: projection.key, actionAlias: projection.actionAlias, displayName: projection.name,
         projectKey: projection.projectKey, projectName: projection.projectName, projectKind: projection.projectKind,
         minimalMembership: false, targetedInventoryProjection: projection, updatedAt: projection.updatedAt,
+        targetedInventoryFingerprint: currentRegistry.fingerprint,
         ...(!retainedLive ? {
           ...projection, ...merged, connectorStatus: projection.status, connectorActiveFlags: projection.activeFlags,
           connectorStatusAuthority: projection.statusAuthority, connectorWaitingSince: projection.waitingSince,
@@ -12974,6 +13273,12 @@ async function recoverCodexTargetedInventory(targets, scope) {
     }
     const root = roots.get(row.id)
     if (!root) continue
+    // Only a stable file and a confirmed, unchanged root can restore open.
+    if (!root.minimalMembership && root.projectKey && root.projectKey === finalProjects.assignments.get(row.id)?.project.key
+      && root.key === codexThreadKey(row.id) && proofs.get(row.id) && !codexRetiredThreadIds.has(row.id)) {
+      if (root.targetedInventoryProjection) root.targetedInventoryFingerprint = currentRegistry.fingerprint
+      targetedMembership.openable.add(root.key)
+    }
     const nativeUnread = unreadIds && codexDesktopShadow?.codexApplyNativeConnectorUnread(root, row.id, unreadIds)
     if (nativeUnread?.applied) codexDesktopBridge?.notePersistedUnread(row.id, nativeUnread.hasUnreadTurn)
     const receipt = completionReceipts?.get(row.id)
@@ -13021,24 +13326,41 @@ async function recoverCodexTargetedInventory(targets, scope) {
     rowsById.set(row.id, row)
   }
   codexObserveThreadMembership(liveRows)
-  codexSyncInventorySideTopology(relations, topology.depths, rowsById, turns, null, 0, attachmentCheck || attached, false, true)
+  codexSyncInventorySideTopology(relations, topology.depths, rowsById, turns, null, 0, attachmentCheck || attached,
+    false, true, !retiredRoots.size && !removedMembers.length)
   const trackedRows = liveRows.filter(row => roots.has(row.id) || relations.has(row.id))
+  const questionRoot = row => codexInventoryThreadTopologyModule?.codexIndependentQuestionRoot?.(row, targetedMembership.openable)
   for (const row of trackedRows) {
-    if (!targets.has(row.id) || !turns.readSucceededIds.has(row.id) || row.threadSource !== 'user') continue
+    if (!targets.has(row.id) || !turns.readSucceededIds.has(row.id)
+      || (row.threadSource !== 'user' && !questionRoot(row))) continue
     const turn = turns.latest.get(row.id)
     if (turn?.id) codexThreadPersistedInputEvidence(row, turn, { targeted: true })
   }
-  if (trackedRows.length) codexSyncRolloutDecisionTrackers(trackedRows, turns, cold, dirty, false, targets)
+  if (trackedRows.length) codexSyncRolloutDecisionTrackers(trackedRows, turns, cold, dirty, false, targets, questionRoot)
+  if (firstWriter) timings.earlyWriterUsed = Boolean(cold?.get(firstWriter.id)?.writerProof
+    && codexRolloutDecisionTrackers.get(firstWriter.id)?.externalOpen)
   if (!codexActivitySourceFingerprint && roots.size) codexActivitySourceFingerprint = currentRegistry.fingerprint
   const verifiedTopology = codexAllSideRelations()
   const unresolved = attachmentCheck?.verified && codexSubagentDiscovery?.codexInventorySideCoverage?.(
     codexNativeInventorySample, new Set(roots.keys()), verifiedTopology, verifiedTopology)
   const missingRoots = unresolved && new Set(unresolved.values())
+  // The native index may arrive after a targeted root. Retry its missing
+  // machine children once per root Turn, never recursively from a child.
+  const pendingSpawnRoots = new Set()
+  for (const [id, parent] of unresolved || []) {
+    const root = roots.get(parent)
+    if (!targets.has(parent) || !root?.lastTurnId || root.spawnRecoveryTurn === root.lastTurnId
+      || targets.has(id) || !codexNativeInventorySample?.rows.get(id)?.spawnParent) continue
+    if (queueCodexTargetedInventoryRead(id, undefined, Date.now(), true)) pendingSpawnRoots.add(root)
+  }
+  for (const root of pendingSpawnRoots) root.spawnRecoveryTurn = root.lastTurnId
   const relationCoverage = missingRoots && new Map([...roots].filter(([id]) =>
     codexVerifiedOfficialThreadIds?.has(id) && !codexRetiredThreadIds.has(id)).map(([id, root]) => [root.key, !missingRoots.has(id)]))
+  const publishStartedAt = Date.now()
   if (roots.size) emitCodexActivityDelta([...roots.values()], false, 'urgent', [...retiredRoots], {
     removedMemberKeys: removedMembers, allowWithoutFingerprint: true, forcePrivateEvidence: true, targetedMembership, relationCoverage
   })
+  timings.publishMs = Date.now() - publishStartedAt
   const published = companionTaskKernel?.getPackage?.()
   const publishedMembers = companionTaskKernel?.getCodexDiagnosticMembers?.(published)
   for (const [id, root] of roots) {
@@ -13100,8 +13422,16 @@ async function recoverCodexTargetedInventory(targets, scope) {
       scheduleCodexNativeInventoryCoverage()
       continue
     }
+    // An empty connector placeholder or a checkpoint for an older Turn
+    // must not disarm the first-write watcher.
+    if (targets.get(row.id)?.firstTurnUntil && (!turnKey || !member || !turns.readSucceededIds.has(row.id)
+      || checkpoint.causalKey !== turnKey || checkpoint.causalDomain !== scope.domain)) {
+      scheduleCodexNativeInventoryCoverage()
+      continue
+    }
     if (!turns.unresolvedIds.has(row.id)) admittedTargetCount += 1
-    if (codexWatchedRolloutCandidates.get(row.id) === targets.get(row.id)?.hint) codexWatchedRolloutCandidates.delete(row.id)
+    if (!codexRolloutDecisionTrackers.get(row.id)?.retryTargetedWriter
+      && codexWatchedRolloutCandidates.get(row.id) === targets.get(row.id)?.hint) codexWatchedRolloutCandidates.delete(row.id)
     if (turns.unresolvedIds.has(row.id)) scheduleCodexNativeInventoryCoverage()
     else if (codexThreadTurnStatusDirty.get(row.id) === dirty.get(row.id)) codexThreadTurnStatusDirty.delete(row.id)
     if (!codexThreadGoalCache.has(row.id) && codexThreadGoalRpcAvailable !== false) {
@@ -13110,12 +13440,7 @@ async function recoverCodexTargetedInventory(targets, scope) {
   }
   if ([...targets.keys()].some(id => !roots.has(id) && !relations.has(id)
     && !codexWatchedRolloutCandidates.has(id))) scheduleCodexNativeInventoryCoverage()
-  noteCodexInventorySample('targeted-inventory', 'sampled', {
-    segment: 'targeted', segmentIndex: 0, segmentCount: 2,
-    coverage: admittedTargetCount === targets.size ? 'complete' : 'partial',
-    readCount: admittedTargetCount, totalCount: targets.size, truncated: admittedTargetCount < targets.size,
-    firstReadback: admittedTargetCount > 0, emittedAt: Date.now(), durationMs: Date.now() - startedAt, members: nativeSamples
-  })
+  reportCoverage(admittedTargetCount, nativeSamples)
 }
 
 async function recoverCodexThreadsMissingFromInventory(rows, candidateThreadIds, archivedThreadIds, sideParents, scope, attachedParents = new Map(), watchedRollouts = new Map()) {
@@ -13215,9 +13540,15 @@ function codexSideHistoryRolloutCurrent(rollout) {
     && after.stat.dev === rollout.stat.dev && after.stat.size === rollout.stat.size && after.stat.mtimeMs === rollout.stat.mtimeMs
 }
 
-async function codexReadCompressedSideHistory(rollout) {
+async function codexReadCompressedSideHistory(rollout, threadId) {
   const maximumBytes = CODEX_ROLLOUT_PENDING_INPUT_TAIL_BYTES
   if (rollout.stat.size > maximumBytes) return ''
+  const verified = text => {
+    if (!text || !codexSideHistoryRolloutCurrent(rollout)) return ''
+    const end = text.indexOf('\n')
+    const header = JSON.parse(end < 0 ? text : text.slice(0, end))
+    return header.type === 'session_meta' && header.payload?.id === threadId ? text : ''
+  }
   try {
     const zlib = require('node:zlib')
     if (typeof zlib.zstdDecompress === 'function') {
@@ -13233,21 +13564,21 @@ async function codexReadCompressedSideHistory(rollout) {
         await file.close()
       }
       const params = { [zlib.constants.ZSTD_d_windowLogMax]: Math.log2(maximumBytes) }
-      return await new Promise(resolve => zlib.zstdDecompress(buffer, { maxOutputLength: maximumBytes, params },
-        (error, output) => resolve(error ? '' : output.toString('utf8'))))
+      return verified(await new Promise(resolve => zlib.zstdDecompress(buffer, { maxOutputLength: maximumBytes, params },
+        (error, output) => resolve(error ? '' : output.toString('utf8')))))
     }
     if (process.platform !== 'darwin' || typeof execFile !== 'function') return ''
     const command = ['/usr/bin/zstd', '/opt/homebrew/bin/zstd', '/usr/local/bin/zstd'].find(candidate => fs.existsSync(candidate))
     if (!command) return ''
-    return await new Promise(resolve => execFile(command, ['-d', '-c', '-q', '-M8MB', '--', rollout.candidate], {
+    return verified(await new Promise(resolve => execFile(command, ['-d', '-c', '-q', '-M8MB', '--', rollout.candidate], {
       encoding: 'utf8', maxBuffer: maximumBytes, timeout: CODEX_THREAD_TURN_STATUS_TIMEOUT_MS, windowsHide: true
-    }, (error, output) => resolve(error ? '' : output)))
+    }, (error, output) => resolve(error ? '' : output))))
   } catch {
     return ''
   }
 }
 
-async function codexRememberEmptySideHistory(thread, parentThreadId, page, scope, rollout, tail, isCurrent) {
+async function codexRememberEmptySideHistory(thread, parentThreadId, page, scope, rollout, tail, isCurrent, proofs) {
   // A complete empty page can describe a registered Side before its first Turn.
   // Keep it in the Turn cache so new Turn evidence replaces it at this boundary.
   if (!codexDesktopActivityResolution?.codexDesktopUnloadedSideMetadata(thread, thread.id, parentThreadId, thread.attachedToThreadId)
@@ -13257,37 +13588,34 @@ async function codexRememberEmptySideHistory(thread, parentThreadId, page, scope
   const evidence = rollout || codexThreadRolloutCandidate(thread)
   if (!evidence && typeof thread.path === 'string' && thread.path) return false
   if (evidence) {
-    const text = evidence.logicalPath ? await codexReadCompressedSideHistory(evidence)
-      : tail ?? codexReadRolloutTail(evidence.candidate, evidence.stat, CODEX_ROLLOUT_PENDING_INPUT_TAIL_BYTES)
+    const text = tail ?? (evidence.logicalPath ? await codexReadCompressedSideHistory(evidence, thread.id)
+      : codexReadRolloutTail(evidence.candidate, evidence.stat, CODEX_ROLLOUT_PENDING_INPUT_TAIL_BYTES))
     if (!text || !codexSideHistoryRolloutCurrent(evidence) || codexRolloutRuntimeStateText(text).edge !== 'none'
       || codexRolloutPendingUserInputStateText(text).pending
       || codexRolloutPendingPlanStateText(text).planReady) return false
-    if (evidence.logicalPath) {
-      try {
-        const header = JSON.parse(text.slice(0, text.indexOf('\n')))
-        if (header.type !== 'session_meta' || header.payload?.id !== thread.id) return false
-      } catch {
-        return false
-      }
-    }
   }
   if (isCurrent?.() === false || !codexSideHistoryScopeCurrent(scope) || scope.dirty !== codexThreadTurnStatusDirty.get(thread.id)
     || codexThreadTurnStatusCache.get(thread.id)?.turn) return false
   // The query scope protects admission. Accepted history stays tied to the
   // source session, relation and rollout even when the Desktop stream drops.
-  codexThreadTurnStatusCache.set(thread.id, { nonConversation: true,
-    emptySideHistory: { generation: scope.generation, parentThreadId, rollout: evidence } })
+  const emptySideHistory = { generation: scope.generation, parentThreadId, rollout: evidence }
+  codexThreadTurnStatusCache.set(thread.id, { nonConversation: true, emptySideHistory })
+  proofs?.set(thread.id, emptySideHistory)
   return true
 }
 
-function codexRecoverAttachedSideInterruption(thread, proof, observation) {
-  if (!thread.attachedToThreadId || !proof || !codexSameRolloutProof(proof, codexRolloutProof(thread))) return null
-  const text = codexReadRolloutTail(proof.candidate, proof, CODEX_ROLLOUT_PENDING_INPUT_TAIL_BYTES)
+function codexRecoverAttachedSideInterruption(thread, proof, observation, compressedText) {
+  if (!thread.attachedToThreadId || !proof) return null
+  const current = () => proof.logicalPath ? codexSideHistoryRolloutCurrent(proof)
+    : codexSameRolloutProof(proof, codexRolloutProof(thread))
+  if (!current()) return null
+  const text = proof.logicalPath ? compressedText : codexReadRolloutTail(proof.candidate, proof, CODEX_ROLLOUT_PENDING_INPUT_TAIL_BYTES)
+  if (!text || codexRolloutPendingPlanStateText(text).planReady) return null
   const runtime = codexRolloutRuntimeStateText(text)
   const turn = codexDesktopActivityResolution?.codexDesktopUnloadedSideTerminal(null, runtime)
   if (turn?.status !== 'interrupted' || !turn.interruptedAt
     || codexRolloutPendingUserInputStateText(text, undefined, turn.id).pending
-    || !codexSameRolloutProof(proof, codexRolloutProof(thread))) return null
+    || !current()) return null
   return { ...turn, turnStartedAtPrecisionMs: runtime.turnStartedAtPrecisionMs,
     terminalAtPrecisionMs: runtime.terminalAtPrecisionMs, statusRequestedAt: observation.statusRequestedAt,
     statusReceivedAt: observation.statusReceivedAt }
@@ -13298,7 +13626,9 @@ async function readCodexThreadTurnStatuses(rows, dirtyThreadIds = new Set(), sid
   const candidates = rows.map(codexRecord)
   const latest = new Map()
   const nonConversationIds = new Set()
+  const emptySideProofs = new Map()
   const readSucceededIds = new Set()
+  const reusedIds = new Set()
   const unresolvedIds = new Set()
   const queue = []
   let unavailableError = null
@@ -13318,7 +13648,10 @@ async function readCodexThreadTurnStatuses(rows, dirtyThreadIds = new Set(), sid
       continue
     }
     if (cached.nonConversation === true) nonConversationIds.add(thread.id)
-    else if (cached.turn) latest.set(thread.id, { ...cached.turn })
+    else if (cached.turn) {
+      latest.set(thread.id, { ...cached.turn })
+      reusedIds.add(thread.id)
+    }
     else queue.push(thread)
   }
 
@@ -13351,11 +13684,17 @@ async function readCodexThreadTurnStatuses(rows, dirtyThreadIds = new Set(), sid
       && codexSubagentDiscovery?.codexIsInternalReviewThread?.(thread.id) !== true
     let pageSource
     let observation = {}
+    let warmPage = null
     try {
-      const prefetched = prefetchedTurns.get(thread.id)
-      if (prefetched?.current()) {
+      let prefetched = prefetchedTurns.get(thread.id)
+      if (prefetched?.proof && (parentThreadId || liveParent || startedCache || startedDirty
+        || !codexSameRolloutProof(prefetched.proof, startedProof))) prefetched = null
+      // A malformed or superseded page must not consume both attempts.
+      if (prefetched && !prefetched.consumed && prefetched.current()) {
+        prefetched.consumed = true
         const page = await prefetched.result
         if (prefetched.current() && Array.isArray(page?.data)) {
+          if (prefetched.proof) warmPage = prefetched
           pageSource = page
           observation = prefetched.observation
         }
@@ -13372,11 +13711,19 @@ async function readCodexThreadTurnStatuses(rows, dirtyThreadIds = new Set(), sid
     }
     let observedProof = codexRolloutProof(thread)
     if (!beforeWriteCurrent() || !rolloutCurrent(observedProof)) return false
+    if (warmPage) {
+      if (!warmPage.current() || !codexSameRolloutProof(warmPage.proof, observedProof)) return false
+      warmPage.used()
+    }
     if (pageSource.data.length === 0) {
       if (!codexInventoryTurnFieldsModule?.codexExactEmptyTurnPage(pageSource)) return false
       const reuseProof = codexSameRolloutProof(observedProof, startedProof) ? observedProof : null
       const previousTurn = startedCache?.turn
-      const recovered = verifyEmptySide ? codexRecoverAttachedSideInterruption(thread, reuseProof, observation) : null
+      // An empty native page may still have a timed abort in a compacted Side.
+      const compressedText = compressedHistory ? await codexReadCompressedSideHistory(compressedHistory, thread.id) : undefined
+      if (compressedHistory && (!compressedText || !beforeWriteCurrent() || !codexSideHistoryScopeCurrent(historyScope))) return false
+      const recovered = verifyEmptySide ? codexRecoverAttachedSideInterruption(thread, reuseProof || compressedHistory,
+        observation, compressedText) : null
       if (!beforeWriteCurrent()) return false
       if (recovered) {
         const order = codexInventoryTurnFieldsModule.compareInventoryTurns(previousTurn, recovered)
@@ -13401,7 +13748,7 @@ async function readCodexThreadTurnStatuses(rows, dirtyThreadIds = new Set(), sid
       }
       if (verifyEmptySide) {
         if (!await codexRememberEmptySideHistory(thread, parentThreadId, pageSource, historyScope,
-          compressedHistory, undefined, beforeWriteCurrent)) return false
+          compressedHistory, compressedText, beforeWriteCurrent, emptySideProofs)) return false
       } else {
         codexStoreTurnCache(thread, { nonConversation: true }, parentThreadId, reuseProof, scope)
       }
@@ -13478,12 +13825,19 @@ async function readCodexThreadTurnStatuses(rows, dirtyThreadIds = new Set(), sid
   }
 
   const readQueue = [...queue.filter(thread => thread.attachedToThreadId), ...queue.filter(thread => !thread.attachedToThreadId)]
+  let nextRead = 0
+  let slice = Date.now()
   const workers = Array.from(
     { length: Math.min(CODEX_THREAD_TURN_STATUS_CONCURRENCY, queue.length) },
     async () => {
       for (;;) {
         if (unavailableError || !codexSnapshotScopeCurrent(scope)) return
-        const thread = readQueue.shift()
+        if (queue.length > 64 && Date.now() - slice >= CODEX_INVENTORY_PROJECTION_SLICE_MS) {
+          slice = Date.now()
+          await new Promise(resolve => setImmediate(resolve))
+          if (unavailableError || !codexSnapshotScopeCurrent(scope)) return
+        }
+        const thread = readQueue[nextRead++]
         if (!thread) return
         if (await readOne(thread)) continue
         if (unavailableError || !codexSnapshotScopeCurrent(scope)) return
@@ -13497,12 +13851,19 @@ async function readCodexThreadTurnStatuses(rows, dirtyThreadIds = new Set(), sid
   )
   await Promise.all(workers)
   if (unavailableError) throw unavailableError
-  return { latest, nonConversationIds, readSucceededIds, unresolvedIds }
+  return { latest, nonConversationIds, emptySideProofs, readSucceededIds, reusedIds, unresolvedIds }
 }
 
 function sanitizeCodexThreads(rows, registry, assignments, turnStatuses = new Map(), unreadIds = null, unresolvedIds = new Set()) {
   const now = Date.now()
   const threads = []
+  // Index aliases only for this synchronous projection. Single-target reads
+  // keep their direct lookup and all alias checks still run in codexThreadAlias.
+  const aliases = rows.length > 1 ? new Map() : null
+  if (aliases) for (const [alias, entry] of codexThreadActions) {
+    if (entry.expiresAt <= now) codexThreadActions.delete(alias)
+    else if (!aliases.has(entry.threadId)) aliases.set(entry.threadId, [alias, entry])
+  }
   for (const row of rows) {
     const thread = codexRecord(row)
     const native = assignments.get(thread.id)
@@ -13533,7 +13894,7 @@ function sanitizeCodexThreads(rows, registry, assignments, turnStatuses = new Ma
       sourceFingerprint: registry.fingerprint,
       cwd: codexNormalizeNativeRoot(thread.cwd),
       ...(thread.codexhostExternal === true ? { codexhostExternal: true } : {})
-    })
+    }, aliases)
     threads.push({
       key: action.key,
       actionAlias: action.alias,
@@ -13647,6 +14008,9 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
     const archiveRevision = codexInventoryArchiveRevision
     const archiveChanged = () => {
       if (archiveRevision === codexInventoryArchiveRevision) return false
+      runtimeDiagnostics.record({ level: 'info', scope: 'task-recovery', event: 'codex-inventory-guard',
+        provider: 'codex', outcome: attempt === 0 ? 'retrying' : 'discarded', durationMs: Date.now() - startedAt,
+        details: { attempt: attempt + 1, archiveChanged: true } })
       noteCodexInventorySample('archive-membership-changed', attempt === 0 ? 'retrying' : 'discarded')
       if (attempt === 0) return true
       scheduleCodexNativeInventoryCoverage()
@@ -13655,11 +14019,14 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
     const registry = await readCodexNativeRegistry({ refresh: true })
     checkScope()
     const attachedDirectory = codexStateSqliteDirectory()
-    if (typeof readCodexNativeInventoryIndex === 'function'
-      && (codexNativeInventoryPrimed !== scope.session || !codexNativeInventorySample?.complete)) {
+    const indexObservation = {}
+    const warmIndex = () => {
+      if (typeof readCodexNativeInventoryIndex !== 'function') return
       const nativeScope = { ...scope, listVersion: null }
       const previousNativeIndex = codexNativeInventorySample
-      void readCodexNativeInventoryIndex(nativeScope, attachedDirectory)?.then(sample => {
+      return readCodexNativeInventoryIndex(nativeScope, attachedDirectory, {
+        joinPending: true, observation: indexObservation, previous: previousNativeIndex
+      })?.then(sample => {
         if (!sample?.complete || !codexSnapshotScopeCurrent(nativeScope)
           || attachedDirectory !== codexStateSqliteDirectory() || codexNativeInventorySample !== previousNativeIndex) return
         codexNativeInventorySample = sample
@@ -13667,8 +14034,10 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
         if (codexInventoryListVersion === codexThreadListVersion) {
           emitCodexActivityDelta([], true, 'urgent')
         }
-      }).catch(() => undefined)
+      }).catch(() => { indexObservation.issue = 'read-error' })
     }
+    const indexWarmup = codexNativeInventoryPrimed !== scope.session || !codexNativeInventorySample?.complete
+      ? warmIndex() : null
     const reusedRoster = retryRoster?.archiveRevision === archiveRevision ? retryRoster
       : (attempt === 0 && roster?.archiveRevision === archiveRevision && codexSnapshotScopeCurrent(roster.scope)
       && roster.scope.listVersion === scope.listVersion && roster)
@@ -13687,8 +14056,27 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
     codexPinObserver?.observeProtocol(listedRows)
     const listedAt = Date.now()
     const relationRevision = codexInventoryRelationRevision
-    const attached = await readCodexAttachedSides(scope, attachedDirectory)
+    const additions = new Map()
+    if (codexVerifiedInventoryInFlight?.scope === scope) codexVerifiedInventoryInFlight.additions = additions
+    let attached = await readCodexAttachedSides(scope, attachedDirectory)
     checkScope()
+    // A late read may have returned a cache snapshot without a verification
+    // flag. Reacquire before deriving any topology, never promote that cache.
+    const attachmentRetried = Boolean(codexSubagentDiscovery && !attached?.verified)
+    if (attachmentRetried) {
+      attached = await readCodexAttachedSides(scope, attachedDirectory)
+      checkScope()
+      if (archiveChanged()) continue
+    }
+    // The roster may be reused immediately. Don't race a missing index against
+    // discovery and then count memberships using a different, later sample.
+    const indexNeededAt = Date.now()
+    if (!codexNativeInventorySample?.complete) {
+      await (indexWarmup || warmIndex())
+      checkScope()
+      if (archiveChanged()) continue
+    }
+    const indexWaitMs = Date.now() - indexNeededAt
     const nativeIndex = codexNativeInventorySample
     const watchedRollouts = new Map()
     for (const [threadId, hint] of codexWatchedRolloutCandidates) {
@@ -13707,11 +14095,13 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
     const retainedSides = codexSubagentDiscovery?.codexInventorySideCoverage
       ? codexAllSideRelations() : null
     const nativeRelated = retainedSides && codexSubagentDiscovery.codexInventorySideCoverage(
-      nativeIndex, listedThreadIds, new Map(), retainedSides)
+      nativeIndex, listedThreadIds, new Map(), retainedSides, listedAt)
     const heldRoots = codexDesktopBridge?.shadows?.size ? codexInventoryThreadTopologyModule?.codexRecoverableDesktopRoots?.(codexDesktopBridge.shadows,
       codexActivityInventory, listedThreadIds, listedAt - CODEX_MISSING_ACTIVITY_MAPPING_RETENTION_MS,
       shadow => codexDesktopShadowActivity(shadow)?.status === 'active') || [] : []
-    const recoveryIds = new Set([...heldRoots, ...watchedRollouts.keys(), ...dirtySnapshot.keys(), ...missingSides.keys(), ...attachedParents.keys()])
+    const unlistedRoots = codexInventoryThreadTopologyModule?.codexUnlistedRootIds?.(
+      codexActivityInventory, listedThreadIds, nativeIndex, attached, codexRetiredThreadIds) || new Set()
+    const recoveryIds = new Set([...heldRoots, ...unlistedRoots, ...watchedRollouts.keys(), ...dirtySnapshot.keys(), ...missingSides.keys(), ...attachedParents.keys()])
     const hasMissingRecoveryThread = [...heldRoots, ...watchedRollouts.keys(), ...dirtySnapshot.keys()]
       .some((threadId) => validCodexThreadId(threadId) && !listedThreadIds.has(threadId) && !nativeIndex?.rows.has(threadId))
     const hasArchiveToVerify = [...codexRetiredThreadIds].some(([threadId, reason]) =>
@@ -13740,6 +14130,15 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
       const thread = cachedList && ['active', 'idle'].includes(row.status?.type)
         ? { ...row, status: { type: 'notLoaded' } } : row
       const parent = attachedParents.get(thread.id)
+      // Some list pages omit the source that thread/read supplies. A current
+      // native user row can qualify the same root, never a spawn or attachment.
+      if (thread.threadSource == null && !parent && nativeIndex?.complete) {
+        const row = nativeIndex.rows.get(thread.id)
+        if (row?.kind === 'user' && row.archived === 0 && !row.spawnParent && !row.attachedParent
+          && !thread.parentThreadId && !thread.forkedFromId && !thread.attachedToThreadId) {
+          return { ...thread, threadSource: 'user' }
+        }
+      }
       return parent && thread.threadSource === 'user' && thread.attachedToThreadId === undefined
         ? { ...thread, attachedToThreadId: parent } : thread
     })
@@ -13765,13 +14164,16 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
     // A lane that failed to load contributes zero rows and looks exactly like
     // one with no extra processes; say so instead of disappearing silently.
     if (!codexhostDiscovery) runtimeDiagnostics.record({ level: 'error', scope: 'task-recovery', event: 'codexhost-discovery', outcome: 'unloaded', provider: 'codex', count: 0, details: {} })
-    const [subagentRows, codexhost] = await Promise.all([
+    const spawnScan = { held: new Set(previousSideIds) }
+    recoveredRows = codexSubagentDiscovery?.codexPartitionSpawnRows?.(recoveredRows, nativeIndex, spawnScan.held) || recoveredRows
+    const discover = async () => Promise.all([
       codexSubagentDiscovery?.codexDiscoverSubagentThreadRows({
+        proof: spawnScan,
         root: codexInventoryMembershipRoots()[0] || '',
         rows: recoveredRows,
         directory: attachedDirectory,
         archivedThreadIds,
-        knownSideIds: new Set([...previousSideIds, ...[...(nativeRelated?.keys() || [])]
+        knownSideIds: new Set([...spawnScan.held, ...[...(nativeRelated?.keys() || [])]
           .filter(id => nativeIndex.rows.get(id)?.spawnParent)]),
         isCurrent: () => codexSnapshotScopeCurrent(scope) && attachedDirectory === codexStateSqliteDirectory()
       }) || [],
@@ -13783,6 +14185,30 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
           threadKey: codexThreadKey
       }) || { rows: [], turns: new Map() }
     ])
+    const warmUnverified = new Set()
+    const warmScope = { ...scope, archiveRevision }
+    const warmCurrent = () => codexSnapshotScopeCurrent(warmScope) && attachedDirectory === codexStateSqliteDirectory()
+    const warm = coldInventory && nativeListComplete && nativeIndex?.complete && attached?.verified && archivedRows
+      ? codexSubagentDiscovery?.codexOverlapInventoryRoots?.({
+        rows: recoveredRows, listed: listedThreadIds, archived: archivedThreadIds, attached, index: nativeIndex,
+        limit: CODEX_THREAD_TURN_STATUS_CONCURRENCY, isCurrent: warmCurrent,
+        eligible: row => !missingSides.has(row.id) && !previousSideIds.has(row.id)
+          && codexThreadNativeProject(row, registry, { unverifiedProjects: warmUnverified }),
+        snapshot: row => {
+          const id = row.id
+          const sequence = () => codexDesktopBridge?.parentLiveEvidenceSequence?.(id, id) || 0
+          const live = sequence()
+          const current = () => warmCurrent() && sequence() === live && !codexSideParentThreadId(id)
+            && !codexRetiredThreadIds.has(id) && !codexThreadTurnStatusDirty.has(id)
+            && !codexThreadTurnStatusCache.has(id) && !codexSubagentDiscovery.codexIsInternalReviewThread(id)
+          return current() ? { proof: codexRolloutProof(row), current } : null
+        },
+        readTurn: (threadId, observation, current) => requestCodexRpc('thread/turns/list',
+          { threadId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded' },
+          CODEX_THREAD_TURN_STATUS_TIMEOUT_MS, current, { observation }),
+        readGoal: (id, onRead) => refreshCodexThreadGoal(id, { inventoryScope: warmScope, parentThreadId: '', onRead })
+      }) : null
+    const [subagentRows, codexhost] = await discover().finally(() => warm?.close())
     checkScope()
     const discoveredAt = Date.now()
     const codexhostRemovedKeys = (codexhostDiscovery?.codexhostTakeRemovedThreadIds?.() || []).map((threadId) => codexArchivedActivityKey(threadId)).filter(Boolean)
@@ -13801,7 +14227,7 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
         restoredAttachedIds.add(childId)
       }
     }
-    const memberRows = rows.filter((thread) => (codexRetiredThreadIds.get(thread.id) === 'archive-inventory-confirmed'
+    let memberRows = rows.filter((thread) => (codexRetiredThreadIds.get(thread.id) === 'archive-inventory-confirmed'
       ? !archivedThreadIds.has(thread.id) && (listedThreadIds.has(thread.id) || restoredAttachedIds.has(thread.id))
       : !codexRetiredThreadIds.has(thread.id))
       && codexSubagentDiscovery?.codexIsInternalReviewThread?.(thread.id) !== true
@@ -13810,7 +14236,25 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
       && (attachedParents.has(thread.id) || !missingSides.has(thread.id)
         || topology.relations.get(thread.id) === missingSides.get(thread.id)))
     const retainedRoots = codexActivitySourceFingerprint === registry.fingerprint ? codexActivityInventory : undefined
-    const { assignments, sideRelations } = codexInventoryProjectAssignments(memberRows, registry, topology.relations, retainedRoots)
+    const unverifiedProjects = new Set()
+    const assignProjects = () => codexInventoryProjectAssignments(memberRows, registry, topology.relations, retainedRoots, unverifiedProjects)
+    let projects = assignProjects()
+    const ambiguousRoots = unverifiedProjects.size && !nativeIndex?.complete && attached?.verified
+      ? memberRows.filter(row => unverifiedProjects.has(row.id) && listedThreadIds.has(row.id)
+        && !topology.relations.has(row.id) && !topology.isolated.has(row.id) && !attached.parents.has(row.id)
+        && !row.attachmentReadFailed && row.threadSource == null) : []
+    const proofBatch = codexSubagentDiscovery?.codexProjectRootBatch?.(ambiguousRoots) || []
+    const proveRoots = () => codexSubagentDiscovery?.codexReadProjectRootProof?.(attachedDirectory, proofBatch,
+      () => codexSnapshotScopeCurrent(scope) && attachedDirectory === codexStateSqliteDirectory())
+    const rootProof = proofBatch.length ? await proveRoots() : null
+    if (rootProof?.confirmed?.size) {
+      checkScope()
+      if (archiveChanged()) continue
+      memberRows = memberRows.map(row => rootProof.confirmed.has(row.id) ? { ...row, threadSource: 'user' } : row)
+      unverifiedProjects.clear()
+      projects = assignProjects()
+    }
+    const { assignments, sideRelations } = projects
     const eligibleRows = memberRows.filter((thread) => assignments.has(thread.id))
     const publicRows = eligibleRows.filter((thread) => !sideRelations.has(thread.id))
     const eligibleRowById = new Map(eligibleRows.map((thread) => [thread.id, codexRecord(thread)]))
@@ -13830,13 +14274,14 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
       stages.goalStopped = stats.goalStopped === true
     })
     const turnStarted = Date.now()
-    const turnAndAdmission = readCodexThreadTurnStatuses(officialEligibleRows, new Set(dirtySnapshot.keys()), sideRelations, scope)
+    const turnAndAdmission = readCodexThreadTurnStatuses(officialEligibleRows, new Set(dirtySnapshot.keys()),
+      sideRelations, scope, undefined, warm?.turns)
       .then(async (turns) => {
         stages.turnMs = Date.now() - turnStarted
         stages.turnCount = turns.readSucceededIds.size
         for (const [threadId, turn] of codexhost.turns) turns.latest.set(threadId, turn)
         checkScope()
-        await codexChatgptProjectIndex?.admitIntoScan({ rows: memberRows, assignments, publicRows, turns })
+        await codexChatgptProjectIndex?.admitIntoScan({ rows: memberRows, assignments, publicRows, turns, unverifiedProjects })
         checkScope()
         const coldStarted = Date.now()
         const coldRows = coldInventory ? officialEligibleRows
@@ -13852,8 +14297,13 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
     const [admitted] = await Promise.all([turnAndAdmission, goalWork])
     const { turns, coldRollouts } = admitted
     const decisionStartedAt = Date.now()
+    const sliced = inventoryWork?.enabled
+    const commitDecisions = sliced ? await inventoryWork.warm(eligibleRows, turns.latest, id => {
+      const known = codexActivityInventory.get(id)
+      return dirtySnapshot.has(id) || known?.activeFlags?.length || known?.hasUnreadTurn || known?.nativePinned
+    }, () => { checkScope(); return archiveRevision === codexInventoryArchiveRevision }) : null
     let sliceStartedAt = decisionStartedAt
-    for (const thread of publicRows) {
+    if (!sliced) for (const thread of publicRows) {
       if (Date.now() - sliceStartedAt >= CODEX_INVENTORY_PROJECTION_SLICE_MS) {
         await new Promise(resolve => setImmediate(resolve))
         checkScope()
@@ -13862,7 +14312,8 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
       }
       const turn = turns.latest.get(thread.id)
       if (!turn) continue
-      if (thread.status?.type !== 'active' && turn.status !== 'completed') codexThreadPersistedInputEvidence(thread, turn)
+      // The plan reader also verifies pending input, sharing the same tail
+      // when it covers the Turn and extending it when it does not.
       codexThreadPersistedPlanLifecycle(thread, turn)
     }
     const decisionMs = Date.now() - decisionStartedAt
@@ -13872,17 +14323,62 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
       () => codexSnapshotScopeCurrent(scope) && unreadCurrent())
     const unreadState = await unreadRead
     checkScope()
+    if (typeof codexFirstTurns !== 'undefined' && codexFirstTurns) {
+      await codexFirstTurns.beforeBulkWork()
+      checkScope()
+    }
     const evidenceAt = Date.now()
-    const endingRegistry = await readCodexNativeRegistry({ refresh: true })
+    const [endingRegistry, spawnCurrent, finalProof] = await Promise.all([
+      readCodexNativeRegistry({ refresh: true }),
+      codexSubagentDiscovery?.codexSpawnScanCurrent?.(spawnScan, () => codexSnapshotScopeCurrent(scope)),
+      rootProof?.confirmed?.size ? proveRoots() : null,
+      nativeIndex?.complete && !codexNativeInventorySample?.complete ? warmIndex() : null
+    ])
     checkScope()
     const latestAttached = codexSubagentDiscovery?.codexCurrentAttachedSides?.(attachedDirectory) || attached
-    const sourceChanged = attachedDirectory !== codexStateSqliteDirectory() || endingRegistry.fingerprint !== registry.fingerprint
     if (archiveChanged()) continue
-    const sideRelationChanged = relationRevision !== codexInventoryRelationRevision
-      || (latestAttached?.topologyRevision || 0) !== (attached?.topologyRevision || 0)
-      || [...missingSides].some(([threadId, parentId]) => sideRelations.has(threadId) && !attachedParents.has(threadId)
-        && codexSideParentThreadId(threadId) !== parentId)
+    const endingIndex = codexNativeInventorySample
+    if (!codexInventoryThreadTopologyModule?.codexInventoryGuard) {
+      throw codexError('protocol-error', 'Codex inventory topology guard unavailable')
+    }
+    const guard = { ...codexInventoryThreadTopologyModule.codexInventoryGuard({
+      index: nativeIndex, current: endingIndex, listed: listedThreadIds, retained: retainedSides, asOf: listedAt, rootProof, finalProof,
+      registryChanged: endingRegistry.fingerprint !== registry.fingerprint,
+      directoryChanged: attachedDirectory !== codexStateSqliteDirectory(),
+      from: relationRevision, to: codexInventoryRelationRevision, additions, relations: sideRelations,
+      rows: eligibleRowById, liveRelations: codexInventorySideRelations,
+      evidence: additions.size ? codexInventorySideBranchEvidence : null,
+      turns, attached, latestAttached, spawnScan, spawnCurrent,
+      emptyCurrent: ({ id, root, emptyProof }, proof, prior) => {
+        const cached = codexThreadTurnStatusCache.get(id)?.emptySideHistory
+        const shadow = codexDesktopBridge?.sideShadows?.get(id)
+        const goal = codexPrivateThreadGoalEvidence(id)
+        // Both reads independently observed an exact empty native page. A
+        // newer Turn, live request, terminal, file change or goal vetoes it.
+        return proof && proof !== emptyProof && (cached === proof || cached === emptyProof)
+          && [proof, emptyProof].every(item => item.parentThreadId === root && codexSideHistoryScopeCurrent(item)
+            && (!item.rollout || codexSideHistoryRolloutCurrent(item.rollout)))
+          && proof.rollout?.candidate === emptyProof.rollout?.candidate
+          && !codexThreadTurnStatusDirty.has(id) && !codexRetiredThreadIds.has(id)
+          && codexSubagentDiscovery.codexGetThreadSourceIdentity(id) === 'human'
+          && !codexAppServerSideActivity(root, id) && !codexReadPrivateBranchTerminal(root, id)
+          && !prior.planReady && !prior.turnId && !prior.lastTurnStatus && !prior.activeFlags?.length
+          && ['idle', 'notLoaded'].includes(prior.status) && goal.goalFreshness === 'fresh' && goal.goalStatus === 'none'
+          && !shadow?.liveTurnRunning && !shadow?.currentCanonicalTurn?.turnRef && !shadow?.requests?.length
+          && !shadow?.nativeTurnSubmissions?.some(value => value !== true)
+      },
+      missingParentChanged: [...missingSides].some(([threadId, parentId]) => sideRelations.has(threadId)
+        && !attachedParents.has(threadId) && codexSideParentThreadId(threadId) !== parentId)
+    }), attempt: attempt + 1, attachmentRetried, ...(warm ? { warmRoots: warm.stats } : {}),
+      indexWaitMs, indexJoined: indexObservation.joined === true,
+      indexIssue: indexObservation.issue || 'none', ambiguousRoots: ambiguousRoots.length, recheckMs: Date.now() - evidenceAt }
+    const { sourceChanged, sideRelationChanged } = guard
     if (sourceChanged || sideRelationChanged) {
+      runtimeDiagnostics.record({ level: 'info', scope: 'task-recovery', event: 'codex-inventory-guard',
+        outcome: attempt === 0 ? 'retrying' : 'discarded', provider: 'codex', durationMs: Date.now() - startedAt,
+        details: { ...guard, listMs: listedAt - startedAt, discoveryMs: discoveredAt - listedAt,
+          evidenceMs: evidenceAt - discoveredAt, turnMs: stages.turnMs, goalMs: stages.goalMs,
+          coldMs: stages.coldMs, decisionMs } })
       if (attempt === 0) {
         if (sourceChanged) {
           const inFlight = codexVerifiedInventoryInFlight
@@ -13896,11 +14392,12 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
         }
         continue
       }
-      if (!sourceChanged) scheduleCodexNativeInventoryCoverage()
+      if (!sourceChanged || codexSubagentDiscovery?.codexClaimInventoryRecovery?.(true)) scheduleCodexNativeInventoryCoverage()
       const reason = sourceChanged ? 'project-inventory-changed' : 'side-relationship-changed'
       noteCodexInventorySample(reason, 'discarded')
       throw codexError('protocol-error', `Codex inventory changed during the scan (${reason})`)
     }
+    const preparedTrackers = commitDecisions?.()
     for (const threadId of archivedThreadIds) {
       if (codexRetiredThreadIds.get(threadId) === 'thread-archived' && !listedThreadIds.has(threadId)) {
         codexRetiredThreadIds.set(threadId, 'archive-inventory-confirmed')
@@ -13920,8 +14417,8 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
     }
     if (archive.archivedKeys.size || archive.removedMemberKeys.size) publishCodexInventoryArchive(archive, false)
     const eligibleRootIds = new Set(publicRows.map(row => row.id))
-    const nativeMissing = retainedSides && codexSubagentDiscovery.codexInventorySideCoverage(
-      codexNativeInventorySample, eligibleRootIds, sideRelations, retainedSides)
+    const nativeMissing = retainedSides && endingIndex?.complete && codexSubagentDiscovery.codexInventorySideCoverage(
+      nativeIndex, eligibleRootIds, sideRelations, retainedSides, listedAt)
     const membershipGaps = new Map(nativeMissing || [])
     for (const id of previousSideIds) {
       if (!sideRelations.has(id) && !archivedThreadIds.has(id) && !membershipGaps.has(id)) {
@@ -13930,10 +14427,25 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
     }
     const missingRelationCount = membershipGaps.size
     const uncoveredRelationRoots = new Set(membershipGaps.values())
-    const completeRelations = Boolean(nativeMissing && attached?.verified) && missingRelationCount === 0
+    const completeRelations = Boolean(nativeMissing && attached?.verified) && missingRelationCount === 0 && !unverifiedProjects.size
+    const unresolvedParents = new Set([...unverifiedProjects].filter(id => !topology.relations.has(id)))
+    const heldEdges = codexInventoryThreadTopologyModule.codexHeldSideEdges({
+      gaps: membershipGaps, unresolved: unresolvedParents, topology, unverified: unverifiedProjects,
+      listed: listedThreadIds, archived: archivedThreadIds, retired: codexRetiredThreadIds,
+      retained: retainedRoots && retainedSides, evidence: codexInventorySideBranchEvidence,
+      attached, spawnScan, spawnCurrent, index: endingIndex
+    })
+    guard.heldEdgeCount = heldEdges.size
+    const needsRecovery = !nativeMissing || unresolvedParents.size > 0
+    guard.recoveryRequested = Boolean(codexSubagentDiscovery?.codexClaimInventoryRecovery?.(needsRecovery))
+    if (guard.recoveryRequested) {
+      for (const id of unresolvedParents) queueCodexTargetedInventoryRead(id, undefined, Date.now(), true)
+      scheduleCodexNativeInventoryCoverage()
+    }
     for (const [id, parent] of membershipGaps) {
       if (!parent) continue
       recordCodexTaskSync(parent, 'inventory-targeted-read', { outcome: 'held' }, id)
+      if (heldEdges.has(id)) continue
       queueCodexTargetedInventoryRead(id, undefined, Date.now(), true)
     }
     const verifiedPartialRelations = completeRelations ? sideRelations : new Map(sideRelations)
@@ -14084,6 +14596,11 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
           planClearReason: '' }
       activityInventory.set(thread.id, {
         key,
+        // A successful recovery must survive subsequent joined pages, even
+        // after the original file wake and dirty flag have been consumed.
+        ...(!listedThreadIds.has(thread.id) && !thread.codexhostExternal ? {
+          targetedInventoryProjection: { ...projection }, targetedInventoryFingerprint: registry.fingerprint
+        } : {}),
         ...(typeof projection?.actionAlias === 'string' ? { actionAlias: projection.actionAlias } : {}),
         ...(typeof projection?.name === 'string' ? { displayName: projection.name } : {}),
         ...(typeof projection?.projectKey === 'string' ? { projectKey: projection.projectKey } : {}),
@@ -14165,41 +14682,39 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
       })
     }
     const retainedAt = Date.now()
-    const retainMissingMappings = codexActivitySourceFingerprint === registry.fingerprint
-    for (const [threadId, previousActivity] of retainMissingMappings ? previousActivityInventory : []) {
-      if (activityInventory.has(threadId)
-        || sideRelations.has(threadId)
-        || !validCodexThreadId(threadId)
-        || archivedThreadIds.has(threadId) || codexRetiredThreadIds.has(threadId)
-        || codexSubagentDiscovery?.codexIsInternalReviewThread?.(threadId) === true) continue
-      const missingSince = codexTimestampMs(previousActivity.inventoryMissingSince) || retainedAt
-      if (nativeListComplete && retainedAt - missingSince > CODEX_MISSING_ACTIVITY_MAPPING_RETENTION_MS) continue
-      if (previousActivity.targetedInventoryProjection && !validKeys.has(previousActivity.key)) {
-        const projection = { ...previousActivity.targetedInventoryProjection }
-        threads.push(projection)
-        validKeys.add(previousActivity.key)
-      }
-      activityInventory.set(threadId, {
-        ...previousActivity,
-        inventoryMissingSince: missingSince
-      })
-      codexNoteActivityDecision('missingMappingRetained')
+    // The targeted lane can admit a root during the asynchronous full scan.
+    // A missing read of a still indexed root does not prove removal.
+    const unresolvedRoots = codexInventoryThreadTopologyModule?.codexUnlistedRootIds?.(
+      previousActivityInventory, listedThreadIds, codexNativeInventorySample, latestAttached, codexRetiredThreadIds) || new Set()
+    for (const id of unresolvedRoots) {
+      if (topology.rowById.has(id) || archivedThreadIds.has(id)) unresolvedRoots.delete(id)
+      else queueCodexTargetedInventoryRead(id, undefined, retainedAt, true)
     }
+    codexInventoryThreadTopologyModule.codexRetainMissingRoots({
+      previousActivityInventory, activityInventory, threads, validKeys, unresolvedRoots,
+      unverifiedProjects, sideRelations, topology, latestAttached, turns, assignments, listedThreadIds, archivedThreadIds,
+      index: codexNativeInventorySample, retired: codexRetiredThreadIds, pending: codexLocalArchiveRecoverySuppressions,
+      fingerprint: registry.fingerprint, previousFingerprint: codexActivitySourceFingerprint,
+      retainedAt, nativeListComplete, retentionMs: CODEX_MISSING_ACTIVITY_MAPPING_RETENTION_MS,
+      isReview: id => codexSubagentDiscovery?.codexIsInternalReviewThread?.(id) === true,
+      threadKey: codexThreadKey, timestampMs: codexTimestampMs, note: codexNoteActivityDecision
+    })
     codexActivityInventory = activityInventory
     codexActivityThreadIds = new Map([...activityInventory].map(([threadId, known]) => [known.key, threadId]))
     codexActivitySourceFingerprint = registry.fingerprint
-    if (!turns.unresolvedIds.size) codexVerifiedTurnInventoryFingerprint = registry.fingerprint
+    if (!turns.unresolvedIds.size && !unverifiedProjects.size) codexVerifiedTurnInventoryFingerprint = registry.fingerprint
     for (const threadId of codexWatchedRolloutCandidates.keys()) {
       if (listedThreadIds.has(threadId) || archivedThreadIds.has(threadId)) codexWatchedRolloutCandidates.delete(threadId)
     }
     codexInventoryListVersion = scope.listVersion
     codexSyncRolloutDecisionTrackers(eligibleRows.filter((thread) => eligibleIds.has(thread.id)),
-      turns, coldRollouts, dirtySnapshot, completeRelations && activityInventory.size === publicRows.length)
+      turns, coldRollouts, dirtySnapshot, completeRelations && activityInventory.size === publicRows.length,
+      undefined, codexInventoryThreadTopologyModule?.codexIndependentQuestionRoot, preparedTrackers)
     // Official thread/follow cannot answer extra-process ids; following them
     // plants notLoaded shadows that later hide Host running/completed rows.
     codexEnsureDesktopBridge().updateInventory(
       [...activityInventory.keys()].filter((threadId) => !codexhostDiscovery?.isExternalThreadId?.(threadId)),
-      { unreadSample: { unreadIds, turnsRead: turns.readSucceededIds } }
+      { heldEdges, unreadSample: { unreadIds, turnsRead: turns.readSucceededIds } }
     )
     const inventoryChanged = previousInventoryFingerprint !== codexActivityInventorySemanticFingerprint()
     if (inventoryChanged) codexActivityGeneration += 1
@@ -14211,7 +14726,7 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
     }
     for (const id of codexThreadTurnStatusDirty.keys()) queueCodexTargetedInventoryRead(id)
     for (const id of turns.unresolvedIds) queueCodexTargetedInventoryRead(id, undefined, Date.now(), true)
-    const membershipComplete = nativeListComplete && completeRelations
+    const membershipComplete = nativeListComplete && completeRelations && !unverifiedProjects.size && !unresolvedRoots.size
       && heldRoots.every(id => archivedThreadIds.has(id) || recoveredRows.some(row => row.id === id))
     const inventory = {
       threads,
@@ -14232,10 +14747,11 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
       && nativeListComplete && listedThreadIds.has(row.id) && !uncoveredRelationRoots.has(row.id))]))
     inventory.inventoryRevision = [registry.fingerprint, sample.domain, sample.session, sample.listVersion, sample.sampledAt].join(':')
     const finishedAt = Date.now()
+    resourceUsage?.elapsed('projection', finishedAt - evidenceAt)
     const writeEnd = runtimeDiagnostics.getWriteTiming?.()
     const segments = [
-      [listedThreadIds.size, listedThreadIds.size, nativeListComplete ? 'complete' : 'partial'],
-      [archivedThreadIds.size, archivedThreadIds.size, archivedRows !== null ? 'complete' : 'unknown'],
+      [listedThreadIds.size, listedThreadIds.size + unresolvedRoots.size, nativeListComplete && !unresolvedRoots.size ? 'complete' : 'partial'],
+      [archivedThreadIds.size, archivedThreadIds.size, archivedRows !== null && nativeIndex?.complete ? 'complete' : 'unknown'],
       [sideRelations.size, sideRelations.size + missingRelationCount, completeRelations ? 'complete' : 'partial'],
       [eligibleRows.length - turns.unresolvedIds.size, eligibleRows.length, turns.unresolvedIds.size ? 'partial' : 'complete']
     ]
@@ -14245,7 +14761,7 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
       const members = [...gaps].slice(0, 32).map(([id, parent]) => {
         const root = !parent || parent === id
         const memberKey = root ? codexThreadKey(id) : `codex-child:${codexPrivateBranchRef(parent, id)}`
-        const nativeRow = codexNativeInventorySample?.rows.get(id)
+        const nativeRow = nativeIndex?.rows.get(id)
         const directParent = nativeRow?.attachedParent || nativeRow?.spawnParent
         const edgeParentKey = segmentIndex === 2 && parent && validCodexThreadId(directParent)
           ? directParent === parent ? codexThreadKey(parent) : `codex-child:${codexPrivateBranchRef(parent, directParent)}`
@@ -14259,13 +14775,15 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
           ...(edgeParentKey ? { edgeParentRef: companionDiagnosticTaskRef('codex', edgeParentKey) } : {}),
           ...(turnKey ? { turnRef: companionDiagnosticTaskRef('codex', `turn:${turnKey}`) } : {}),
           reason: segmentIndex === 3 ? 'unverified-turn' : nativeRow?.archived === 1 ? 'child-archived'
-            : !nativeRow && codexNativeInventorySample?.complete ? 'missing-index-row'
+            : unverifiedProjects.has(id) || unverifiedProjects.has(parent) ? 'unverified-project'
+            : !nativeRow && nativeIndex?.complete ? 'missing-index-row'
             : sideRelations.has(id) && sideRelations.get(id) !== parent ? 'conflicting-parents' : 'unverified-membership',
           root
         }
       })
       noteCodexInventorySample('inventory-baseline', coverage === 'unknown' ? 'sampled' : coverage, {
         segment: 'full', segmentIndex, segmentCount: segments.length, readCount, totalCount,
+        ...(segmentIndex === 2 ? { ...guard, unresolvedProjectCount: unverifiedProjects.size } : {}),
         truncated: readCount < totalCount, coverage, readGeneration: scope.listVersion, emittedAt: finishedAt,
         rootCount: threads.length, memberCount: eligibleRows.length, durationMs: finishedAt - startedAt, members
       })
@@ -14273,9 +14791,10 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
     runtimeDiagnostics.record({ level: 'info', scope: 'task-recovery', event: 'codex-inventory-read',
       outcome: inventory.membershipComplete ? 'verified' : 'partial', provider: 'codex', count: threads.length, durationMs: finishedAt - startedAt,
       cache: reusedRoster ? 'membership-roster' : 'native-list',
-      details: { listMs: listedAt - startedAt, discoveryMs: discoveredAt - listedAt,
+      details: { ...guard, listMs: listedAt - startedAt, discoveryMs: discoveredAt - listedAt,
         evidenceMs: evidenceAt - discoveredAt, projectionMs: finishedAt - evidenceAt,
         nativeListComplete, completeRelations, missingRelationCount, unresolvedTurnCount: turns.unresolvedIds.size,
+        unresolvedProjectCount: unverifiedProjects.size, unlistedRootCount: unlistedRoots.size, unresolvedRootCount: unresolvedRoots.size,
         archivedIndexComplete: Boolean(nativeIndex?.complete), archivedListComplete: archivedRows !== null,
         turnMs: stages.turnMs, goalMs: stages.goalMs, coldMs: stages.coldMs, decisionMs,
         turnCount: stages.turnCount, goalReads: stages.goalReads, goalReused: stages.goalReused,
@@ -15635,7 +16154,9 @@ function recordCompanionDiagnosticEvent(event) {
     } : {})
   }
   companionTaskStateBridge?.recordReceipt(diagnostic, taskRef)
-  return runtimeDiagnostics.record(diagnostic)
+  // The frame's transient row keys are only for the anonymous bridge.
+  if (source.event === 'float-frame-presented') return
+  return runtimeDiagnostics.record({ ...diagnostic, level: source.level })
 }
 
 function recordCompanionStateDecision(provider, key, decision, evidence, previous = null, next = null, generation = 0, packageRevision = 0) {
@@ -15882,7 +16403,7 @@ function companionCodexFallbackBranchV7(threadValue) {
     goalEvidenceSequence: Number(thread.goalEvidenceSequence) || 0,
     lastTurnStatus: thread.lastTurnStatus,
     lastTurnEvidence: thread.lastTurnEvidence,
-    activeEvidenceSequence: Number(thread.activeEvidenceSequence) || Number(thread.activityRevision) || 0,
+    activeEvidenceSequence: Number(thread.activeEvidenceSequence) || 0,
     terminalEvidenceSequence: Number(thread.terminalEvidenceSequence) || 0,
     idleConfirmed: thread.idleConfirmed === true,
     waitingSince: Number(thread.waitingSince) || 0,
@@ -15920,6 +16441,14 @@ function companionCodexEvidenceV7(threadValue, input = {}) {
   const fallbackMembers = []
   let order = Number(input.order) || 0
   if (match?.known) {
+    // A prior roster replacement may have retired the open target. Restore
+    // it before deriving both the capabilities and the badge for this batch.
+    const retained = input.authority === 'provider-snapshot' && match.known.inventoryMissingSince
+      && match.known.targetedInventoryFingerprint === input.sourceFingerprint
+    if ((input.verifiedOpenTarget || retained) && input.sourceFingerprint && !hostExternal
+      && match.known.key === key && codexThreadKey(match.threadId) === key) {
+      cacheCompanionCodexOpenTarget(key, match.threadId, input.sourceFingerprint)
+    }
     if (input.authority === 'provider-snapshot') match.known.inventoryOrder = order
     else if (Number.isInteger(match.known.inventoryOrder)) order = match.known.inventoryOrder
   }
@@ -16107,7 +16636,8 @@ function companionCodexEvidenceV7(threadValue, input = {}) {
         companionTaskKernel?.getActivityCheckpoint?.(nodeKey), codexCausalDomain),
       observedAt: observation.sequence,
       metadata: isRoot ? {
-        ...metadata, ...(typeof input.relationCoverage === 'boolean' ? {
+        ...metadata, ...(branch.canonicalRunSequence ? { canonicalRunSequence: branch.canonicalRunSequence } : {}),
+        ...(typeof input.relationCoverage === 'boolean' ? {
           relationCoverageComplete: input.relationCoverage,
           relationCoverageGeneration: input.topologyGeneration
         } : {})
@@ -16136,6 +16666,7 @@ function companionCodexEvidenceV7(threadValue, input = {}) {
       turnRef: branch.turnRef, turnPredecessorRef: branch.turnPredecessorRef,
       turnStartedAtPrecisionMs: branch.turnStartedAtPrecisionMs, questionCardRef: branch.questionCardRef,
       rolloutQuestionEdges: branch.rolloutQuestionEdges,
+      clearBlockingQuestions: branch.clearBlockingQuestions,
       desktopQuestionAnswers: branch.desktopQuestionAnswers,
       clearSequence: observation.interactionKind ? 0
         : branch.waitingResolvedSequence || (observation.candidates.some((candidate) => candidate.exact === true
@@ -16539,7 +17070,7 @@ function companionOrcaEvidenceV7(sessionValue, input = {}) {
     family,
     role: 'root',
     observation,
-    causalKey: companionCausalKey('orca', key, observation.turnStartedAt || observation.sequence),
+    causalKey: session.completionId || companionCausalKey('orca', key, observation.turnStartedAt || observation.sequence),
     observedAt: observation.sequence,
     metadata: companionProviderMetadataV7({
       kind: localPin ? 'local-pin' : 'orca-session',
@@ -16831,6 +17362,8 @@ async function preflightCompanionTaskPackageV7(input = {}) {
   }
   if (!reads.length) throw new Error('no-enabled-provider')
   const rows = await Promise.all(reads)
+  resourceUsage?.orca(rows.find(row => row.provider === 'orca'))
+  if (providers.codex && input.beforeProjection) await input.beforeProjection()
   if (input.isCurrent?.() === false) return null
   const persisted = companionPersistedTaskState()
   const dynamicCutoff = Date.now() - configuration.dynamicTaskWindowHours * 60 * 60 * 1_000
@@ -17211,6 +17744,7 @@ const companionBlockedPauseKeys = companionPersistedSideState.blockedPauseKeys?.
 companionTaskKernel = typeof createCompanionTaskKernel === 'function' && companionHostRegistry
   && (companionPersistedSideState.planPauseStorageReady() || Array.isArray(companionBlockedPauseKeys))
   ? createCompanionTaskKernel({
+      captureOrcaShortcutCompletion: paneKey => orcaBridge?.captureShortcutCompletion?.(paneKey),
       initialConfiguration: companionTaskConfiguration(),
       initialPauseReceipts: companionInitialPlanPauseReceipts,
       initialBlockedPauseKeys: companionBlockedPauseKeys,
@@ -17325,7 +17859,8 @@ try {
       codexDesktopIsRunning,
       sanitizeCodexTurnStatusPage,
       codexIsConfirmedTurnEvidence,
-      codexThreadNativeProject,
+      // A shared primary directory is sufficient for display only.
+      codexThreadNativeProject: (thread, registry) => codexThreadNativeProject(thread, registry, { forArchive: true }),
       codexNormalizeNativeRoot,
       codexThreadAlias,
       listAllCodexThreads: (archived, options) => listAllCodexThreads(archived, {
@@ -17340,7 +17875,11 @@ try {
       projectActions: codexProjectActions,
       activityInventory: () => codexActivityInventory,
       localArchiveRecoverySuppressions: codexLocalArchiveRecoverySuppressions,
-      activityKeyForArchivedThread: codexArchivedActivityKey,
+      verifiedSnapshot: () => companionCodexVerifiedSnapshotCacheV7?.result.value,
+      activityKeyForArchivedThread(id) {
+        revokeCodexThreadMapping(id, 'thread-archived')
+        return codexArchivedActivityKey(id)
+      },
       codexhostDiscovery: () => codexhostDiscovery,
       companionTaskKernel,
       codexDesktopHostManaged: () => {
@@ -17381,9 +17920,9 @@ try {
         statInterval: CODEX_NATIVE_STATE_RECOVERY_INTERVAL_MS,
         readDirectory: fs.readdirSync.bind(fs),
         onChange: () => requestCodexPinReconciliation('state-file', { fence: false }),
-        onWake: () => {
+        onWake: source => {
           codexWakeWatchedRolloutCandidates()
-          codexWakeNativeInventory()
+          codexWakeNativeInventory(source)
         }
       })
     }
@@ -17745,6 +18284,7 @@ function applyCodexActivityToCompanionKernel(delta, removedMemberKeys = [], opti
   for (const entry of entries) {
     const evidence = companionCodexEvidenceV7(entry, {
       sample: options.samples?.get(entry.key),
+      verifiedOpenTarget: targetedMembership?.openable?.has(entry.key),
       persisted,
       dynamicCutoff,
       order,
@@ -17771,9 +18311,14 @@ function applyCodexActivityToCompanionKernel(delta, removedMemberKeys = [], opti
   // cannot implicitly resolve that instance. No additional provider reads.
   const explicitInteractions = Array.isArray(source.interactions) ? source.interactions : []
   const explicitInteractionSets = Array.isArray(source.interactionSets) ? source.interactionSets : []
-  const interactions = [...new Map([...memberInteractions, ...explicitInteractions]
-    .map(createCompanionInteractionEvidenceV7).filter(Boolean)
-    .map(value => [`${value.taskKey}\0${value.interactionRef}\0${value.state}\0${value.sequence}`, value])).values()]
+  const byRequest = new Map()
+  for (const value of [...memberInteractions, ...explicitInteractions].map(createCompanionInteractionEvidenceV7).filter(Boolean)) {
+    const instance = `${value.taskKey}\0${value.interactionRef}\0${value.state}\0${value.sequence}`
+    const previous = byRequest.get(instance)
+    if (previous?.executionContinued && previous.asyncTurnKey === value.asyncTurnKey) value.executionContinued = true
+    byRequest.set(instance, value)
+  }
+  const interactions = [...byRequest.values()]
   const interactionSets = [...new Map([...memberInteractionSets, ...explicitInteractionSets]
     .map(createCompanionInteractionSetV7).filter(Boolean)
     .map(value => [`${value.taskKey}\0${value.requestSetRevision}`, value])).values()]
@@ -17807,7 +18352,11 @@ function applyCodexActivityToCompanionKernel(delta, removedMemberKeys = [], opti
   const hasInteraction = interactions.length > 0 || interactionSets.length > 0
   const hasPlanArtifact = [...nodesByKey.values()].some((node) => node.planArtifact?.sequence > 0)
   const hasTopology = (hasActivity && nodesByKey.size > 0) || removedMemberKeys.length > 0
-  const membershipGeneration = removed.size
+  // Fence an already sampled full draft when the delta introduces a root
+  // after sampling. Ordinary activity on known members keeps its generation.
+  const addedRoot = targetedMembership && [...confirmedTargets].some(key =>
+    targetedMembership.parents.get(key) === '' && !checkpoint(key))
+  const membershipGeneration = removed.size || addedRoot
     ? Math.max(companionEvidenceSequenceV7(currentLanes.membership) + 1, companionEvidenceSequenceV7(source.receivedAt, Date.now()))
     : companionEvidenceSequenceV7(currentLanes.membership)
   const laneGenerations = {
@@ -18287,10 +18836,12 @@ function queueCompanionHostReconciliation(provider, retryIfBusy = true) {
   const isCurrent = () => epoch === companionTaskKernel.providerEpoch(provider)
   const operation = Promise.resolve()
     .then(() => isCurrent()
-      ? preflightCompanionTaskPackageV7({ providers: { [provider]: true }, isCurrent })
+      ? preflightCompanionTaskPackageV7({ providers: { [provider]: true }, isCurrent, beforeProjection: codexFirstTurns?.beforeBulkWork })
       : null)
-    .then((draft) => {
+    .then(async (draft) => {
       if (!draft) return null
+      if (provider === 'codex') await codexFirstTurns?.beforeBulkWork()
+      if (!isCurrent()) return null
       const current = companionTaskKernel.getPackage()
       const batch = draft.evidenceBatches[provider]
       const result = companionTaskKernel.publishEvidence?.({

@@ -61,6 +61,8 @@
         "source-only:vibe/knowledge/ARCHITECTURE.md#Verification"
       ],
       "paths": [
+        "preload/diagnostics.cjs",
+        "public/diagnostics.cjs",
         "preload/freeze-trace.cjs",
         "public/freeze-trace.cjs",
         "preload/index.js",
@@ -90,6 +92,8 @@
         "SPEC-260810-1155-INSTALL-RUNTIME-DIAGNOSTICS::RAW-160#3"
       ],
       "paths": [
+        "scripts/generate-companion-contracts.mjs",
+        "src/domain/generated/companionContractsV7.ts",
         "contracts/*",
         "preload/companion/*",
         "preload/index.js",
@@ -144,6 +148,10 @@
         "SPEC-260915-SHORTCUT-IMMEDIATE-READ::RAW-221"
       ],
       "paths": [
+        "preload/sqlite-readonly.cjs",
+        "public/sqlite-readonly.cjs",
+        "preload/float.js",
+        "public/float-preload.js",
         "src/help/guides/codex.md",
         "preload/claude/*",
         "preload/codex/*",
@@ -385,6 +393,9 @@
         "SPEC-261113-MAGPIE-RESET-HINT::RAW-001"
       ],
       "paths": [
+        "preload/float.js",
+        "public/float-preload.js",
+        "src/float-env.d.ts",
         "src/FloatApp.vue",
         "src/components/CompanionQuotaResetRow.vue",
         "src/components/FloatTaskSectionHeading.vue",
@@ -426,6 +437,8 @@
         "preload/companion/task-state-bridge.cjs",
         "public/companion/task-state-bridge.cjs",
         "scripts/read-eypc-task-state.mjs",
+        "scripts/eypc-visible-latency.mjs",
+        "scripts/eypc-state-capture-parts.mjs",
         "tests/scripts/readEypcTaskState.test.ts"
       ],
       "checks": [

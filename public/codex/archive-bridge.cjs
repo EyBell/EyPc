@@ -186,8 +186,20 @@ function createCodexArchiveBridge(dependencies = {}) {
     })
   }
 
-  function beginCodexArchiveNativeAck(threadId, operationId) {
-    localArchiveRecoverySuppressions.add(threadId)
+  function holdLocalArchive(threadId, fingerprint) {
+    // The standalone Host adapter only needs the set of protected ids.
+    if (!localArchiveRecoverySuppressions.set) return localArchiveRecoverySuppressions.add(threadId)
+    const known = getActivityInventory().get(threadId)
+    const snapshot = dependencies.verifiedSnapshot?.()
+    const row = snapshot && snapshot.sourceFingerprint === fingerprint && known
+      ? snapshot.threads.find(thread => thread.key === known.key) : null
+    const fallback = known && known.targetedInventoryFingerprint === fingerprint ? known.targetedInventoryProjection : null
+    const original = row || fallback
+    localArchiveRecoverySuppressions.set(threadId, { fingerprint, row: original ? { ...original } : null })
+  }
+
+  function beginCodexArchiveNativeAck(threadId, operationId, fingerprint) {
+    holdLocalArchive(threadId, fingerprint)
     codexArchiveNativeAckWaiters.set(threadId, { operationId, ack: null, listeners: [] })
   }
 
@@ -372,7 +384,7 @@ function createCodexArchiveBridge(dependencies = {}) {
       }
       context.archiveCapability = 'verified'
       recordCodexArchiveStage('archive-preflight', 'verified', context)
-      beginCodexArchiveNativeAck(entry.threadId, operationId)
+      beginCodexArchiveNativeAck(entry.threadId, operationId, entry.sourceFingerprint)
       context.lastStage = 'archive-provider-write'
       await requestCodexRpc('thread/archive', { threadId: entry.threadId })
       context.providerWriteOutcome = 'completed'
@@ -516,7 +528,7 @@ function createCodexArchiveBridge(dependencies = {}) {
     }
     context.archiveCapability = 'verified'
     recordCodexArchiveStage('archive-preflight', 'verified', context, { details: lane })
-    localArchiveRecoverySuppressions.add(entry.threadId)
+    holdLocalArchive(entry.threadId, entry.sourceFingerprint)
     context.lastStage = 'archive-provider-write'
     const written = await hostLane.codexhostArchiveThread(entry.threadId, true)
     if (!written.ok) {

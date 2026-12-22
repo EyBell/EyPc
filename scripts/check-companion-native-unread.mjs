@@ -330,6 +330,7 @@ export function checkCompanionNativeUnread(assetRoot) {
     codexNativeStatePathsModule: createCodexNativeStatePaths({ process, path: require('node:path'),
       os: require('node:os'), fs: require('node:fs') }),
     codexNextLiveEvidenceSequence: () => stat.mtimeMs,
+    rolloutLines: require('./codex/rollout-lines.cjs').createRolloutLines(),
     codexRolloutEvidence: rollout, codexRolloutPendingPlanStateText: rollout.codexRolloutPendingPlanStateText,
     codexRolloutPendingUserInputStateText: rollout.codexRolloutPendingUserInputStateText,
     codexThreadRolloutCandidate: () => ({ candidate, stat }),

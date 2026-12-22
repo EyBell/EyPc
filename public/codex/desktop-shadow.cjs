@@ -1,5 +1,6 @@
 'use strict'
 
+const { types } = require('node:util')
 const { COMPANION_V7_REVISIONS } = require('../companion/contracts-v7.cjs')
 const { readCodexAsyncQuestionReplies } = require('./rollout-evidence.cjs')
 
@@ -176,6 +177,8 @@ function createCodexDesktopShadow(dependencies = {}) {
         legacyExternalDelivery: Boolean(item.external_delivery)
       } : {}),
       activityItem: ['reasoning', 'commandExecution', 'mcpToolCall', 'fileChange', 'agentMessage'].includes(item.type),
+      executionItem: ['reasoning', 'commandExecution', 'mcpToolCall', 'fileChange', 'collabAgentToolCall',
+        'webSearch', 'dynamicToolCall', 'imageGeneration'].includes(item.type),
       type: ['agentMessage', 'userMessage', 'steeringUserMessage'].includes(item.type) ? item.type : 'other',
       replyAccepted: item.type === 'userMessage' || item.type === 'steeringUserMessage' && item.status === 'accepted'
     }
@@ -412,6 +415,9 @@ function createCodexDesktopShadow(dependencies = {}) {
       if (presentsQuestions && turn.turnRef) presentingTurns.add(turn.turnRef)
       const earlierQuestions = presentsQuestions && turn.turnRef ? questionsBeforeFinalAnswer(turn, compatibleMember) : null
       for (const item of turn.items) {
+        if (presentsQuestions && turn.status === 'inProgress' && item.executionItem && item.itemRef) {
+          for (const prompt of open.values()) if (prompt.turn === turn) prompt.executionContinued = true
+        }
         if (item.replyAccepted) {
           if (item.continuesConversation) {
             open.clear()
@@ -445,9 +451,10 @@ function createCodexDesktopShadow(dependencies = {}) {
     const coverage = relevantTurns.length !== questionTurns.length || views.includes('partial') ? 'partial'
       : views.length > 0 && views.every((view) => view === 'complete') ? 'complete' : 'unverified'
     const observedAt = Date.now()
-    const fresh = new Map(Array.from(open, ([instance, { key, turn }]) => [instance, {
+    const fresh = new Map(Array.from(open, ([instance, { key, turn, executionContinued }]) => [instance, {
       ...projectedRequest({ type: 'userInput', method: 'requestUserInput', id: `async:${key}` }, observedAt, observations.get(instance)),
-      asyncQuestion: true, asyncQuestionKey: key, turnEpoch: turn.startedAt, nativeTurnRef: turn.turnRef
+      asyncQuestion: true, asyncQuestionKey: key, turnEpoch: turn.startedAt, nativeTurnRef: turn.turnRef,
+      ...(executionContinued || observations.get(instance)?.executionContinued ? { executionContinued: true } : {})
     }]))
     const merged = []
     const used = new Set()
@@ -1027,16 +1034,6 @@ module.exports = {
   commitCodexDesktopShadowCandidate
 }
 
-function brandedCollection(value, prototype, method) {
-  if (!value || typeof value !== 'object' && typeof value !== 'function') return false
-  try {
-    prototype[method].call(value, undefined)
-    return true
-  } catch {
-    return false
-  }
-}
-
 function plainDesktopValue(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const prototype = Object.getPrototypeOf(value)
@@ -1049,12 +1046,14 @@ function cloneCodexDesktopValue(value, seen = new WeakMap()) {
   if (typeof value === 'function') return value
   const existing = seen.get(value)
   if (existing) return existing
-  if (brandedCollection(value, Date.prototype, 'getTime')) {
+  // Internal-slot checks also work across the renderer/preload realm boundary.
+  // Calling the built-in methods to probe plain objects threw three times per node.
+  if (types.isDate(value)) {
     const copy = new Date(Date.prototype.getTime.call(value))
     seen.set(value, copy)
     return copy
   }
-  if (brandedCollection(value, Map.prototype, 'has')) {
+  if (types.isMap(value)) {
     const copy = new Map()
     seen.set(value, copy)
     for (const [key, item] of Map.prototype.entries.call(value)) {
@@ -1062,7 +1061,7 @@ function cloneCodexDesktopValue(value, seen = new WeakMap()) {
     }
     return copy
   }
-  if (brandedCollection(value, Set.prototype, 'has')) {
+  if (types.isSet(value)) {
     const copy = new Set()
     seen.set(value, copy)
     for (const item of Set.prototype.values.call(value)) copy.add(cloneCodexDesktopValue(item, seen))

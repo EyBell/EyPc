@@ -1,12 +1,16 @@
+import { blockHandledShortcutEvent, isEditableTarget, shortcutFromEvent } from '../runtime/keyboardEvent'
+
 export const CONTEXT_MENU_TARGET_SELECTOR_V7 = '[data-context-menu-target]'
 
 export function isContextMenuShortcutV7(event: KeyboardEvent): boolean {
-  return event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey)
+  if (event.key !== 'ContextMenu' && event.key !== 'F10') return false
+  const shortcut = shortcutFromEvent(event)
+  return shortcut === 'ContextMenu' || shortcut === 'Shift+F10'
 }
 
 function activeContextTarget(scope: ParentNode): HTMLElement | null {
   const active = document.activeElement instanceof HTMLElement ? document.activeElement : null
-  if (!active) return null
+  if (!active || isEditableTarget(active)) return null
   const activeDescendant = active.getAttribute('aria-activedescendant')
   const descendant = activeDescendant ? document.getElementById(activeDescendant) : null
   const candidate = descendant?.closest<HTMLElement>(CONTEXT_MENU_TARGET_SELECTOR_V7)
@@ -19,7 +23,7 @@ function activeContextTarget(scope: ParentNode): HTMLElement | null {
 
 /** Keyboard parity for native Menu / Shift+F10 without page-level listeners. */
 export function dispatchKeyboardContextMenuV7(event: KeyboardEvent, scope: ParentNode = document): boolean {
-  if (!isContextMenuShortcutV7(event) || event.isComposing) return false
+  if (!isContextMenuShortcutV7(event) || isEditableTarget(event.target)) return false
   const target = activeContextTarget(scope)
   if (!target) return false
   const rect = target.getBoundingClientRect()
@@ -30,8 +34,8 @@ export function dispatchKeyboardContextMenuV7(event: KeyboardEvent, scope: Paren
     clientX: Math.round(rect.left + Math.min(24, Math.max(1, rect.width / 2))),
     clientY: Math.round(rect.top + Math.min(24, Math.max(1, rect.height / 2)))
   }))
-  event.preventDefault()
-  event.stopPropagation()
-  event.stopImmediatePropagation()
-  return dispatched || event.defaultPrevented
+  // Only a row that claimed the synthetic contextmenu owns the keyboard event.
+  if (dispatched) return false
+  blockHandledShortcutEvent(event)
+  return true
 }

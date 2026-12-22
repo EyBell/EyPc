@@ -22,6 +22,7 @@ import {
   COMPANION_SEARCH_STALE_ALERT,
   resolveCompanionProjectMarker,
   resolveCompanionRowMarker,
+  resolveCompanionQuotaSurface,
   resolveCompanionWaterBallPresentation,
   companionTaskElapsedCompact,
   companionTaskMetaProjectName,
@@ -197,12 +198,11 @@ describe('water ball presentation', () => {
     expect(result.percentOverride).toBe(45)
   })
 
-  it('lets claude take the empty channels when codex has no reading', () => {
-    // The broken state: a claude centre over dead codex glass. With nothing
-    // codex-side, liquid follows the 5-hour window and the ring the weekly.
+  it('borrows Claude liquid but keeps the mixed-mode ring assigned to Codex', () => {
     const result = resolveCompanionWaterBallPresentation(slice(), {})
     expect(result.liquidPercent).toBe(70)
-    expect(result.ringPercent).toBe(45)
+    expect(result.mapping.ring).toBe('codex')
+    expect(result).toMatchObject({ ringPercent: null, ringVisible: false, ringSource: null, ringReason: 'no-weekly-reading' })
     expect(result.percentOverride).toBe(45)
   })
 
@@ -261,12 +261,13 @@ describe('water ball Magpie remote limit fallback', () => {
       resetsAt: '2026-11-11T00:00:00Z'
     }]
   }
-  const freeCodex: CompanionWaterBallCodexReadings = { quota: { status: 'ok', plan: 'free' } }
+  const now = Date.parse('2026-11-10T00:00:00Z')
+  const freeCodex: CompanionWaterBallCodexReadings = { quota: { status: 'ok', plan: 'free' }, now }
 
   function remoteSlice(patch: Partial<CompanionSnapshotSlice> = {}): CompanionSnapshotSlice {
     return slice({
       providers: { codex: true, claude: false, cursor: false, orca: false },
-      magpieQuota: { providers: [keyCard], status: 'ok', updatedAt: Date.parse('2026-11-10T00:00:00Z') },
+      magpieQuota: { providers: [keyCard], status: 'ok', updatedAt: now },
       ...patch
     })
   }
@@ -289,10 +290,13 @@ describe('water ball Magpie remote limit fallback', () => {
     const result = resolveCompanionWaterBallPresentation(remoteSlice(), freeCodex)
     expect(result).toMatchObject({
       mapping: { liquid: 'codex', ring: 'codex', percent: 'codex', compatibility: true },
-      percentOverride: 67,
-      ringPercent: 67,
+      percentOverride: 67.49,
+      ringPercent: 67.49,
+      ringVisible: true,
+      ringSource: 'remote-key',
+      ringReason: 'free-codex-key-limit',
       liquidPercent: null,
-      percentProviderLabel: 'Magpie',
+      percentProviderLabel: '',
       scopedPercent: null,
       scopedLabel: '',
       remoteLimit: {
@@ -306,7 +310,8 @@ describe('water ball Magpie remote limit fallback', () => {
       }
     })
     expect(result.quotaGrid.cells).toEqual([])
-    for (const text of ['Magpie', 'Daily tokens', '67%', '123.4', '1,000', 'tokens', '重置']) {
+    expect(result.ariaSuffix).not.toMatch(/Magpie|Daily tokens/)
+    for (const text of ['限额剩余 67.5%', '已用 123.4 tokens', '上限 1,000 tokens', '重置 2026']) {
       expect(result.ariaSuffix).toContain(text)
       expect(result.quotaHint).toContain(text)
     }
@@ -316,17 +321,18 @@ describe('water ball Magpie remote limit fallback', () => {
 
   it.each(['free', ' Free ', 'FREE', '\tFrEe\n'])('normalizes the confirmed account plan %j', (plan) => {
     expect(resolveCompanionWaterBallPresentation(remoteSlice(), {
-      quota: { status: 'ok', plan }
-    }).percentOverride).toBe(67)
+      now, quota: { status: 'ok', plan }
+    }).percentOverride).toBe(67.49)
   })
 
   it.each([
-    [0, 0],
-    [100, 100],
-    [49.49, 49],
-    [49.5, 50],
-    [99.5, 100]
-  ])('uses one rounded value for the centre and ring at %s percent', (remaining, expected) => {
+    [0, '0%'],
+    [0.45, '<1%'],
+    [100, '100%'],
+    [49.49, '49.5%'],
+    [49.5, '49.5%'],
+    [99.5, '99.5%']
+  ] as const)('preserves %s percent for the centre and ring and rounds only the text', (remaining, text) => {
     const result = resolveCompanionWaterBallPresentation(remoteSlice({
       magpieQuota: {
         providers: [{ ...keyCard, windows: [{ name: 'Daily', remaining, unit: 'tokens' }] }],
@@ -334,10 +340,12 @@ describe('water ball Magpie remote limit fallback', () => {
         updatedAt: 1
       }
     }), freeCodex)
-    expect(result.percentOverride).toBe(expected)
-    expect(result.ringPercent).toBe(expected)
+    expect(result.percentOverride).toBe(remaining)
+    expect(result.ringPercent).toBe(remaining)
+    expect(result.ringVisible).toBe(true)
+    expect(result.ariaSuffix).toContain(`限额剩余 ${text}；`)
     expect(result.liquidPercent).toBeNull()
-    expect(result.percentProviderLabel).toBe('Magpie')
+    expect(result.percentProviderLabel).toBe('')
     expect(result.remoteLimit?.remainingPercent).toBe(remaining)
   })
 
@@ -350,12 +358,13 @@ describe('water ball Magpie remote limit fallback', () => {
       }
     }), freeCodex)
     expect(result).toMatchObject({
-      percentOverride: 38,
-      ringPercent: 38,
+      percentOverride: 37.5,
+      ringPercent: 37.5,
       liquidPercent: null,
       remoteLimit: { remainingPercent: 37.5, used: 12.5, limit: 20, unit: 'USD', name: 'Monthly spend' }
     })
-    for (const text of ['Magpie', 'Monthly spend', '38%', '12.5', '20', 'USD']) {
+    expect(result.ariaSuffix).not.toMatch(/Magpie|Monthly spend/)
+    for (const text of ['限额剩余 37.5%', '已用 12.5 USD', '上限 20 USD', '重置时间未提供']) {
       expect(result.ariaSuffix).toContain(text)
       expect(result.quotaHint).toContain(text)
     }
@@ -366,9 +375,10 @@ describe('water ball Magpie remote limit fallback', () => {
       magpieQuota: { providers: [keyCard], status, updatedAt: 1 }
     }), freeCodex)
     expect(result).toMatchObject({
-      percentOverride: 67,
-      ringPercent: 67,
+      percentOverride: 67.49,
+      ringPercent: 67.49,
       liquidPercent: null,
+      quotaStale: status === 'stale',
       remoteLimit: { stale: status === 'stale' }
     })
     if (status === 'stale') {
@@ -380,6 +390,15 @@ describe('water ball Magpie remote limit fallback', () => {
     }
   })
 
+  it('marks a retained key stale at reset without increasing either reading', () => {
+    const reset = Date.parse('2026-11-11T00:00:00Z')
+    const result = resolveCompanionWaterBallPresentation(remoteSlice(), { ...freeCodex, now: reset })
+    expect(result).toMatchObject({
+      percentOverride: 67.49, ringPercent: 67.49, quotaStale: true, remoteLimit: { stale: true, resetAt: reset }
+    })
+    expect(result.ariaSuffix).toContain('上次数据')
+  })
+
   it.each([undefined, 'temporarily unavailable'])('marks retained asOf data stale in an ok snapshot with error %s', (error) => {
     const result = resolveCompanionWaterBallPresentation(remoteSlice({
       magpieQuota: {
@@ -388,8 +407,8 @@ describe('water ball Magpie remote limit fallback', () => {
         updatedAt: 1
       }
     }), freeCodex)
-    expect(result).toMatchObject({ percentOverride: 67, ringPercent: 67, remoteLimit: { stale: true } })
-    expect(result.ariaSuffix).toMatch(/Magpie.*67%/)
+    expect(result).toMatchObject({ percentOverride: 67.49, ringPercent: 67.49, remoteLimit: { stale: true } })
+    expect(result.ariaSuffix).toContain('限额剩余 67.5%')
     expect(result.ariaSuffix).toMatch(/过期/)
     expect(result.quotaHint).toMatch(/过期/)
   })
@@ -437,7 +456,9 @@ describe('water ball Magpie remote limit fallback', () => {
     }))
     expect(result).toMatchObject({
       percentOverride: 45,
-      ringPercent: 45,
+      ringPercent: null,
+      ringVisible: false,
+      ringSource: null,
       liquidPercent: 70,
       percentProviderLabel: 'Claude',
       ariaSuffix: '，Claude 剩余 45%'
@@ -445,38 +466,69 @@ describe('water ball Magpie remote limit fallback', () => {
   })
 
   it.each([
-    ['primary', 'short', 0],
-    ['primary', 'short', 65],
-    ['primary', 'weekly', 0],
-    ['secondary', 'weekly', 0],
-    ['secondary', 'weekly', 42],
-    ['secondary', 'short', 0]
-  ] as const)('preserves native %s %s quota at %s percent', (slot, kind, remaining) => {
-    const result = expectLegacyPresentation(remoteSlice(), {
-      ...freeCodex,
-      [slot]: codexReading(kind, remaining)
+    ['primary', 'short', 0, null],
+    ['primary', 'short', 65, null],
+    ['primary', 'weekly', 0, 0],
+    ['secondary', 'weekly', 0, 0],
+    ['secondary', 'weekly', 42, 42],
+    ['secondary', 'short', 0, null]
+  ] as const)('preserves native %s %s quota at %s percent', (slot, kind, remaining, ringPercent) => {
+    const reading = codexReading(kind, remaining)
+    const compact = { ...freeCodex, [slot]: reading }
+    const full = {
+      ...compact,
+      quota: { version: 1 as const, status: 'ok' as const, plan: 'free', updatedAt: now, short: null, weekly: null, [kind]: reading.bucket }
+    }
+    for (const input of [compact, full]) {
+      const result = expectLegacyPresentation(remoteSlice(), input)
+      expect(result).toMatchObject({
+        percentOverride: null, liquidPercent: null,
+        ringPercent, ringVisible: ringPercent !== null, ringSource: ringPercent === null ? null : 'codex'
+      })
+      const surface = resolveCompanionQuotaSurface(remoteSlice(), input)
+      expect(surface.result.remoteKey).toBeNull()
+      expect(surface.presentation).toEqual(result)
+    }
+  })
+
+  it('blocks key fallback for Spark without treating a Spark week as an ordinary week', () => {
+    const spark: CodexQuotaReading = {
+      ...codexReading('weekly', 82), family: 'spark', label: 'Spark Weekly', longLabel: 'Spark 周额度'
+    }
+    const surface = resolveCompanionQuotaSurface(remoteSlice(), { ...freeCodex, primary: spark })
+    expect(surface.result).toMatchObject({ remoteKey: null, currentWeekly: null, nativeQuota: null })
+    expect(surface.presentation).toMatchObject({ ringVisible: false, ringPercent: null, percentOverride: null })
+  })
+
+  it('prefers a complete native snapshot over a conflicting compact week and retains reset freshness', () => {
+    const supplied = { ...freeCodex, secondary: codexReading('weekly', 95) }
+    const weekly = { ...codexReading('weekly', 33).bucket, resetAt: now }
+    const surface = resolveCompanionQuotaSurface(remoteSlice(), {
+      ...supplied, quota: { version: 1, status: 'ok', plan: 'free', short: null, weekly, updatedAt: now }
     })
-    expect(result.percentOverride).toBeNull()
-    expect(result.ringPercent).toBeNull()
-    expect(result.liquidPercent).toBeNull()
+    expect(surface.result.currentWeekly).toEqual({ percent: 33, resetAt: now, stale: true })
+    expect(surface.presentation).toMatchObject({ ringSource: 'codex', ringPercent: 33, quotaStale: true, remoteLimit: null })
   })
 
   it.each([
-    ['grok', '7 days'],
-    ['remote-magpie/grok', '7 days'],
-    ['cursor', 'Cursor Models'],
-    ['cursor', 'Other Models'],
-    ['remote-magpie/cursor', 'Cursor Models'],
-    ['remote-magpie/cursor', 'Other Models']
-  ])('blocks replacement for raw %s / %s agent quota including real zero', (provider, name) => {
+    ['grok', '7 days', 'grok', 'Grok 50%'],
+    ['remote-magpie/grok', '7 days', 'grok', 'Grok 50%'],
+    ['cursor', 'Cursor Models', 'cursor-models', 'Cursor 50%，部分数据'],
+    ['cursor', 'Other Models', 'cursor-other', 'Cursor 50%，部分数据'],
+    ['remote-magpie/cursor', 'Cursor Models', 'cursor-models', 'Cursor 50%，部分数据'],
+    ['remote-magpie/cursor', 'Other Models', 'cursor-other', 'Cursor 50%，部分数据']
+  ])('blocks replacement for raw %s / %s agent quota including real zero', (provider, name, key, hint) => {
     for (const remaining of [0, 50]) {
-      expectLegacyPresentation(remoteSlice({
-        magpieQuota: {
-          providers: [keyCard, { provider, windows: [{ name, remaining }] }],
-          status: 'ok',
-          updatedAt: 1
-        }
-      }))
+      const agent = { provider, windows: [{ name, remaining }] }
+      const withAgent = (providers: MagpieQuotaProvider[]) => remoteSlice({
+        magpieQuota: { providers, status: 'ok', updatedAt: now }
+      })
+      const result = resolveCompanionWaterBallPresentation(withAgent([keyCard, agent]), freeCodex)
+      expect(result).toEqual(resolveCompanionWaterBallPresentation(withAgent([agent]), freeCodex))
+      expect(result).toMatchObject({ remoteLimit: null, percentOverride: null, ringPercent: null, liquidPercent: null })
+      expect(result.quotaHint).toBe(remaining ? hint : '')
+      expect(result.quotaGrid.cells).toEqual(remaining
+        ? [expect.objectContaining({ key, kind: 'percent', percent: 50, text: '50%' })] : [])
     }
   })
 
@@ -490,7 +542,7 @@ describe('water ball Magpie remote limit fallback', () => {
     }))
   })
 
-  it.each(['codex', 'remote-magpie/codex'])('fills only an empty ring from a visible %s weekly percent', (provider) => {
+  it.each(['codex', 'remote-magpie/codex'])('fills only a missing or exhausted Codex ring from a visible %s weekly percent', (provider) => {
     const snapshot = remoteSlice({
       magpieQuota: {
         providers: [keyCard, { provider, windows: [{ name: '7 days', remaining: 50 }] }],
@@ -507,7 +559,9 @@ describe('water ball Magpie remote limit fallback', () => {
       expect(result.percentOverride).toBeNull()
       expect(result.liquidPercent).toBeNull()
       expect(result.remoteLimit).toBeNull()
-      expect(result.ariaSuffix).toBe('，Magpie Codex 7 天剩余 50%')
+      expect(result.ariaSuffix).toBe('，周环 50%')
+      expect(result.ringSource).toBe('magpie')
+      expect(result.ringReason).toBe(codex === freeCodex ? 'native-weekly-missing' : 'native-weekly-exhausted')
       expect(result.quotaHint).toBe('')
       expect(result.ringPercent).toBe(50)
       expect(result.quotaGrid.cells.find((cell) => cell.key === 'token')).toBeUndefined()
@@ -515,23 +569,47 @@ describe('water ball Magpie remote limit fallback', () => {
     }
   })
 
+  it('keeps only the surviving grid details after the Codex week moves to the ring', () => {
+    const providers = [
+      { provider: 'codex', windows: [{ name: '7 days', remaining: 50 }] },
+      { provider: 'grok', windows: [{ name: '7 days', remaining: 25 }] }
+    ]
+    const { presentation } = resolveCompanionQuotaSurface(remoteSlice({
+      magpieQuota: { providers, status: 'ok', updatedAt: now }
+    }), freeCodex)
+    expect(presentation).toMatchObject({
+      ringSource: 'magpie', ringPercent: 50, ariaSuffix: '，周环 50%', quotaHint: 'Grok 25%',
+      quotaGrid: { layout: 'one', ariaSuffix: '，Grok 25%', cells: [{ key: 'grok', percent: 25 }] }
+    })
+  })
+
   it('keeps a native weekly reading ahead of the centre Magpie Codex percent', () => {
-    const result = resolveCompanionWaterBallPresentation(remoteSlice({
+    const snapshot = remoteSlice({
       magpieQuota: {
         providers: [keyCard, { provider: 'codex', windows: [{ name: '7 days', remaining: 100 }] }],
         status: 'ok',
         updatedAt: 1
       }
-    }), { ...freeCodex, secondary: codexReading('weekly', 40) })
-    expect(result.percentOverride).toBeNull()
-    expect(result.liquidPercent).toBeNull()
-    expect(result.remoteLimit).toBeNull()
-    expect(result.ringPercent).toBeNull()
-    expect(result.quotaGrid.cells.find((cell) => cell.key === 'token')).toMatchObject({ kind: 'percent', percent: 100 })
+    })
+    const weekly = codexReading('weekly', 40)
+    const compact = { ...freeCodex, secondary: weekly }
+    const full = {
+      ...compact,
+      quota: { version: 1 as const, status: 'ok' as const, plan: 'free', updatedAt: now, short: null, weekly: weekly.bucket }
+    }
+    for (const input of [compact, full]) {
+      const result = resolveCompanionWaterBallPresentation(snapshot, input)
+      expect(result).toMatchObject({
+        percentOverride: null, liquidPercent: null, remoteLimit: null,
+        ringSource: 'codex', ringVisible: true, ringPercent: 40, ringReason: 'native-weekly'
+      })
+      expect(result.quotaGrid.cells).toEqual([expect.objectContaining({ key: 'token', kind: 'percent', percent: 100 })])
+    }
   })
 
   it('does not replace a Claude ring with the centre Magpie Codex percent', () => {
     const result = resolveCompanionWaterBallPresentation(slice({
+      providers: { codex: false, claude: true, cursor: false },
       magpieQuota: {
         providers: [{ provider: 'codex', windows: [{ name: '7 days', remaining: 100 }] }],
         status: 'ok',
@@ -539,9 +617,26 @@ describe('water ball Magpie remote limit fallback', () => {
       }
     }))
     expect(result.ringPercent).toBe(45)
+    expect(result.ringSource).toBe('claude')
     expect(result.liquidPercent).toBe(70)
     expect(result.percentOverride).toBe(45)
     expect(result.quotaGrid.cells.find((cell) => cell.key === 'token')).toMatchObject({ kind: 'percent', percent: 100 })
+  })
+
+  it('uses Magpie on a missing mixed Codex ring without moving it onto a Claude-only ring', () => {
+    const magpieQuota = { providers: [{ provider: 'codex', windows: [{ name: '7 days', remaining: 100 }] }], status: 'ok' as const, updatedAt: now }
+    const mixed = resolveCompanionWaterBallPresentation(slice({ magpieQuota }), freeCodex)
+    expect(mixed).toMatchObject({ ringSource: 'magpie', ringPercent: 100, liquidPercent: 70, percentOverride: 45, remoteLimit: null })
+    expect(mixed.quotaGrid.cells).toEqual([])
+    const providers = { codex: false, claude: true, cursor: false }
+    const zero = resolveCompanionWaterBallPresentation(slice({
+      providers, magpieQuota, claudeQuota: normalizeClaudeQuota({ seven_day: { used_percentage: 100 } })
+    }))
+    expect(zero).toMatchObject({ ringSource: 'claude', ringVisible: true, ringPercent: 0 })
+    const missing = resolveCompanionWaterBallPresentation(slice({
+      providers, magpieQuota, claudeQuota: normalizeClaudeQuota({ five_hour: { used_percentage: 30 } })
+    }))
+    expect(missing).toMatchObject({ ringVisible: false, ringPercent: null, ringSource: null })
   })
 
   it.each(['codex', 'remote-magpie/codex'])('blocks replacement for a %s token balance including real zero', (provider) => {
@@ -573,14 +668,22 @@ describe('water ball Magpie remote limit fallback', () => {
         providers: [
           keyCard,
           { provider: 'remote-magpie/codex', plan: 'free', windows: [{ name: '30 days', remaining: 100 }] },
-          { provider: 'cursor', windows: [{ name: 'Total', remaining: 100 }] },
+          { provider: 'cursor', windows: [{ name: 'Total', unlimited: true, remaining: 100 }] },
           { provider: 'remote-magpie/deepseek', balance: '12000 credits' }
         ],
         status: 'ok',
         updatedAt: 1
       }
     }), freeCodex)
-    expect(result).toMatchObject({ percentOverride: 67, ringPercent: 67, remoteLimit: { remainingPercent: 67.49 } })
+    expect(result).toMatchObject({ percentOverride: 67.49, ringPercent: 67.49, remoteLimit: { remainingPercent: 67.49 } })
+  })
+
+  it.each(['Total', 'Free usage', 'Grok Bot'])('blocks the key on a hidden Cursor %s reading', (name) => {
+    for (const remaining of [0, 100]) {
+      const providers = [keyCard, { provider: 'cursor', windows: [{ name, remaining }] }]
+      const result = expectLegacyPresentation(remoteSlice({ magpieQuota: { providers, status: 'ok', updatedAt: now } }))
+      expect(result.quotaGrid.cells).toEqual([])
+    }
   })
 
   it.each([
@@ -606,15 +709,15 @@ describe('water ball Magpie remote limit fallback', () => {
 
   it('removes the fallback when a native zero reading recovers and restores it when native readings disappear', () => {
     const snapshot = remoteSlice()
-    expect(resolveCompanionWaterBallPresentation(snapshot, freeCodex).percentOverride).toBe(67)
+    expect(resolveCompanionWaterBallPresentation(snapshot, freeCodex).percentOverride).toBe(67.49)
     expectLegacyPresentation(snapshot, { ...freeCodex, primary: codexReading('short', 0) })
     expectLegacyPresentation(snapshot, { ...freeCodex, secondary: codexReading('weekly', 0) })
     expect(resolveCompanionWaterBallPresentation(snapshot, { ...freeCodex, primary: null, secondary: null }))
-      .toMatchObject({ percentOverride: 67, ringPercent: 67, liquidPercent: null, remoteLimit: { stale: false } })
+      .toMatchObject({ percentOverride: 67.49, ringPercent: 67.49, liquidPercent: null, remoteLimit: { stale: false } })
   })
 
   it('removes the fallback when hidden agent zero data appears and restores it after that data disappears', () => {
-    expect(resolveCompanionWaterBallPresentation(remoteSlice(), freeCodex).percentOverride).toBe(67)
+    expect(resolveCompanionWaterBallPresentation(remoteSlice(), freeCodex).percentOverride).toBe(67.49)
     const blocked = expectLegacyPresentation(remoteSlice({
       magpieQuota: {
         providers: [keyCard, { provider: 'cursor', windows: [{ name: 'Other Models', remaining: 0 }] }],
@@ -653,11 +756,11 @@ describe('water ball Magpie remote limit fallback', () => {
 
   it('drops the fallback after account changes and restores it only after free status is confirmed again', () => {
     const snapshot = remoteSlice()
-    expect(resolveCompanionWaterBallPresentation(snapshot, freeCodex).percentOverride).toBe(67)
+    expect(resolveCompanionWaterBallPresentation(snapshot, freeCodex).percentOverride).toBe(67.49)
     expectLegacyPresentation(snapshot, { quota: { plan: 'plus', status: 'ok' } })
     expectLegacyPresentation(snapshot, { quota: { plan: 'free', status: 'loading' } })
     expectLegacyPresentation(snapshot, { quota: { plan: 'free', status: 'error' } })
-    expect(resolveCompanionWaterBallPresentation(snapshot, freeCodex).percentOverride).toBe(67)
+    expect(resolveCompanionWaterBallPresentation(snapshot, freeCodex).percentOverride).toBe(67.49)
   })
 })
 
@@ -908,16 +1011,21 @@ describe('single-row quota strip', () => {
     expect(strip.groups[0].chips.map((chip) => chip.shortLabel)).toEqual(['周'])
   })
 
-  it('keeps the Magpie token fallback when the weekly percent is exhausted', () => {
-    const strip = buildCompanionQuotaStrip([], slice({
+  it('keeps Token in the grid without a duplicate chip or a borrowed weekly reset', () => {
+    const snapshot = slice({
       providers: { codex: true, claude: false, cursor: false },
       magpieQuota: {
         providers: [{ provider: 'codex', balance: '12000 credits', windows: [{ name: '7 days', remaining: 0, resetsAt: '2026-11-18T00:00:00Z' }] }],
         status: 'ok',
         updatedAt: 1
       }
-    }))
-    expect(strip.groups[0].chips.map((chip) => chip.shortLabel)).toEqual(['M·Token'])
+    })
+    const strip = buildCompanionQuotaStrip([], snapshot)
+    expect(strip.groups[0].chips).toEqual([])
+    const { result, presentation } = resolveCompanionQuotaSurface(snapshot, { now: Date.parse('2026-11-10T00:00:00Z') })
+    expect(presentation.quotaGrid.cells).toEqual([expect.objectContaining({ key: 'token', kind: 'token', text: '1.2W' })])
+    expect(presentation).toMatchObject({ ringVisible: false, ringPercent: null })
+    expect(result.resets).toEqual([])
   })
 
   it('joins both providers into one ordered strip once claude is enabled', () => {
@@ -1362,5 +1470,158 @@ describe('float action hint placement', () => {
     expect(placed.placement).toBe('top')
     expect(placed.left).toBe(52)
     expect(placed.maxWidth).toBe(240)
+  })
+})
+
+describe('compact ordinary Codex weeks and Magpie account ownership', () => {
+  const now = Date.parse('2026-11-10T00:00:00Z')
+  const hour = 3_600_000
+  const aa = { emailDigest: 'a'.repeat(64), label: 'aa', workspaceName: 'lab' }
+  const bb = { emailDigest: 'b'.repeat(64), label: 'bb', workspaceName: 'lab' }
+  const plan = { status: 'ok' as const, plan: 'plus' }
+  const week = (remainingPercent: number, resetAt: number | null = now + 2 * hour) => ({
+    ...codexReading('weekly', remainingPercent), bucket: { remainingPercent, resetAt, windowMinutes: 10080 }
+  })
+  const short = { ...codexReading('short', 60), bucket: { remainingPercent: 60, resetAt: now + hour / 2, windowMinutes: 300 } }
+  const compact = { quota: plan, quotaAccount: aa, secondary: week(40), now }
+  const remote: MagpieQuotaProvider = {
+    provider: 'remote-magpie/codex', balance: '12000',
+    windows: [{ name: '7 days', remaining: 80, resetsAt: '2026-11-10T01:00:00Z' }]
+  }
+  function snapshot(...rows: [MagpieQuotaProvider, typeof aa | null][]) {
+    return slice({
+      providers: { codex: true, claude: false, cursor: false },
+      magpieQuota: {
+        providers: rows.map(([provider]) => provider), identities: rows.map(([, identity]) => identity),
+        status: 'ok', updatedAt: now
+      }
+    })
+  }
+
+  it('excludes the current week and balance in both sources and keeps only the other account in the centre', () => {
+    const data = snapshot(
+      [{ ...remote, provider: 'codex', windows: [{ name: '7 days', remaining: 90 }] }, aa],
+      [remote, aa],
+      [{ provider: 'remote-magpie/codex', windows: [{ name: '7 days', remaining: 20, resetsAt: '2026-11-10T05:00:00Z' }] }, bb]
+    )
+    const { result, presentation } = resolveCompanionQuotaSurface(data, compact)
+    expect(result.selection.codex).toMatchObject({
+      source: 'remote', percent: 20, accountCount: 1, candidateCount: 1, partial: false, resetAt: now + 5 * hour
+    })
+    expect(result.windows.filter((row) => row.excluded).map((row) => [row.source, row.window, row.emailDigest])).toEqual([
+      ['local', 'weekly', aa.emailDigest], ['local', 'balance', aa.emailDigest],
+      ['remote', 'weekly', aa.emailDigest], ['remote', 'balance', aa.emailDigest]
+    ])
+    expect(result.nativeQuota).toBeNull()
+    expect(result.resets).toMatchObject([{
+      category: 'codex', summary: '2H', detailText: 'aa-1110-1000-2H\nbb-1110-1300-5H', partial: false, stale: false
+    }])
+    expect(presentation).toMatchObject({ ringSource: 'codex', ringPercent: 40, quotaGrid: { cells: [{ kind: 'percent', percent: 20 }] } })
+    expect(resolveCompanionWaterBallPresentation(data, compact)).toEqual(presentation)
+  })
+
+  it('does not show the current balance or a partial placeholder when Magpie lacks a week', () => {
+    const { result, presentation } = resolveCompanionQuotaSurface(snapshot([{ ...remote, windows: [] }, aa]), compact)
+    expect(result.selection.codex).toBeNull()
+    expect(presentation.quotaGrid.cells).toEqual([])
+    expect(result.resets).toMatchObject([{ detailText: 'aa-1110-1000-2H', partial: false }])
+  })
+
+  it('retains the other balance without adding a reset or counting a missing week for the excluded account', () => {
+    const data = snapshot([{ ...remote, windows: [] }, aa], [{ ...remote, balance: '450', windows: [{ name: '7 days', remaining: 0 }] }, bb])
+    const { result } = resolveCompanionQuotaSurface(data, compact)
+    expect(result.selection.codex).toMatchObject({ kind: 'token', valueText: '450', candidateCount: 1, resetAt: null, partial: false })
+    expect(result.resets).toMatchObject([{ detailText: 'aa-1110-1000-2H', partial: false }])
+  })
+
+  it('does not refill a fresh native zero with a positive week from the same account', () => {
+    const { result } = resolveCompanionQuotaSurface(snapshot([remote, aa]), { ...compact, secondary: week(0) })
+    expect(result.ring).toMatchObject({ owner: 'codex', visible: true, percent: 0, resetAt: now + 2 * hour })
+    expect(result.selection.codex).toBeNull()
+    expect(result.resets).toMatchObject([{ summary: '2H', detailText: 'aa-1110-1000-2H' }])
+  })
+
+  it('replaces an expired compact week and its reset together even for a fresh zero with a balance', () => {
+    const fresh = { ...remote, windows: [{ name: '7 days', remaining: 0, resetsAt: '2026-11-10T03:00:00Z' }] }
+    const { result } = resolveCompanionQuotaSurface(snapshot([fresh, aa]), { ...compact, secondary: week(40, now) })
+    expect(result.currentWeekly).toEqual({ percent: 0, stale: false, resetAt: now + 3 * hour })
+    expect(result.ring).toMatchObject({ owner: 'codex', visible: true, percent: 0, stale: false, resetAt: now + 3 * hour })
+    expect(result.selection.codex).toBeNull()
+    expect(result.resets).toMatchObject([{ summary: '3H', detailText: 'aa-1110-1100-3H', stale: false }])
+  })
+
+  it.each([
+    [now + 2 * hour, '2H', 'aa-1110-1000-2H', false],
+    [now, '待刷新', 'aa-1110-0800-待刷新', true],
+    [null, '—', 'aa-—-—', false]
+  ] as const)('keeps the native reset hint without Magpie at %s', (resetAt, summary, detailText, stale) => {
+    const { result } = resolveCompanionQuotaSurface(snapshot(), { ...compact, secondary: null, primary: week(40, resetAt) })
+    expect(result.currentWeekly).toEqual({ percent: 40, resetAt, stale })
+    expect(result.resets).toMatchObject([{ category: 'codex', summary, detailText, stale }])
+  })
+
+  it('shows the nearest ordinary reset once while keeping the weekly ring deadline', () => {
+    const { result } = resolveCompanionQuotaSurface(snapshot([remote, aa]), { ...compact, primary: short })
+    expect(result.ring.resetAt).toBe(now + 2 * hour)
+    expect(result.resets).toMatchObject([{ summary: '30M', detailText: 'aa-1110-0830-30M' }])
+  })
+
+  it('respects a full V1 empty week and a V2 ordinary zero over conflicting compact data', () => {
+    const data = snapshot([remote, aa])
+    const empty = { ...plan, version: 1 as const, updatedAt: now, weekly: null, short: null }
+    const v1 = resolveCompanionQuotaSurface(data, { ...compact, quota: empty }).result
+    expect(v1.nativeQuota).toBe(empty)
+    expect(v1.currentWeekly).toBeNull()
+    expect(v1.ring).toMatchObject({ owner: 'magpie', percent: 80 })
+    expect(v1.resets).toMatchObject([{ detailText: 'aa-1110-0900-1H' }])
+    const normal = { limitId: 'codex', limitName: 'Codex', family: 'normal' as const, weekly: week(0, now + 4 * hour).bucket, short: null }
+    const full = { ...empty, version: 2 as const, weekly: normal.weekly, normal, spark: [] }
+    const v2 = resolveCompanionQuotaSurface(data, { ...compact, quota: full }).result
+    expect(v2.nativeQuota).toBe(full)
+    expect(v2.ring).toMatchObject({ owner: 'codex', percent: 0, visible: true })
+    expect(v2.selection.codex).toBeNull()
+    expect(v2.resets).toMatchObject([{ detailText: 'aa-1110-1200-4H' }])
+  })
+
+  it('does not infer identity from a missing digest, another workspace or ambiguous candidates', () => {
+    const conflict = { ...aa, workspaceName: 'other' }
+    for (const data of [snapshot([remote, null]), snapshot([remote, conflict]), snapshot([remote, aa], [remote, conflict])]) {
+      const { result } = resolveCompanionQuotaSurface(data, { ...compact, secondary: week(40, now) })
+      expect(result.currentWeekly).toEqual({ percent: 40, resetAt: now, stale: true })
+      expect(result.selection.codex).toMatchObject({ source: 'remote', percent: 80 })
+      expect(result.windows.filter((row) => row.excluded)).toEqual([])
+    }
+  })
+
+  it('never uses a short window, Spark or a nonfinite compact week to exclude the account', () => {
+    const spark: CodexQuotaReading = { ...week(70), family: 'spark', label: 'Spark Weekly', longLabel: 'Spark 周额度' }
+    for (const secondary of [codexReading('short', 50), spark, week(NaN)]) {
+      const { result } = resolveCompanionQuotaSurface(snapshot([remote, aa]), { ...compact, secondary })
+      expect(result.currentWeekly).toBeNull()
+      expect(result.selection.codex).toMatchObject({ kind: 'percent', percent: 80, accountCount: 1 })
+      expect(result.ring).toMatchObject({ owner: 'magpie', percent: 80 })
+    }
+  })
+
+  it.each(['compact', 'full'])('keeps one nearest reset for a %s short window and a confirmed Magpie week', (shape) => {
+    const full = { ...plan, version: 1 as const, short: short.bucket, weekly: null, updatedAt: now }
+    const quota = shape === 'compact' ? plan : full
+    const input = { quota, primary: short, now, quotaAccount: aa }
+    const same = resolveCompanionQuotaSurface(snapshot([remote, aa]), input).result
+    expect(same.ring).toMatchObject({ owner: 'magpie', percent: 80, resetAt: now + hour })
+    expect(same.resets[0].detailText).toBe('aa-1110-0830-30M')
+    expect(same.resets).toMatchObject([{ summary: '30M', details: [{ windowLabel: '短' }] }])
+    const later = { ...short, bucket: { ...short.bucket, resetAt: now + 4 * hour } }
+    const laterQuota = shape === 'compact' ? plan : { ...full, short: later.bucket }
+    const earlierWeek = resolveCompanionQuotaSurface(snapshot([remote, { ...aa, workspaceName: '' }]), {
+      ...input, primary: later, quota: laterQuota
+    }).result
+    expect(earlierWeek.resets).toMatchObject([{
+      summary: '1H', detailText: 'aa-1110-0900-1H', details: [{ windowLabel: '周' }]
+    }])
+    const other = resolveCompanionQuotaSurface(snapshot([remote, bb]), input).result
+    expect(other.resets).toMatchObject([{ detailText: 'aa-1110-0830-30M\nbb-1110-0900-1H' }])
+    const conflict = resolveCompanionQuotaSurface(snapshot([remote, { ...aa, workspaceName: 'other' }]), input).result
+    expect(conflict.resets).toMatchObject([{ detailText: 'aa-1110-0830-30M\naa-1110-0900-1H' }])
   })
 })

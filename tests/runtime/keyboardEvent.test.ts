@@ -2,6 +2,29 @@ import { describe, expect, it, vi } from 'vitest'
 import { activeInputRoleFromTarget, blockHandledShortcutEvent, isEditableTarget, shortcutFromEvent, shouldEnableShiftPreview } from '../../src/runtime/keyboardEvent'
 
 describe('keyboard event runtime', () => {
+  it('never turns modifiers, composition, releases or already handled input into a chord', () => {
+    for (const init of [
+      { key: 'Shift', shiftKey: true }, { key: 'Meta', metaKey: true },
+      { key: 'Control', ctrlKey: true }, { key: 'Alt', altKey: true },
+      { key: 'AltGraph', ctrlKey: true, altKey: true },
+      { key: 'Shift', metaKey: true, shiftKey: true, altKey: true },
+      { key: 'Dead', code: 'KeyE', altKey: true },
+      { key: 'Process', code: 'KeyF' }, { key: 'Unidentified', code: 'Digit1' },
+      { key: 'f', code: 'KeyF', keyCode: 229 }, { key: 'Enter', isComposing: true },
+      { key: 's', metaKey: true, ctrlKey: true },
+      { key: 's', ctrlKey: true, altKey: true, getModifierState: (key: string) => key === 'AltGraph' },
+      { key: '€', code: 'KeyE', ctrlKey: true, altKey: true, getModifierState: (key: string) => key === 'AltGraph' },
+      { key: 'Escape', defaultPrevented: true }, { key: 'f', type: 'keyup' }
+    ]) {
+      const event = { type: 'keydown', ...init, preventDefault: vi.fn(), stopPropagation: vi.fn(), stopImmediatePropagation: vi.fn() } as unknown as KeyboardEvent
+      expect(shortcutFromEvent(event), init.key).toBe('')
+      blockHandledShortcutEvent(event)
+      expect(event.preventDefault).not.toHaveBeenCalled()
+      expect(event.stopPropagation).not.toHaveBeenCalled()
+      expect(event.stopImmediatePropagation).not.toHaveBeenCalled()
+    }
+  })
+
   it('normalizes Escape and blocks host propagation after runtime handles it', () => {
     const event = {
       key: 'Escape',
@@ -48,6 +71,8 @@ describe('keyboard event runtime', () => {
   })
 
   it('enables shift preview only while Shift is held without command modifiers', () => {
+    expect(shouldEnableShiftPreview({ key: 'Shift', shiftKey: true, altKey: true } as KeyboardEvent)).toBe(false)
+    expect(shouldEnableShiftPreview({ key: 'Shift', shiftKey: true, isComposing: true } as KeyboardEvent)).toBe(false)
     expect(shouldEnableShiftPreview({
       key: 'Shift',
       ctrlKey: false,
@@ -91,6 +116,15 @@ describe('keyboard event runtime', () => {
     } as unknown as KeyboardEvent
 
     expect(shortcutFromEvent(event)).toBe('Ctrl+Alt+S')
+  })
+
+  it('preserves a plain Ctrl+Alt chord when the host reports Alt as AltGraph too', () => {
+    const chord = { ctrlKey: true, altKey: true, getModifierState: (key: string) => ['Control', 'Alt', 'AltGraph'].includes(key) }
+    for (const key of ['j', 'x', 'k']) {
+      const event = { ...chord, key, code: 'Key' + key.toUpperCase() } as KeyboardEvent
+      expect(shortcutFromEvent(event)).toBe('Ctrl+Alt+' + key.toUpperCase())
+    }
+    expect(shortcutFromEvent({ ...chord, key: 'Enter', code: 'Enter' } as KeyboardEvent)).toBe('Ctrl+Alt+Enter')
   })
 
   it('treats role=textbox nodes as editable targets for global shortcuts', () => {

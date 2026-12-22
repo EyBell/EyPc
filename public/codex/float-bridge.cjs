@@ -42,11 +42,24 @@ const CODEX_FLOAT_WINDOW_TITLE = 'EyPc Codex'
 const CODEX_FLOAT_WINDOW_SLOT = '__eypcCodexFloatWindow'
 const CODEX_FLOAT_TASK_PHASES = new Set(['running', 'waiting-input', 'waiting-approval', 'completed', 'stopped', 'unknown'])
 const CODEX_FLOAT_TASK_GROUPS = new Set(['pinned', 'input', 'active', 'unknown', 'stopped', 'unread', 'completed'])
+const CODEX_FLOAT_TASK_TABS = new Set(['dynamic', 'completed', 'hidden', 'projects'])
 function expectedVisiblePin(task) {
   if (task?.localPin === true) return { pinSource: 'local', pinned: true }
   if (task?.providerPin === true) return { pinSource: 'native', pinned: true }
   if (task?.providerPin === false || task?.providerPinFreshness === 'verifying') return { pinSource: 'none', pinned: false }
   return null
+}
+
+function matchesVisibleTaskTab(taskPackage, task, tab, group) {
+  if (!task) return false
+  if (tab === 'dynamic') {
+    return CODEX_FLOAT_TASK_GROUPS.has(group) && group === task.dynamicGroup
+      && Array.isArray(taskPackage.views?.groups?.[group]) && taskPackage.views.groups[group].includes(task.key)
+  }
+  if (group) return false
+  if (tab === 'completed') return !task.hidden && !task.paused && task.phase === 'completed'
+  if (tab === 'hidden') return task.hidden === true || task.paused === true
+  return tab === 'projects' && !task.hidden && !task.paused
 }
 
 const CODEX_FLOAT_CHANNELS = {
@@ -140,6 +153,7 @@ function createCodexFloatBridge(dependencies = {}) {
   let codexFloatPresentationKey = ''
   let codexFloatPresentationId = 0
   let codexFloatPresentedId = 0
+  let codexFloatPresentedTaskRevision = 0
   let codexFloatWindowLoaded = false
   let codexFloatGeometryReady = false
   let codexFloatWindowShown = false
@@ -151,9 +165,13 @@ function createCodexFloatBridge(dependencies = {}) {
   let codexFloatBaseLastSentRevision = 0
   const codexFloatSentTaskRevisions = new Set()
   const codexFloatSentPresentationPackages = new Map()
+  const codexFloatPresentationTasks = new WeakMap()
   let codexFloatUnreportedRows = new Map()
   const codexFloatSemanticMismatches = new Map()
   let codexFloatVisibleRevision = 0
+  let codexFloatVisibleExpansionId = 0
+  let codexFloatVisibleTab = ''
+  let codexFloatVisibleDeferredSampled = false
   let codexFloatTaskLastSentRevision = 0
   let codexFloatTaskAppliedRevision = 0
   let codexFloatTaskPendingRevision = 0
@@ -659,6 +677,9 @@ function createCodexFloatBridge(dependencies = {}) {
     codexFloatUnreportedRows.clear()
     codexFloatSemanticMismatches.clear()
     codexFloatVisibleRevision = 0
+    codexFloatVisibleExpansionId = 0
+    codexFloatVisibleTab = ''
+    codexFloatVisibleDeferredSampled = false
     codexFloatTaskLastSentRevision = 0
     codexFloatTaskAppliedRevision = 0
     codexFloatTaskPendingRevision = 0
@@ -811,10 +832,14 @@ function createCodexFloatBridge(dependencies = {}) {
         codexFloatPresentationKey = presentationKey
         codexFloatPresentationId += 1
       }
+      const nativePresentation = nativeFloatPresentation(codexFloatWindow)
+      const latestTaskRevision = codexFloatTaskPackageRevision(companionTaskKernel?.getLatest?.() || companionTaskKernel?.getPackage?.() || codexFloatSnapshot?.taskSnapshot)
       codexFloatWindow.webContents.send(CODEX_FLOAT_CHANNELS.state, {
         presentationId: codexFloatPresentationId,
         expanded: codexFloatExpanded,
-        nativeVisible: codexFloatWindowShown && nativeFloatPresentation(codexFloatWindow).nativeVisible !== false,
+        nativeVisible: codexFloatWindowShown ? nativePresentation.nativeVisible : false,
+        nativeOpacity: nativePresentation.nativeOpacity,
+        latestTaskRevision,
         viewportSize: { width: bounds.width, height: bounds.height },
         windowGeneration: codexFloatWindowGeneration,
         geometrySequence: codexFloatGeometrySequence,
@@ -922,6 +947,7 @@ function createCodexFloatBridge(dependencies = {}) {
     codexFloatPresentationKey = ''
     codexFloatPresentationId = 0
     codexFloatPresentedId = 0
+    codexFloatPresentedTaskRevision = 0
     codexFloatWindowLoaded = false
     codexFloatGeometryReady = false
     codexFloatWindowShown = false
@@ -1243,6 +1269,7 @@ function createCodexFloatBridge(dependencies = {}) {
     codexFloatPresentationKey = ''
     codexFloatPresentationId = 0
     codexFloatPresentedId = 0
+    codexFloatPresentedTaskRevision = 0
     codexFloatWindowLoaded = false
     codexFloatGeometryReady = false
     codexFloatWindowShown = false
@@ -1447,6 +1474,14 @@ function createCodexFloatBridge(dependencies = {}) {
   function showPreparedCodexFloat() {
     if (!codexFloatWindowLoaded || !codexFloatGeometryReady || codexFloatWindowShown || !codexFloatAlive()
       || codexFloatPresentedId !== codexFloatPresentationId || !codexFloatPresentedId) return
+    if (codexFloatExpanded) {
+      const latest = companionTaskKernel?.getLatest?.() || companionTaskKernel?.getPackage?.() || codexFloatSnapshot?.taskSnapshot
+      if (codexFloatPresentedTaskRevision !== codexFloatTaskPackageRevision(latest)) {
+        pushCodexFloatTaskPackage(latest)
+        pushCodexFloatState()
+        return
+      }
+    }
     try {
       if (codexFloatActivationNeedsFocus && typeof codexFloatWindow.show === 'function') codexFloatWindow.show()
       else if (typeof codexFloatWindow.showInactive === 'function') codexFloatWindow.showInactive()
@@ -1622,7 +1657,11 @@ function createCodexFloatBridge(dependencies = {}) {
   }
 
   function beginCodexFloatTransition(expanded, pinned) {
-    if (usesParkedFloat()) {
+    if (expanded && !codexFloatExpanded) {
+      const latest = companionTaskKernel?.getLatest?.() || companionTaskKernel?.getPackage?.() || codexFloatSnapshot?.taskSnapshot
+      if (latest) pushCodexFloatTaskPackage(latest)
+    }
+    if (usesParkedFloat() && (!expanded || codexFloatExpanded)) {
       cancelCodexFloatTransition(false)
       if (!codexFloatAlive() || !codexFloatAnchor) return
       if (!resizeCodexFloat(expanded, false)) return
@@ -1790,8 +1829,17 @@ function createCodexFloatBridge(dependencies = {}) {
     ipc.on(CODEX_FLOAT_CHANNELS.presentationReady, (_event, payload) => {
       const source = record(payload)
       if (!codexFloatAlive() || source.windowGeneration !== codexFloatWindowGeneration
-        || source.id !== codexFloatPresentationId || codexFloatTransition || source.id <= codexFloatPresentedId) return
+        || source.id !== codexFloatPresentationId || codexFloatTransition
+        || source.id <= codexFloatPresentedId && (!codexFloatExpanded || source.packageRevision === codexFloatPresentedTaskRevision)) return
+      const latest = companionTaskKernel?.getLatest?.() || companionTaskKernel?.getPackage?.() || codexFloatSnapshot?.taskSnapshot
+      const latestRevision = codexFloatTaskPackageRevision(latest)
+      if (codexFloatExpanded && source.packageRevision !== latestRevision) {
+        pushCodexFloatTaskPackage(latest)
+        pushCodexFloatState()
+        return
+      }
       codexFloatPresentedId = source.id
+      codexFloatPresentedTaskRevision = codexFloatExpanded ? source.packageRevision : 0
       showPreparedCodexFloat()
       try { codexFloatWindow.webContents?.invalidate?.() } catch {}
     })
@@ -1800,6 +1848,15 @@ function createCodexFloatBridge(dependencies = {}) {
       const transition = codexFloatTransition
       if (!transition || source.id !== transition.id || source.windowGeneration !== transition.windowGeneration
         || transition.windowGeneration !== codexFloatWindowGeneration || !codexFloatAlive() || codexFloatDrag || codexFloatResize) return
+      if (transition.expanded) {
+        const latest = companionTaskKernel?.getLatest?.() || companionTaskKernel?.getPackage?.() || codexFloatSnapshot?.taskSnapshot
+        const latestRevision = codexFloatTaskPackageRevision(latest)
+        if (source.presentationId !== codexFloatPresentationId || source.packageRevision !== latestRevision) {
+          pushCodexFloatTaskPackage(latest)
+          pushCodexFloatState()
+          return
+        }
+      }
       clearTimeout(codexFloatTransitionTimer)
       codexFloatTransitionTimer = null
       let previousBounds
@@ -1895,13 +1952,99 @@ function createCodexFloatBridge(dependencies = {}) {
       const stage = source.stage
       if (!Number.isInteger(sentRevision) || sentRevision <= 0 || !Number.isInteger(currentRevision) || currentRevision < 0) return
       if (source.windowGeneration !== codexFloatWindowGeneration || !codexFloatSentTaskRevisions.has(sentRevision)) return
+      const sampledAt = Number.isSafeInteger(source.sampledAt) && source.sampledAt > 0 ? source.sampledAt : 0
+      const expansionId = Number.isSafeInteger(source.expansionId) && source.expansionId > 0 ? source.expansionId : 0
+      const presentationDetails = {
+        windowGeneration: codexFloatWindowGeneration,
+        ...(sampledAt ? { sampledAt } : {}),
+        ...(expansionId ? { expansionId } : {}),
+        hostAssetId: runtimeBuild?.hostAssetId,
+        rendererAssetId: runtimeBuild?.rendererAssetId,
+        builtAt: runtimeBuild?.builtAt
+      }
       const delivery = (outcome, revision, details, elapsed) => (recordTaskPresentation || runtimeDiagnostics.record)({
         level: elapsed > 250 ? 'info' : 'debug', scope: 'float-bridge', event: 'task-package-ack', outcome, count: revision, packageRevision: revision,
         ...(elapsed === undefined ? {} : { durationMs: elapsed, slowMs: 250 }),
-        details: { windowGeneration: codexFloatWindowGeneration, ...details }
+        details: { ...presentationDetails, ...details }
       })
       if (stage === 'received') {
         delivery('received', sentRevision)
+        return
+      }
+      if (stage === 'badges' || stage === 'frame') {
+        const taskPackage = codexFloatSentPresentationPackages.get(sentRevision)
+        if (!taskPackage || !sampledAt || !codexFloatAlive() || typeof recordTaskPresentation !== 'function'
+          || !runtimeBuild?.builtAt || source.builtAt !== runtimeBuild.builtAt
+          || source.hostAssetId !== runtimeBuild.hostAssetId || source.rendererAssetId !== runtimeBuild.rendererAssetId
+          || !['visible', 'mismatch', 'unconfirmed', 'hidden'].includes(source.outcome)) return
+        const native = nativeFloatPresentation(codexFloatWindow)
+        let outcome = source.outcome
+        if (!codexFloatWindowShown || native.nativeVisible === false || native.nativeOpacity === 0) outcome = 'hidden'
+        else if (outcome === 'visible' && (native.nativeVisible !== true || native.nativeOpacity === null)) outcome = 'unconfirmed'
+        if (stage === 'badges') {
+          if (!['ball', 'card', 'rail'].includes(source.layout) || !source.counts || typeof source.counts !== 'object') return
+          const counts = {}
+          const expectedCounts = {}
+          for (const key of ['active', 'input', 'unread']) {
+            const actual = source.counts[key]
+            const expected = taskPackage.views?.counts?.[key]
+            if (actual !== null && (!Number.isSafeInteger(actual) || actual < 0)) return
+            counts[key] = actual
+            expectedCounts[key] = Number.isSafeInteger(expected) && expected >= 0 ? expected : null
+          }
+          if (outcome === 'visible') {
+            if (Object.keys(counts).some(key => counts[key] === null || expectedCounts[key] === null)) outcome = 'unconfirmed'
+            else if (Object.keys(counts).some(key => counts[key] !== expectedCounts[key])) outcome = 'mismatch'
+          }
+          recordTaskPresentation({
+            level: outcome === 'mismatch' ? 'error' : 'info', scope: 'float-bridge',
+            event: 'float-badges-presented', outcome, packageRevision: sentRevision,
+            details: { ...presentationDetails, counts, expectedCounts, layout: source.layout }
+          })
+          return
+        }
+        if (!expansionId || !CODEX_FLOAT_TASK_TABS.has(source.tab)
+          || typeof source.firstFrame !== 'boolean' || typeof source.completeRoster !== 'boolean'
+          || !Number.isSafeInteger(source.renderedRevision) || source.renderedRevision < 0 || !Array.isArray(source.rows)) return
+        let tasksByKey = codexFloatPresentationTasks.get(taskPackage)
+        if (!tasksByKey) {
+          tasksByKey = new Map(taskPackage.tasks.map(task => [task.key, task]))
+          codexFloatPresentationTasks.set(taskPackage, tasksByKey)
+        }
+        let rowMismatch = source.renderedRevision !== sentRevision
+        const rows = source.rows.slice(0, 40).flatMap((row) => {
+          if (typeof row?.key !== 'string' || !row.key) return []
+          const task = tasksByKey.get(row.key)
+          const phase = CODEX_FLOAT_TASK_PHASES.has(row.phase) ? row.phase : ''
+          const group = CODEX_FLOAT_TASK_GROUPS.has(row.group) ? row.group : ''
+          const semanticRevision = Number.isSafeInteger(row.semanticRevision) && row.semanticRevision >= 0 ? row.semanticRevision : null
+          if (!task || semanticRevision !== task.semanticRevision || phase !== task.phase
+            || typeof row.group === 'string' && row.group !== group
+            || !matchesVisibleTaskTab(taskPackage, task, source.tab, group)) rowMismatch = true
+          return [{
+            key: row.key, semanticRevision, phase, group,
+            ...(typeof task?.provider === 'string' && task.provider ? { provider: task.provider } : {})
+          }]
+        })
+        if (rows.length !== source.rows.length || new Set(rows.map(row => row.key)).size !== rows.length) rowMismatch = true
+        const expectedKeys = source.tab === 'dynamic'
+          ? Object.values(taskPackage.views?.groups || {}).flat()
+          : source.tab === 'completed'
+            ? taskPackage.tasks.filter(task => !task.hidden && !task.paused && task.phase === 'completed').map(task => task.key)
+            : source.tab === 'hidden'
+              ? taskPackage.tasks.filter(task => task.hidden || task.paused).map(task => task.key) : null
+        const completeRoster = source.completeRoster && Array.isArray(expectedKeys)
+        if (completeRoster && (expectedKeys.length !== rows.length
+          || expectedKeys.some(key => !rows.some(row => row.key === key)))) rowMismatch = true
+        if (outcome !== 'hidden' && rowMismatch) outcome = 'mismatch'
+        recordTaskPresentation({
+          level: outcome === 'mismatch' ? 'error' : 'info', scope: 'float-bridge',
+          event: 'float-frame-presented', outcome, packageRevision: sentRevision,
+          details: {
+            ...presentationDetails, firstFrame: source.firstFrame, tab: source.tab, completeRoster,
+            renderedRevision: source.renderedRevision, rows
+          }
+        })
         return
       }
       if (stage === 'visible') {
@@ -1910,11 +2053,19 @@ function createCodexFloatBridge(dependencies = {}) {
           || !codexFloatAlive() || !codexFloatWindowShown || !codexFloatExpanded || codexFloatTransition
           || !runtimeBuild?.builtAt || source.builtAt !== runtimeBuild.builtAt
           || source.hostAssetId !== runtimeBuild.hostAssetId || source.rendererAssetId !== runtimeBuild.rendererAssetId
-          || !Array.isArray(source.keys)) return
+          || !CODEX_FLOAT_TASK_TABS.has(source.tab) || !Array.isArray(source.keys)) return
         const { nativeVisible, nativeOpacity } = nativeFloatPresentation(codexFloatWindow)
         if (nativeVisible === false || nativeOpacity === 0) return
-        if (codexFloatVisibleRevision !== sentRevision) {
+        if (codexFloatVisibleRevision !== sentRevision || codexFloatVisibleTab !== source.tab
+          || expansionId && codexFloatVisibleExpansionId !== expansionId) {
           codexFloatVisibleRevision = sentRevision
+          codexFloatVisibleExpansionId = expansionId
+          codexFloatVisibleTab = source.tab
+          codexFloatVisibleDeferredSampled = source.firstFrame === false
+          codexFloatSemanticMismatches.clear()
+          codexFloatUnreportedRows = new Map(taskPackage.tasks.map(task => [task.key, { task, partial: false }]))
+        } else if (source.firstFrame === false && !codexFloatVisibleDeferredSampled) {
+          codexFloatVisibleDeferredSampled = true
           codexFloatSemanticMismatches.clear()
           codexFloatUnreportedRows = new Map(taskPackage.tasks.map(task => [task.key, { task, partial: false }]))
         }
@@ -1935,6 +2086,8 @@ function createCodexFloatBridge(dependencies = {}) {
           const observedPinned = typeof row.pinned === 'boolean' ? row.pinned : null
           const observedContinue = typeof row.continueTask === 'boolean' ? row.continueTask : null
           const expectedContinue = task.capabilities?.continueTask === true
+          const observedReply = typeof row.pendingReply === 'boolean' ? row.pendingReply : null
+          const expectedReply = task.provider === 'codex' && task.phase === 'running' && task.pendingReply === true
           const expectedPin = expectedVisiblePin(task)
           const pinMismatch = Boolean(expectedPin) && (observedPinSource !== null || observedPinned !== null) && (
             (observedPinSource !== null && observedPinSource !== expectedPin.pinSource)
@@ -1942,6 +2095,9 @@ function createCodexFloatBridge(dependencies = {}) {
           )
           const continueMismatch = observedContinue !== null && observedContinue !== expectedContinue
           const rowDetails = {
+            tab: source.tab,
+            ...(expectedReply || observedReply ? { expectedPendingReply: expectedReply } : {}),
+            ...(observedReply !== null && (expectedReply || observedReply) ? { pendingReply: observedReply } : {}),
             ...(observedGroup ? { group: observedGroup, expectedGroup } : {}),
             ...(observedPinSource === null ? {} : { pinSource: observedPinSource }),
             ...(expectedPin ? { expectedPinSource: expectedPin.pinSource, expectedPinned: expectedPin.pinned } : {}),
@@ -1949,16 +2105,17 @@ function createCodexFloatBridge(dependencies = {}) {
             ...(observedContinue === null ? {} : { continueTask: observedContinue, expectedContinueTask: expectedContinue })
           }
           if (observedRevision !== task.semanticRevision || observedPhase !== task.phase || pinMismatch || continueMismatch
-            || observedGroup && observedGroup !== expectedGroup) {
-            const signature = `${observedPhase}:${observedRevision}:${observedGroup}:${observedPinSource}:${observedPinned}:${observedContinue}`
+            || observedReply !== null && observedReply !== expectedReply
+            || typeof row.group === 'string' && row.group !== observedGroup
+            || !matchesVisibleTaskTab(taskPackage, task, source.tab, observedGroup)) {
+            const signature = `${observedPhase}:${observedRevision}:${observedGroup}:${observedPinSource}:${observedPinned}:${observedContinue}:${observedReply}`
             if (codexFloatSemanticMismatches.get(key) === signature) continue
             codexFloatSemanticMismatches.set(key, signature)
             recordTaskPresentation({
               level: 'error', scope: 'float-bridge', event: 'float-task-presented', outcome: 'mismatch',
               provider: typeof task.provider === 'string' && task.provider ? task.provider : 'codex', taskRef: task.key, phase: observedPhase,
               packageRevision: sentRevision, details: {
-                windowGeneration: codexFloatWindowGeneration, hostAssetId: runtimeBuild.hostAssetId,
-                rendererAssetId: runtimeBuild.rendererAssetId, builtAt: runtimeBuild.builtAt,
+                ...presentationDetails, ...(typeof source.firstFrame === 'boolean' ? { firstFrame: source.firstFrame } : {}),
                 expectedPhase: task.phase, semanticRevision: observedRevision, expectedSemanticRevision: task.semanticRevision,
                 ...rowDetails
               }
@@ -1967,18 +2124,19 @@ function createCodexFloatBridge(dependencies = {}) {
           }
           const pinPending = Boolean(expectedPin) && (observedPinSource === null || observedPinned === null)
           const continuePending = observedContinue === null
-          if (!pinPending && !continuePending) codexFloatUnreportedRows.delete(key)
-          else if (pending.partial && pending.continuePending === continuePending) continue
+          const replyPending = expectedReply && observedReply === null
+          if (!pinPending && !continuePending && !replyPending) codexFloatUnreportedRows.delete(key)
+          else if (pending.partial && pending.continuePending === continuePending && pending.replyPending === replyPending) continue
           else {
             pending.partial = true
             pending.continuePending = continuePending
+            pending.replyPending = replyPending
           }
           recordTaskPresentation({
             level: 'info', scope: 'float-bridge', event: 'float-task-presented', outcome: 'visible',
             provider: typeof task.provider === 'string' && task.provider ? task.provider : 'codex', taskRef: task.key, phase: observedPhase, turnStartedAt: task.turnStartedAt,
             packageRevision: sentRevision, details: {
-              windowGeneration: codexFloatWindowGeneration, hostAssetId: runtimeBuild.hostAssetId,
-              rendererAssetId: runtimeBuild.rendererAssetId, builtAt: runtimeBuild.builtAt,
+              ...presentationDetails, ...(typeof source.firstFrame === 'boolean' ? { firstFrame: source.firstFrame } : {}),
               complete: taskPackage.complete, codexHealth: taskPackage.providerHealth?.codex?.status,
               semanticRevision: task.semanticRevision,
               ...rowDetails

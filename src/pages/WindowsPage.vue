@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { AppWindow, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, Folder, FolderOpen, Keyboard, LoaderCircle, Pencil, Pin, Power, RefreshCw, ScrollText, ShieldAlert, SquareArrowOutUpRight, Star, X } from '@lucide/vue'
 import type { WindowRow } from '../domain/windowTree'
+import { consumeLocalShortcut, shortcutFromEvent } from '../runtime/keyboardEvent'
 import type { WindowsRuntimeSliceV7 } from '../runtime/feature/featureRuntimeSlices'
 import { quickJumpCommandTargetV7, useQuickJumpTargetV7 } from '../ui/quickJumpRegistry'
 
@@ -285,18 +286,16 @@ function onWindowRowDoubleClick(row: WindowRow) {
 function onWindowRowKeydown(event: KeyboardEvent) {
   if (showCandidateHint.value) return
   if (slotPickerSlot.value == null) return
-  if (event.key === 'Escape') {
-    event.preventDefault()
-    event.stopPropagation()
+  const shortcut = shortcutFromEvent(event)
+  if (shortcut === 'Escape') {
+    consumeLocalShortcut(event, 'Escape')
     exitSlotBinding()
     return
   }
-  if (event.key === 'Enter') {
-    event.preventDefault()
-    event.stopPropagation()
+  if (shortcut === 'Enter') {
     const focusedId = props.snapshot.focusedWindowId
     const row = props.snapshot.windowRows.find((r) => r.id === focusedId)
-    if (row) assignPickerRow(row)
+    if (row && consumeLocalShortcut(event, 'Enter')) assignPickerRow(row)
   }
 }
 

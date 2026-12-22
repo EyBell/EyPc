@@ -2,6 +2,7 @@
 
 const { PROVIDERS } = require('./provider-registry.cjs')
 const { normalizeOpenResult } = require('./open-handoff.cjs')
+const { isShortcutSource } = require('./shortcut-read.cjs')
 const { trace: freezeTrace } = require('../freeze-trace.cjs')
 const COMPANION_NAVIGATION_REVISION = 'companion-navigation-v6'
 const GROUP_ORDER = ['pinned', 'input', 'active', 'stopped', 'unread', 'completed']
@@ -162,6 +163,7 @@ function createCompanionNavigation(dependencies = {}) {
   let lastOutcome = 'idle'
   let resultSequence = 0
   let operationSequence = 0
+  let selectionSequence = 0
   const pendingResults = []
   const resultListeners = new Set()
 
@@ -420,6 +422,11 @@ function createCompanionNavigation(dependencies = {}) {
     return kind || round ? `${kind}:${round}` : ''
   }
 
+  function protectedOrcaShortcut(request) {
+    return request?.target?.provider === 'orca' && isShortcutSource(request.source)
+      && Boolean(request.context?.orcaShortcut?.token)
+  }
+
   function sameDispatchedTarget(left, right) {
     const leftTarget = left?.target
     const rightTarget = right?.target
@@ -429,6 +436,8 @@ function createCompanionNavigation(dependencies = {}) {
     if (Boolean(leftContext) !== Boolean(rightContext)) return false
     if (leftContext && (leftContext.epoch !== rightContext.epoch || leftContext.incarnation !== rightContext.incarnation
       || leftContext.lifecycle !== rightContext.lifecycle)) return false
+    if ((protectedOrcaShortcut(left) || protectedOrcaShortcut(right))
+      && left.selectionSequence !== right.selectionSequence) return false
     return applicableRound(left) === applicableRound(right)
   }
 
@@ -487,6 +496,7 @@ function createCompanionNavigation(dependencies = {}) {
 
   function currentRequest(request) {
     if (disposed || !enabled || !enabledProviders.has(request.target.provider)) return false
+    if (protectedOrcaShortcut(request) && request.selectionSequence !== selectionSequence) return false
     if (request.cycle && !snapshot.cycleIndex.has(request.target.key)) return false
     return canOpenTarget(request)
   }
@@ -514,7 +524,7 @@ function createCompanionNavigation(dependencies = {}) {
         // Opening a row always publishes a result for Kernel focusedKey, but
         // only a currently eligible target owns the cycle cursor. An already
         // dispatched open cannot be recalled when its tier or visibility changes.
-        if (snapshot.cycleIndex.has(request.target.key)
+        if (request.preserveShortcutOpportunity !== true && snapshot.cycleIndex.has(request.target.key)
           && (settled ?? (!request.cycle || canOpenTarget(request)))) {
           cursorKey = request.target.key
           cursorDisplacedSide = ''
@@ -652,6 +662,8 @@ function createCompanionNavigation(dependencies = {}) {
     })
     return new Promise((resolve) => queueCycle({
       target,
+      selectedAt: Date.now(),
+      selectionSequence: ++selectionSequence,
       context: selection.context,
       source: selection.source,
       operationId: selection.operationId,
@@ -770,6 +782,8 @@ function createCompanionNavigation(dependencies = {}) {
     if (!target) return reject(unavailable('任务身份已失效，请刷新后重试', 'stale-target'))
     const request = {
       target,
+      selectedAt: Date.now(),
+      selectionSequence: ++selectionSequence,
       context: captureTarget(target),
       attention: input.attention,
       cacheOnly: input.cacheOnly === true,

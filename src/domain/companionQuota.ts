@@ -1,5 +1,6 @@
 import type { CodexQuotaAccountContext, CodexQuotaPool, CodexQuotaSnapshotV1 } from './codex'
 import type { ClaudeQuotaSnapshot, ClaudeQuotaWindowEntry } from './claude'
+import type { CodexQuotaReading } from './codexPresentation'
 import type { MagpieQuotaProvider, MagpieQuotaWindow } from './magpieQuota'
 import { acceptCompanionQuotaDisplayLabel } from './companionQuotaDisplayLabel'
 
@@ -116,6 +117,8 @@ export interface CompanionQuotaResult {
 }
 
 export interface CompanionQuotaInput {
+  /** Compact readings can accompany a plan/status-only snapshot. A full snapshot takes precedence. */
+  compact?: readonly (CodexQuotaReading | null | undefined)[]
   quota?: Pick<CodexQuotaSnapshotV1, 'plan' | 'status'> | CodexQuotaSnapshotV1 | null
   quotaAccount?: CodexQuotaAccountContext | null
   magpieProviders?: readonly MagpieQuotaProvider[] | null
@@ -216,7 +219,8 @@ export function companionResetText(resetAt: number | null, now: number, stale = 
   const duration = resetAt - now
   if (duration >= 86_400_000) return `${Math.floor(duration / 86_400_000)}D`
   if (duration >= 3_600_000) return `${Math.floor(duration / 3_600_000)}H`
-  return `${Math.max(1, Math.floor(duration / 60_000))}M`
+  if (duration <= 30 * 60_000) return `${Math.ceil(duration / 60_000)}M`
+  return `${Math.floor(duration / 60_000)}M`
 }
 export function companionResetDetailText(resetAt: number | null, now: number): string {
   if (resetAt === null) return '—'
@@ -344,10 +348,20 @@ function cursorReading(facts: readonly CompanionQuotaWindowFact[], source: Compa
 function isFullQuota(quota: CodexQuotaSnapshotV1 | Pick<CodexQuotaSnapshotV1, 'plan' | 'status'> | null | undefined): quota is CodexQuotaSnapshotV1 {
   return Boolean(quota && 'updatedAt' in quota && ('weekly' in quota || 'short' in quota || 'normal' in quota || 'spark' in quota))
 }
-function nativeFacts(quota: CodexQuotaSnapshotV1 | Pick<CodexQuotaSnapshotV1, 'plan' | 'status'> | null | undefined, account: CodexQuotaAccountContext | null, now: number): CompanionQuotaWindowFact[] {
-  if (!isFullQuota(quota)) return []
-  const normal: CodexQuotaPool = 'normal' in quota ? quota.normal : { limitId: 'codex', limitName: 'Codex', family: 'normal', short: quota.short, weekly: quota.weekly }
-  const spark = 'spark' in quota ? quota.spark : []
+function nativeFacts({ quota, quotaAccount: account, compact }: CompanionQuotaInput, now: number): CompanionQuotaWindowFact[] {
+  if (!quota) return []
+  const full = isFullQuota(quota) ? quota : null
+  const compactBucket = (kind: CodexQuotaReading['kind']) => {
+    const bucket = compact?.find((reading) => reading?.family === 'normal' && reading.kind === kind)?.bucket
+    return bucket && Number.isFinite(bucket.remainingPercent) ? bucket : null
+  }
+  // An explicit null in a full snapshot is authoritative. Only plan/status samples need compact windows.
+  const normal: CodexQuotaPool = full && 'normal' in full ? full.normal : {
+    limitId: 'codex', limitName: 'Codex', family: 'normal',
+    short: full ? full.short : compactBucket('short'),
+    weekly: full ? full.weekly : compactBucket('weekly')
+  }
+  const spark = full && 'spark' in full ? full.spark : []
   const rows: Array<[CodexQuotaPool, 'weekly' | 'short', string]> = []
   if (normal.weekly) rows.push([normal, 'weekly', '周'])
   if (normal.short) rows.push([normal, 'short', '短'])
@@ -361,7 +375,7 @@ function nativeFacts(quota: CodexQuotaSnapshotV1 | Pick<CodexQuotaSnapshotV1, 'p
     return [{
       category: 'codex' as const, source: 'local' as const, accountKey: `native:${pool.limitId}`, emailDigest: account?.emailDigest || '',
       workspaceName: account?.workspaceName || '', label: account?.label || '', window, windowLabel,
-      percent: clamp(bucket.remainingPercent), balance: null, resetAt: bucket.resetAt, readAt: quota.updatedAt || 0,
+      percent: clamp(bucket.remainingPercent), balance: null, resetAt: bucket.resetAt, readAt: full?.updatedAt || 0,
       stale: quota.status !== 'ok' || (bucket.resetAt !== null && bucket.resetAt <= now), partial: false, excluded: pool.family === 'spark',
       promax: false, last: true, order: -100 + index
     }]
@@ -387,15 +401,16 @@ function resetHintLine(fact: CompanionQuotaWindowFact, now: number): string {
   const resetAt = fact.resetAt
   if (resetAt === null) return `${account}-—-—`
   const remaining = resetAt - now
-  const countdown = remaining <= 0
-    ? '待刷新'
-    : remaining <= 30 * 60_000
-      ? `${Math.ceil(remaining / 60_000)}M`
-      : `${Math.max(1, Math.floor(remaining / 3_600_000))}H`
+  const countdown = remaining <= 30 * 60_000
+    ? companionResetText(resetAt, now)
+    : `${Math.max(1, Math.floor(remaining / 3_600_000))}H`
   return `${account}-${clock(resetAt)}-${countdown}`
 }
 
-function group(category: CompanionQuotaCategory, label: string, facts: CompanionQuotaWindowFact[], now: number, ambiguous: ReadonlySet<string>, partial = false): CompanionQuotaResetGroup | null {
+function group(
+  category: CompanionQuotaCategory, label: string, facts: CompanionQuotaWindowFact[], now: number,
+  ambiguous: ReadonlySet<string>, partial = false, currentAccountKeys?: ReadonlySet<string>
+): CompanionQuotaResetGroup | null {
   const seen = new Set<string>()
   const rows = facts.filter((fact) => fact.window !== 'balance').filter((fact) => {
     const identity = fact.emailDigest && fact.workspaceName && !ambiguous.has(fact.accountKey) ? `${fact.emailDigest}|${fact.workspaceName}` : fact.accountKey
@@ -405,10 +420,11 @@ function group(category: CompanionQuotaCategory, label: string, facts: Companion
     return true
   })
   if (!rows.length) return null
-  const accountRows = category === 'codex'
+  const accountRows = category === 'codex' || category === 'claude'
     ? [...rows.reduce((accounts, fact) => {
-        const current = accounts.get(fact.accountKey)
-        if (!current || ((fact.resetAt ?? Number.MAX_SAFE_INTEGER) < (current.resetAt ?? Number.MAX_SAFE_INTEGER))) accounts.set(fact.accountKey, fact)
+        const key = currentAccountKeys?.has(fact.accountKey) ? 'codex:current' : fact.accountKey
+        const current = accounts.get(key)
+        if (!current || ((fact.resetAt ?? Number.MAX_SAFE_INTEGER) < (current.resetAt ?? Number.MAX_SAFE_INTEGER))) accounts.set(key, fact)
         return accounts
       }, new Map<string, CompanionQuotaWindowFact>()).values()]
     : rows
@@ -502,7 +518,8 @@ export function resolveCompanionQuota(input: CompanionQuotaInput): CompanionQuot
   const status = input.magpieStatus ?? 'ok'
   const providers = input.magpieEnabled === false ? [] : [...(input.magpieProviders || [])]
   const codexEnabled = input.providers?.codex !== false
-  const native = codexEnabled ? nativeFacts(input.quota, input.quotaAccount || null, now) : []
+  const native = codexEnabled ? nativeFacts(input, now) : []
+  const compact = codexEnabled && input.quota && !isFullQuota(input.quota) ? input.compact : undefined
   const nativeWeekly = native.find((fact) => fact.accountKey === 'native:codex' && fact.window === 'weekly' && fact.windowLabel === '周')
     || native.find((fact) => fact.window === 'weekly' && fact.windowLabel === '周')
   const facts: CompanionQuotaWindowFact[] = []
@@ -597,6 +614,9 @@ export function resolveCompanionQuota(input: CompanionQuotaInput): CompanionQuot
   const currentWeeklyFact = currentWeekly && nativeWeekly
     ? { ...nativeWeekly, percent: currentWeekly.percent, resetAt: currentWeekly.resetAt, stale: currentWeekly.stale, excluded: false }
     : null
+  // A short window keeps the same account's Magpie week eligible, with one reset hint for both.
+  const nativeShort = native.find((fact) => fact.window === 'short' && !fact.excluded)
+  const currentResetKeys = nativeShort && new Set([nativeShort.accountKey, ...confirmedAccounts])
   const codexReset = [
     ...(currentWeeklyFact ? [currentWeeklyFact] : []),
     ...native.filter((fact) => fact.window === 'short' || fact.windowLabel.startsWith('Spark')),
@@ -605,7 +625,7 @@ export function resolveCompanionQuota(input: CompanionQuotaInput): CompanionQuot
   const enablement = input.providers
   const codexOnly = !enablement || (enablement.codex !== false && enablement.claude !== true && enablement.cursor !== true && enablement.orca !== true)
   const remoteKey = codexOnly && input.ringOwner !== 'claude' && !rawAgentEvidence
-    && native.length === 0
+    && native.length === 0 && !compact?.some(Boolean)
     && String(input.quota?.plan || '').trim().toLowerCase() === 'free'
     && input.quota?.status === 'ok'
     ? resolveCompanionRemoteKeyLimit(providers, status, now)
@@ -619,7 +639,7 @@ export function resolveCompanionQuota(input: CompanionQuotaInput): CompanionQuot
     })
   }
   const resets = [
-    group('codex', 'Codex', codexReset, now, ambiguous, Boolean(codex?.partial)),
+    group('codex', 'Codex', codexReset, now, ambiguous, Boolean(codex?.partial), currentResetKeys),
     group('grok', 'Grok', visible.filter((fact) => fact.category === 'grok' && fact.source === grok?.source), now, ambiguous),
     group('cursor', 'Cursor', cursorRows, now, ambiguous),
     group('claude', 'Claude', claude, now, ambiguous)

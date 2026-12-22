@@ -1,22 +1,38 @@
 import type { AppTabId } from '../domain/types'
-import { shortcutFromEvent as shortcutFromKeyboardEvent } from '../domain/shortcuts'
+import { isComposingKey, shortcutFromEvent as shortcutFromKeyboardEvent } from '../domain/shortcuts'
 import type { KeybindingContext } from './keybinding/keybindingRuntime'
 
 export type KeyboardInputRole = NonNullable<KeybindingContext['activeInputRole']>
+
+// The capture listener already resolved this layer's configurable commands.
+// Let native listeners see a miss without re-running a component's old default.
+const unresolvedShortcuts = new WeakSet<KeyboardEvent>()
+
+export function markUnmatchedShortcut(event: KeyboardEvent) {
+  unresolvedShortcuts.add(event)
+}
+
+export function canUseShortcutFallback(event: KeyboardEvent) {
+  return !unresolvedShortcuts.has(event)
+}
 
 export function shortcutFromEvent(event: KeyboardEvent): string {
   return shortcutFromKeyboardEvent(event)
 }
 
 export function shouldEnableShiftPreview(event: KeyboardEvent): boolean {
-  return event.shiftKey && !event.ctrlKey && !event.metaKey
+  return event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && !isComposingKey(event)
 }
 
 export function isEditableTarget(target: EventTarget | null): boolean {
   const element = target as HTMLElement | null
   if (!element) return false
   const tagName = typeof element.tagName === 'string' ? element.tagName.toUpperCase() : ''
-  return ['INPUT', 'TEXTAREA', 'SELECT'].includes(tagName) || element.isContentEditable === true || element.getAttribute?.('role') === 'textbox'
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tagName) || element.isContentEditable) return true
+  const role = element.getAttribute?.('role')
+  if (role === 'textbox' || role === 'searchbox' || element.closest?.('[role="textbox"], [role="searchbox"]')) return true
+  const editable = element.closest?.('[contenteditable]')?.getAttribute('contenteditable')
+  return editable != null && editable.toLowerCase() !== 'false'
 }
 
 export function activeInputRoleFromTarget(target: EventTarget | null, activeTab: AppTabId): KeyboardInputRole | undefined {
@@ -33,6 +49,8 @@ export function activeInputRoleFromTarget(target: EventTarget | null, activeTab:
   if (role === 'mqtt-config-subscription-editor') return 'mqtt-config-subscription-editor'
   if (role === 'mqtt-config-publish-editor') return 'mqtt-config-publish-editor'
   if (role === 'mqtt-connection-group-editor') return 'mqtt-connection-group-editor'
+  if (role === 'mqtt-editor') return 'mqtt-editor'
+  if (role === 'mqtt-record-editor') return 'mqtt-record-editor'
   if (role === 'mqtt-subscription-editor') return 'mqtt-subscription-editor'
   if (role === 'mqtt-favorite-editor') return 'mqtt-favorite-editor'
   if (role === 'favorite-containers') return 'favorite-containers'
@@ -46,8 +64,6 @@ export function activeInputRoleFromTarget(target: EventTarget | null, activeTab:
   if (role === 'port-search') return 'port-search'
   if (role === 'mqtt-search' || role === 'mqtt-record-search' || role === 'mqtt-template-search' || role === 'mqtt-history-search') return 'mqtt-search'
   if (role === 'mqtt-publish-editor') return 'mqtt-publish-editor'
-  if (role === 'mqtt-editor') return 'mqtt-editor'
-  if (role === 'mqtt-record-editor') return 'mqtt-record-editor'
   if (role === 'favorite-search') return 'favorite-search'
   if (role === 'favorite-group-search') return 'favorite-group-search'
   if (role === 'favorite-editor') return 'favorite-editor'
@@ -60,7 +76,17 @@ export function activeInputRoleFromTarget(target: EventTarget | null, activeTab:
 }
 
 export function blockHandledShortcutEvent(event: KeyboardEvent) {
+  if (!shortcutFromEvent(event)) return
   event.preventDefault()
   event.stopPropagation()
   event.stopImmediatePropagation()
+}
+
+/** Vue's key modifiers also match extra modifiers and IME confirmation. */
+export function consumeLocalShortcut(event: KeyboardEvent, ...shortcuts: string[]): boolean {
+  const shortcut = shortcutFromEvent(event)
+  if (!shortcut || !shortcuts.includes(shortcut)) return false
+  event.preventDefault()
+  event.stopPropagation()
+  return true
 }

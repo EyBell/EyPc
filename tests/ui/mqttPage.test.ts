@@ -45,8 +45,8 @@ describe('mqtt page layout', () => {
     expect(page).toContain("'data-operation-shortcut': shortcut || undefined")
     expect(page).toContain('mqtt-connection-group-inline-rename')
     expect(page).toContain("props.snapshot.mqttConnectionGroupDraft?.mode === 'rename' && props.snapshot.mqttConnectionGroupDraft.targetId === row.id")
-    expect(inlineRenameKeydown).toContain("if (event.shiftKey && !command && !event.altKey && key === 'escape') return")
-    expect(inlineRenameKeydown).toContain('event.stopPropagation()')
+    expect(inlineRenameKeydown).toContain("consumeLocalShortcut(event, 'Enter')")
+    expect(inlineRenameKeydown).not.toContain('event.stopPropagation()')
     expect(page).toContain(':data-mqtt-shortcut-hint="shortcutHintAttr(\'mqtt.connectionGroup.create\')"')
     expect(page).toContain('mqtt.connectionGroup.save')
     expect(page).toContain('mqtt.connectionTree.move')
@@ -55,8 +55,10 @@ describe('mqtt page layout', () => {
     expect(page).toContain("v-if=\"props.snapshot.mqttConnectionGroupDraft && props.snapshot.mqttConnectionGroupDraft.mode !== 'rename'\"")
     expect(page).toContain('所属分组')
     expect(page).toContain('@contextmenu.prevent="row.kind === \'group\' ? openConnectionGroupMenu(row) : row.config && openConnectionMenu(row.config)"')
-    expect(page).toContain('@keydown.left.exact.prevent.stop=')
-    expect(page).toContain('@keydown.right.exact.prevent.stop=')
+    expect(page).toContain('@keydown="handleConnectionRowKeydown($event, row)"')
+    expect(functionSource('handleConnectionRowKeydown')).toContain("consumeLocalShortcut(event, 'ArrowLeft', 'ArrowRight')")
+    expect(functionSource('handleConnectionRowKeydown')).toContain('event.target !== event.currentTarget')
+    expect(functionSource('handleSubscriptionKeydown')).toContain("consumeLocalShortcut(event, 'Delete', 'Backspace')")
     expect(page).not.toContain('@keydown.left.prevent.stop=')
     expect(page).not.toContain('@keydown.right.prevent.stop=')
     expect(page).toContain('mqtt.connection.toggleSelect')
@@ -337,6 +339,7 @@ describe('mqtt page layout', () => {
       'handleConfigEditorKeydown'
     ]) {
       const source = functionSource(handlerName)
+      expect(source).toContain('if (!isEditorShortcut(event)) return')
       expect(source).toContain('if (isPlainEscape(event, key))')
       expect(source).not.toMatch(/\n  event\.stopPropagation\(\)\n}/)
     }

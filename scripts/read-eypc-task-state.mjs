@@ -1,11 +1,13 @@
 import http from 'node:http'
 import { once } from 'node:events'
-import { readFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import bridge from '../preload/companion/task-state-bridge.cjs'
 import { EYPC_CORE_VERSION } from './eypc-core-version.mjs'
+import { createCaptureParts, readCaptureParts } from './eypc-state-capture-parts.mjs'
+import { checkExperience, pendingExperience, readExperience } from './eypc-visible-latency.mjs'
 
 const require = createRequire(import.meta.url)
 const { SCHEMA, HOST, SNAPSHOT_PATH, WATCH_PATH, readTaskStateEndpoint } = bridge
@@ -37,19 +39,24 @@ const CONNECTION_MODES = new Set(['normal', 'disconnected'])
 const HOT_UPDATE_LIMITS_MS = { normal: 2_000, disconnected: 5_000 }
 const TARGETED_DISPATCH_LIMIT_MS = 1_000
 const SAMPLE_SEGMENTS = new Set(['full', 'page', 'tail', 'targeted'])
-const PENDING_REASONS = new Set(['endpoint-unavailable', 'host-timeout', 'host-disconnected', 'host-unavailable', 'endpoint-mismatch', 'invalid-response', 'watch-behind', 'host-changed', 'window-changed', 'host-build-unverified', 'host-build-mismatch'])
+const PENDING_REASONS = new Set(['endpoint-unavailable', 'host-timeout', 'host-disconnected', 'host-unavailable', 'endpoint-mismatch', 'invalid-response', 'watch-behind', 'host-changed', 'window-changed', 'host-build-unverified', 'host-build-mismatch', 'capture-parts-gap', 'capture-parts-limit', 'capture-parts-range', 'capture-window-unverified'])
 const args = process.argv.slice(2)
 const watch = args.includes('--watch')
 const summary = args.includes('--summary')
 const checkVersion = args.includes('--check-version')
 const checkTransitions = args.includes('--check-transitions')
+const experienceCapture = args.includes('--experience-capture')
 const directory = args.find((arg) => arg.startsWith('--dir='))?.slice('--dir='.length)
 const expectFile = args.find((arg) => arg.startsWith('--expect='))?.slice('--expect='.length)
 const replayFile = args.find((arg) => arg.startsWith('--replay='))?.slice('--replay='.length)
+const capturePartsDir = args.find((arg) => arg.startsWith('--capture-parts='))?.slice('--capture-parts='.length)
+const partsArg = args.find((arg) => arg.startsWith('--parts='))?.slice('--parts='.length)
 const taskRefsArg = args.find((arg) => arg.startsWith('--task-refs='))
 const taskRefs = taskRefsArg ? new Set(taskRefsArg.slice('--task-refs='.length).split(',')) : null
 const knownArg = (arg) => arg === '--watch' || arg === '--summary' || arg === '--check-version' || arg === '--check-transitions'
-  || /^--dir=.+$/.test(arg) || /^--expect=.+$/.test(arg) || /^--replay=.+$/.test(arg) || arg.startsWith('--task-refs=')
+  || arg === '--experience-capture'
+  || /^--dir=.+$/.test(arg) || /^--expect=.+$/.test(arg) || /^--replay=.+$/.test(arg)
+  || /^--capture-parts=.+$/.test(arg) || /^--parts=.+$/.test(arg) || arg.startsWith('--task-refs=')
 
 function projectWatchSnapshot(event) {
   if (!taskRefs || event.type !== 'snapshot' || !Array.isArray(event.package?.tasks)) return event
@@ -179,6 +186,7 @@ async function observe(endpoint, readEndpoint, accept, streaming) {
     }
     return stopReason || 'host-disconnected'
   } catch (error) {
+    if (error.code === 'EYPC_CAPTURE_WRITE') throw error
     if (stopReason) return stopReason
     if (error.message === 'host-timeout') return error.message
     return error instanceof SyntaxError ? 'invalid-response' : 'host-disconnected'
@@ -294,7 +302,7 @@ function readForbidden(forbidden) {
 
 function readManifest(file) {
   const manifest = boundedJson(file, MAX_MANIFEST_BYTES)
-  assertKeys(manifest, new Set(['schema', 'hostGeneration', 'hostIdentity', 'deadlineMs', 'sloP95Ms', 'hotUpdate', 'segments', 'transitions', 'presentation', 'roster']))
+  assertKeys(manifest, new Set(['schema', 'hostGeneration', 'hostIdentity', 'deadlineMs', 'sloP95Ms', 'hotUpdate', 'segments', 'transitions', 'presentation', 'roster', 'nativeHistory']))
   if (manifest.schema !== 'eypc-task-transition-manifest-v1' || !HOST_GENERATION.test(manifest.hostGeneration)
     || !safeCount(manifest.deadlineMs)) throw new Error('manifest')
   if (manifest.hostIdentity !== undefined) {
@@ -311,7 +319,7 @@ function readManifest(file) {
       'turnStartedAt', 'terminalAt', 'semanticRevision', 'expectAt', 'expectAtPrecisionMs', 'hostReceivedAt', 'admittedAt', 'deadlineMs',
       'unread', 'memberUnread', 'planReady', 'continueTask', 'continueDispatchAllowed', 'forbidden', 'precisionMs', 'segment',
       'connectionMode', 'nativeEventRef', 'statusRequestedAt', 'statusReceivedAt', 'queuedAt', 'requestedAt',
-      'requestRef', 'requestEdge', 'requestClosedAt']))
+      'requestRef', 'requestEdge', 'requestClosedAt', 'experience']))
     if (!TRANSITION_ID.test(transition.id) || seen.has(transition.id) || !REF.test(transition.taskRef)
       || !PHASES.has(transition.phase) || !safeCount(transition.expectAt)) throw new Error('manifest')
     if (transition.expectAtPrecisionMs !== undefined && (![1, 1000].includes(transition.expectAtPrecisionMs)
@@ -347,10 +355,38 @@ function readManifest(file) {
       && transition.statusReceivedAt < transition.statusRequestedAt) throw new Error('manifest')
     if (transition.requestedAt !== undefined && transition.queuedAt !== undefined
       && transition.requestedAt < transition.queuedAt) throw new Error('manifest')
+    if (transition.experience !== undefined) readExperience(transition, { REF, GROUPS, PHASES, assertKeys, safeCount })
     seen.add(transition.id)
   }
   if (manifest.presentation !== undefined) readPresentation(manifest.presentation)
   if (manifest.roster !== undefined) readRoster(manifest.roster)
+  // Independent observations bound a state even when the corresponding
+  // transition is not itself being scored in this replay. Never derive these
+  // bounds from the EyPc package being checked.
+  if (manifest.nativeHistory !== undefined) {
+    if (!Array.isArray(manifest.nativeHistory) || manifest.nativeHistory.length > MAX_TRANSITIONS) throw new Error('manifest')
+    const refs = new Set()
+    for (const entry of manifest.nativeHistory) {
+      assertKeys(entry, new Set(['evidenceRef', 'source', 'taskRef', 'memberRef', 'turnRef', 'phase',
+        'memberPhase', 'turn', 'expectAt', 'expectAtPrecisionMs', 'throughAt', 'requestRef', 'requestEdge',
+        'unread', 'memberUnread', 'planReady', 'continueTask', 'continueDispatchAllowed']))
+      if (!REF.test(entry.evidenceRef) || refs.has(entry.evidenceRef)
+        || !['native-event', 'manual', 'recording'].includes(entry.source)
+        || !REF.test(entry.taskRef) || !REF.test(entry.memberRef) || !REF.test(entry.turnRef)
+        || !PHASES.has(entry.phase) || entry.memberPhase !== undefined && !PHASES.has(entry.memberPhase)
+        || entry.turn !== undefined && !TURNS.has(entry.turn)
+        || !positiveClock(entry.expectAt) || ![1, 1000].includes(entry.expectAtPrecisionMs)
+        || entry.expectAtPrecisionMs === 1000 && entry.expectAt % 1000 !== 0
+        || entry.throughAt !== undefined && (!positiveClock(entry.throughAt)
+          || entry.throughAt < entry.expectAt + entry.expectAtPrecisionMs - 1)
+        || entry.requestRef !== undefined && !REQUEST_REF.test(entry.requestRef)
+        || entry.requestEdge !== undefined && (!entry.requestRef || !REQUEST_EDGES.has(entry.requestEdge))) throw new Error('manifest')
+      for (const key of ['unread', 'memberUnread', 'planReady', 'continueTask', 'continueDispatchAllowed']) {
+        if (entry[key] !== undefined && typeof entry[key] !== 'boolean') throw new Error('manifest')
+      }
+      refs.add(entry.evidenceRef)
+    }
+  }
   if (!manifest.transitions.length && !manifest.presentation && !manifest.roster) throw new Error('manifest')
   return manifest
 }
@@ -720,7 +756,55 @@ function latestInventory(events, host, expected) {
   return inventory
 }
 
-function sawRollback(expected, events, deadlineMs, readClock = eventClock) {
+function turnStartRange(member) {
+  if (safeCount(member?.turnStartedSecond) && member.turnStartedSecond > 0
+    && member.turnStartedSecond <= Math.floor((Number.MAX_SAFE_INTEGER - 999) / 1000)) {
+    return [member.turnStartedSecond * 1000, member.turnStartedSecond * 1000 + 999]
+  }
+  const start = positiveClock(member?.turnStartedAt)
+  if (start === null || ![1, 1000].includes(member.turnStartedAtPrecisionMs)
+    || start > Number.MAX_SAFE_INTEGER - member.turnStartedAtPrecisionMs + 1) return null
+  return [start, start + member.turnStartedAtPrecisionMs - 1]
+}
+
+function earlierTurnReappeared(expected, events, readClock, nextChangeAt) {
+  if (!expected.memberRef || !expected.turnRef) return false
+  let baseline = null
+  let matched = null
+  let lastClock = 0
+  for (const event of events) {
+    if (Array.isArray(event.taskScope) && !event.taskScope.includes(expected.taskRef)) continue
+    const clock = readClock(event)
+    if (clock === null) continue
+    if (matched && (clock < lastClock || nextChangeAt !== null && clock >= nextChangeAt)) break
+    lastClock = clock
+    const task = event.package.tasks.find(candidate => candidate?.taskRef === expected.taskRef)
+    const members = Array.isArray(task?.codexMembers)
+      ? task.codexMembers.filter(member => member?.memberRef === expected.memberRef) : []
+    const member = members.length === 1 ? members[0] : null
+    if (clock < expected.expectAt) {
+      const range = turnStartRange(member)
+      baseline = member?.turnRef && member.turnRef !== expected.turnRef && range ? { turnRef: member.turnRef, range } : null
+      continue
+    }
+    if (!baseline) return false
+    if (!matched) {
+      const range = turnStartRange(member)
+      if (member?.turnRef === expected.turnRef && range && baseline.range[1] < range[0]
+        && compareTransition(task, expected) === 'match') matched = { signature: targetSignature(task, expected) }
+      continue
+    }
+    if (!member?.turnRef) break
+    if (member.turnRef === baseline.turnRef) {
+      const range = turnStartRange(member)
+      return Boolean(range && range[0] <= baseline.range[1] && range[1] >= baseline.range[0])
+    }
+    if (member.turnRef !== expected.turnRef || targetSignature(task, expected) !== matched.signature) break
+  }
+  return false
+}
+
+function sawRollback(expected, events, deadlineMs, readClock = eventClock, nextChangeAt = null) {
   if (!expected.turnRef && !Array.isArray(expected.forbidden)) return false
   const limit = expected.expectAt + deadlineMs
   let failed = false
@@ -741,7 +825,7 @@ function sawRollback(expected, events, deadlineMs, readClock = eventClock) {
     if (exactError) failed = true
     else if (failed && compared === 'match') return true
   }
-  return false
+  return earlierTurnReappeared(expected, events, readClock, nextChangeAt)
 }
 
 
@@ -842,19 +926,9 @@ function checkTransitionsAgainst(manifest, events, disconnectAfter = null, incom
       ...(expected.requestRef ? { requestRef: expected.requestRef, requestEdge: requestEdge(expected) } : {}) }
     const readClock = hotUpdate || expected.requestRef ? event => hotPublishedAt(event?.package) : eventClock
     const closingAt = expected.requestClosedAt
-    const identity = hotUpdate ? expected.nativeEventRef || JSON.stringify([
-      expected.taskRef, expected.memberRef, expected.turnRef, expected.phase, expected.memberPhase,
-      expected.turn, expected.unread, expected.memberUnread, expected.planReady, expected.continueTask,
-      expected.requestRef, expected.requestRef ? requestEdge(expected) : null
-    ]) : ''
     const requestScoped = expected.requestRef || ![expected.phase, expected.memberPhase].some(phase => WAITING_PHASES.has(phase))
-    const measured = !hotUpdate || expected.memberRef && expected.turnRef && requestScoped && CONNECTION_MODES.has(expected.connectionMode)
-    if (measured && identity && nativeEvents.has(identity)) {
-      duplicates += 1
-      items.push({ ...item, status: 'duplicate', reason: 'same-native-event' })
-      continue
-    }
-    if (measured && identity) nativeEvents.add(identity)
+    const measured = !hotUpdate || expected.expectAt > 0 && expected.memberRef && expected.turnRef
+      && requestScoped && CONNECTION_MODES.has(expected.connectionMode)
     if (!measured) {
       if (hotUpdate && dispatchTimedOut(events, manifest.hostGeneration, expected)) {
         item.status = 'dispatch-timeout'
@@ -1044,8 +1118,14 @@ function checkTransitionsAgainst(manifest, events, disconnectAfter = null, incom
           item.reason = 'field-unavailable'
         }
       } else {
-        if (sawWrongPackage) { item.intermediate = true; intermediate += 1 }
         const evidence = segmentProof(events, manifest.hostGeneration, expected, hotUpdate ? matched.event : null)
+        const native = hotUpdate ? nativeEventEvidence(events, manifest.hostGeneration, expected, matched.event) : null
+        if (hotUpdate && native.keys?.some(key => nativeEvents.has(key))) {
+          duplicates += 1
+          items.push({ ...item, status: 'duplicate', reason: 'same-native-event' })
+          continue
+        }
+        if (sawWrongPackage) { item.intermediate = true; intermediate += 1 }
         if (evidence === 'timeout') {
           item.status = 'dispatch-timeout'
           item.reason = 'dispatch-timeout'
@@ -1055,6 +1135,9 @@ function checkTransitionsAgainst(manifest, events, disconnectAfter = null, incom
         } else if (evidence === 'unverified') {
           item.status = 'pending'
           item.reason = 'evidence-unverified'
+        } else if (hotUpdate && !native.keys) {
+          item.status = 'pending'
+          item.reason = native.reason
         } else {
         const observedAt = readClock(matched.event)
         const latency = elapsedMs(expected.expectAt, observedAt)
@@ -1072,6 +1155,7 @@ function checkTransitionsAgainst(manifest, events, disconnectAfter = null, incom
           noteClose()
           if (delayedClose) item.closeDelayed = true
           if (latencyMin !== latency) item.latencyRangeMs = [latencyMin, latency]
+          if (hotUpdate) for (const key of native.keys) nativeEvents.add(key)
           samples.push(latency)
           lowerSamples.push(latencyMin)
           const sampleGroup = hotUpdate ? expected.connectionMode
@@ -1108,7 +1192,10 @@ function checkTransitionsAgainst(manifest, events, disconnectAfter = null, incom
       }
     }
     const deadline = safeCount(expected.deadlineMs) ? expected.deadlineMs : manifest.deadlineMs
-    if (sawRollback(expected, sameHost, deadline, readClock)) {
+    const nextChangeAt = manifest.transitions.reduce((next, candidate) =>
+      candidate.taskRef === expected.taskRef && candidate.memberRef && candidate.memberRef === expected.memberRef
+      && candidate.expectAt > expected.expectAt && (next === null || candidate.expectAt < next) ? candidate.expectAt : next, null)
+    if (sawRollback(expected, sameHost, deadline, readClock, nextChangeAt)) {
       item.rollback = true
       if (item.status === 'timely') {
         item.status = 'rollback'
@@ -1624,6 +1711,39 @@ function segmentProof(events, host, expected, packageEvent = null) {
   return 'match'
 }
 
+function nativeEventEvidence(events, host, expected, packageEvent) {
+  const packageRevision = packageRevisionOf(packageEvent)
+  if (packageRevision === null || packageRevision < 1) return { reason: 'native-event-unverified' }
+  const candidates = new Set()
+  for (const event of events) {
+    if (event.hostGeneration !== host || !event.inventory) continue
+    for (const sample of hotEvidenceSamples(event.inventory)) {
+      for (const member of Array.isArray(sample.members) ? sample.members : []) {
+        if (member?.memberRef !== expected.memberRef || member.turnRef !== expected.turnRef
+          || sample.taskRef !== expected.taskRef && member.taskRef !== expected.taskRef
+          || expected.requestRef && (member.requestRef !== expected.requestRef || member.requestEdge !== requestEdge(expected))
+          || !expected.requestRef && member.requestRef
+          || Object.hasOwn(member, 'admission') && member.admission !== 'admitted'
+          || !modeEvidenceCounts(sample, member, packageEvent, expected)
+          || !connectionSinceCounts(member, expected, packageEvent)) continue
+        const nativeAt = positiveClock(member.nativeEventAt)
+        if (Object.hasOwn(member, 'nativeEventAt') && nativeAt === null) continue
+        if (nativeAt !== null && (nativeAt < expected.expectAt
+          || nativeAt >= expected.expectAt + (expected.expectAtPrecisionMs || 1))) continue
+        const direction = expected.requestRef ? requestEdge(expected) === 'opened' ? 'opened' : 'closed' : ''
+        candidates.add(JSON.stringify([host, expected.taskRef, expected.memberRef, expected.turnRef,
+          expected.requestRef || null, direction, expected.requestRef ? null : nativeAt || sample.emittedAt]))
+      }
+    }
+  }
+  if (!candidates.size) return { reason: 'native-event-unverified' }
+  if (candidates.size > 1) return { reason: 'native-event-ambiguous' }
+  const keys = [`event:${[...candidates][0]}`]
+  if (!expected.requestRef) keys.push(`package:${JSON.stringify([host, expected.taskRef, expected.memberRef,
+    expected.turnRef, packageRevision])}`)
+  return { keys }
+}
+
 function targetedSummary(inventory) {
   const sample = [...targetedSamples(inventory)].reverse()[0]
   if (!sample) return null
@@ -1672,7 +1792,7 @@ function checkExpectedHostBuild(manifest, events) {
   return builds.includes('same-content') ? 'same-content' : 'match'
 }
 
-function evaluateTransitions(manifest, events, disconnectAfter = null, incompleteReplay = false) {
+function evaluateTransitions(manifest, events, disconnectAfter = null, incompleteReplay = false, isReplay = false) {
   const hostBuild = manifest.hostIdentity ? checkExpectedHostBuild(manifest, events) : undefined
   if (hostBuild === 'mismatch' || hostBuild === 'unverified') {
     const reason = hostBuild === 'mismatch' ? 'host-build-mismatch' : 'host-build-unverified'
@@ -1688,7 +1808,15 @@ function evaluateTransitions(manifest, events, disconnectAfter = null, incomplet
     ...(manifest.presentation.float ? { float: checkSurface(manifest, unique, 'float') } : {})
   } : null
   const roster = manifest.roster ? checkRoster(manifest, unique) : null
-  const parts = [transitions, roster, display?.main, display?.float].filter(Boolean)
+  const nativeTransitions = (manifest.nativeHistory || []).map(entry => ({
+    ...entry, verified: true, hostGeneration: manifest.hostGeneration,
+    fromAt: entry.expectAt + entry.expectAtPrecisionMs - 1
+  }))
+  const experience = manifest.transitions.some(transition => transition.experience)
+    ? checkExperience(manifest, unique, { compareTransition, snapshotsOf, receiptItems, receiptOrder, openRevisionGap,
+      nativeEventEvidence, transitionResults: transitions, nativeTransitions, nativeStateIntervals: nativeTransitions,
+      loadedVersionIdentity, safeCount, disconnectAfter, incompleteReplay, isReplay }) : null
+  const parts = [transitions, roster, display?.main, display?.float, experience].filter(Boolean)
   const selected = parts.find((part) => part.status === 'mismatch')
     || parts.find((part) => part.status === 'fail')
     || parts.find((part) => part.status === 'pending')
@@ -1723,6 +1851,7 @@ function evaluateTransitions(manifest, events, disconnectAfter = null, incomplet
     outputsMatch: transitions.outputsMatch,
     ...(display ? { display } : {}),
     ...(roster ? { roster } : {}),
+    ...(experience ? { experience } : {}),
     items: transitions.items
   }
 }
@@ -1735,6 +1864,8 @@ function pendingCheck(manifest, reason) {
     mismatched: 0, pending: manifest.transitions.length, observed: 0, p95Ms: null, outputsMatch: true,
     reads: { snapshots: 0, receipts: 0, inventory: 0 },
     ...(manifest.roster ? { roster: { status: 'pending', reason: pendingReason } } : {}),
+    ...(manifest.transitions.some(transition => transition.experience)
+      ? { experience: pendingExperience(manifest, pendingReason) } : {}),
     capture: { deadlineMs: manifest.deadlineMs, exceeded: 0 },
     items: manifest.transitions.map((transition) => ({
       id: transition.id, taskRef: transition.taskRef, status: 'pending', reason: pendingReason, latencyMs: null
@@ -1746,8 +1877,9 @@ async function main() {
   if (args.includes('--help')) {
     process.stdout.write('Usage: node scripts/read-eypc-task-state.mjs [--watch] [--summary] [--dir=<endpoint-directory>]\n'
       + '       node scripts/read-eypc-task-state.mjs --watch --task-refs=<ref[,ref...]> [--dir=<endpoint-directory>]\n'
+      + '       node scripts/read-eypc-task-state.mjs --watch --experience-capture [--capture-parts=<new-directory>] [--dir=<endpoint-directory>]\n'
       + '       node scripts/read-eypc-task-state.mjs --check-version [--dir=<endpoint-directory>]\n'
-      + '       node scripts/read-eypc-task-state.mjs --check-transitions --expect=<manifest.json> [--replay=<events.ndjson>] [--dir=<endpoint-directory>]\n')
+      + '       node scripts/read-eypc-task-state.mjs --check-transitions --expect=<manifest.json> [--replay=<events.ndjson|parts-directory>] [--parts=<first>-<last>] [--dir=<endpoint-directory>]\n')
     return
   }
   if (args.some((arg) => !knownArg(arg))) {
@@ -1758,6 +1890,19 @@ async function main() {
   if (taskRefs && (!watch || summary || checkVersion || checkTransitions || taskRefs.size > MAX_TRANSITIONS
     || [...taskRefs].some(ref => !REF.test(ref)))) {
     usageError('Use --task-refs with --watch and anonymous task references.')
+    return
+  }
+  if (experienceCapture && (!watch || summary || taskRefs || checkVersion || checkTransitions)) {
+    usageError('Use --experience-capture with --watch and full snapshots.')
+    return
+  }
+  if (capturePartsDir && (!watch || !experienceCapture)) {
+    usageError('Use --capture-parts with --watch --experience-capture and a new directory.')
+    return
+  }
+  const partRange = partsArg && /^([1-9]\d*)-([1-9]\d*)$/.exec(partsArg)
+  if (partsArg && (!partRange || !replayFile || !checkTransitions)) {
+    usageError('Use --parts=<first>-<last> with a segmented --replay.')
     return
   }
   if (checkVersion && (watch || summary || checkTransitions || expectFile || replayFile)) {
@@ -1783,12 +1928,53 @@ async function main() {
     }
     if (replayFile) {
       let replay
-      try { replay = readReplay(replayFile) } catch {
+      let segmented = false
+      try {
+        segmented = statSync(resolve(replayFile)).isDirectory()
+        if (partsArg && !segmented) {
+          usageError('Use --parts only with a segmented replay directory.')
+          return
+        }
+        replay = segmented ? readCaptureParts(replayFile, partRange
+          ? { first: Number(partRange[1]), last: Number(partRange[2]) } : null,
+        { schema: SCHEMA, maxBytes: MAX_REPLAY_BYTES, maxEvents: MAX_REPLAY_EVENTS,
+          taskRefs: [...manifest.transitions.map(transition => transition.taskRef),
+            ...(manifest.presentation?.float?.rows || []).map(row => row.taskRef),
+            ...(manifest.roster?.roots || []).map(row => row.taskRef)],
+          fullRevisions: manifest.roster ? [manifest.roster.packageRevision] : [] }) : readReplay(replayFile)
+      } catch (error) {
+        if (segmented) {
+          const reason = PENDING_REASONS.has(error.code) ? error.code : 'capture-parts-gap'
+          const result = pendingCheck(manifest, reason)
+          if (Number.isSafeInteger(error.part)) result.capture.invalidPart = error.part
+          await write(result)
+          process.exitCode = 1
+          return
+        }
         usageError('Invalid transition replay.')
         return
       }
+      if (segmented && replay.firstPart > 1) {
+        const selected = replay.events.slice(1)
+        if (manifest.presentation || manifest.roster || manifest.transitions.some(expected =>
+          replay.firstSelectedObservedAt === null || replay.firstSelectedObservedAt >= expected.expectAt
+          || !selected.some(event => event.type === 'snapshot' && event.hostGeneration === manifest.hostGeneration
+            && positiveClock(event.package?.publishedAt) !== null && event.package.publishedAt < expected.expectAt))) {
+          replay.incomplete = true
+        }
+      }
       const result = !replay.events.length && replay.unavailable
-        ? pendingCheck(manifest, replay.unavailable) : evaluateTransitions(manifest, replay.events, replay.disconnectAfter, Boolean(replay.unavailable))
+        ? pendingCheck(manifest, replay.unavailable) : evaluateTransitions(manifest, replay.events, replay.disconnectAfter,
+          Boolean(replay.unavailable || replay.incomplete), true)
+      if (segmented) {
+        result.capture.parts = { first: replay.firstPart, last: replay.lastPart, total: replay.parts,
+          status: replay.incomplete ? 'incomplete' : 'complete', projected: true,
+          ...(replay.stopReason ? { stopReason: replay.stopReason } : {}) }
+        if (replay.incomplete && result.verdict === 'pass') {
+          result.verdict = 'pending'
+          result.reason = 'capture-window-unverified'
+        }
+      }
       await write(result)
       if (result.verdict !== 'pass') process.exitCode = 1
       return
@@ -1799,8 +1985,37 @@ async function main() {
     if (result.verdict !== 'pass') process.exitCode = 1
     return
   }
+  let captureParts = null
+  if (capturePartsDir) {
+    try { captureParts = createCaptureParts(capturePartsDir) } catch (error) {
+      usageError(error.code === 'EEXIST' ? 'Capture directory already exists.' : 'Cannot create capture directory.')
+      return
+    }
+    const finishCapture = () => {
+      try {
+        captureParts.finish()
+        process.exit(0)
+      } catch {
+        process.stderr.write('Cannot finish capture parts.\n')
+        process.exit(1)
+      }
+    }
+    process.once('SIGINT', finishCapture)
+    process.once('SIGTERM', finishCapture)
+  }
+  const output = async (value) => {
+    if (!captureParts) return write(value)
+    const host = value.host && typeof value.host === 'object'
+      ? Object.fromEntries(Object.entries(value.host).filter(([key]) => key !== 'sessionId')) : value.host
+    try { captureParts.append({ ...value, ...(value.host ? { host } : {}), captureObservedAt: Date.now() }) } catch (error) {
+      error.captureReason = error.code
+      error.code = 'EYPC_CAPTURE_WRITE'
+      throw error
+    }
+  }
   let lastFailure = ''
   let lastEvent
+  const capturedHosts = new Set()
   do {
     const endpoint = readEndpoint()
     let reason = endpoint ? 'host-disconnected' : 'endpoint-unavailable'
@@ -1810,20 +2025,35 @@ async function main() {
         reason = await observe(endpoint, readEndpoint, async (event) => {
           receivedSnapshot ||= event.type === 'snapshot'
           if (watch && lastEvent?.hostGeneration === event.hostGeneration && lastEvent.sequence >= event.sequence) return
+          const captureStartedAt = experienceCapture && event.type === 'snapshot' && !capturedHosts.has(event.hostGeneration) ? Date.now() : null
+          if (captureStartedAt) {
+            if (capturedHosts.size >= 64) {
+              const error = new Error('Too many capture hosts.')
+              error.code = 'EYPC_CAPTURE_WRITE'
+              throw error
+            }
+            capturedHosts.add(event.hostGeneration)
+          }
           lastFailure = ''
           lastEvent = { hostGeneration: event.hostGeneration, sequence: event.sequence }
-          await write(summary ? summarize(event) : projectWatchSnapshot(event))
+          const projected = summary ? summarize(event) : projectWatchSnapshot(event)
+          await output(captureStartedAt ? { ...projected, experienceCaptureStartedAt: captureStartedAt } : projected)
         }, watch)
       } catch (error) {
+        if (error.code === 'EYPC_CAPTURE_WRITE') throw error
         reason = error.message === 'host-timeout' ? 'host-timeout' : 'host-disconnected'
       }
     }
     if (!reason) return
     if (watch && receivedSnapshot && ['host-timeout', 'host-disconnected', 'watch-behind'].includes(reason)) {
+      if (captureParts && lastEvent) await output({ schema: SCHEMA, type: 'unavailable', reason, ...lastEvent })
       await delay(400)
       continue
     }
-    if (reason !== lastFailure) await write({ schema: SCHEMA, type: 'unavailable', reason })
+    if (reason !== lastFailure) {
+      if (captureParts && lastEvent) await output({ schema: SCHEMA, type: 'unavailable', reason, ...lastEvent })
+      else if (!captureParts) await output({ schema: SCHEMA, type: 'unavailable', reason })
+    }
     lastFailure = reason
     lastEvent = undefined
     if (watch) await delay(400)
@@ -1832,4 +2062,10 @@ async function main() {
 }
 
 process.stdout.on('error', (error) => { process.exit(error.code === 'EPIPE' ? 0 : 1) })
-await main()
+try { await main() } catch (error) {
+  if (error.code !== 'EYPC_CAPTURE_WRITE') throw error
+  process.stderr.write(error.captureReason === 'capture-parts-limit'
+    ? 'Capture parts reached the size or count limit. The capture is incomplete.\n'
+    : 'Capture parts could not be written. The capture is incomplete.\n')
+  process.exitCode = 1
+}

@@ -8,13 +8,13 @@ const TAB = '2e625d72-50d4-473d-854d-e6faa62e4039'
 const LEAF = 'e971fc98-d84d-43c4-ae40-ef3877e16485'
 const PANE = `${TAB}:${LEAF}`
 
-function fixture(state: string) {
+function fixture(state: string, stateStartedAt?: number) {
   return {
     cli: {
       json: async (args: string[]) => ({
         ok: true,
         result: args[0] === 'worktree'
-          ? { worktrees: [{ repo: 'fixture', agents: [{ paneKey: PANE, agentType: 'cursor', state, unread: false }] }] }
+          ? { worktrees: [{ repo: 'fixture', agents: [{ paneKey: PANE, agentType: 'cursor', state, stateStartedAt, unread: false }] }] }
           : { terminals: [{ handle: 'term_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', tabId: TAB, leafId: LEAF, title: 'task', agentIdentity: 'cursor', connected: true }] }
       })
     },
@@ -147,7 +147,7 @@ describe('Orca status wake', () => {
       now: () => 5_000,
       setInterval: (fn: () => void) => { ticks.push(fn); return 1 },
       clearInterval: () => {},
-      cli: { json: async (args: string[]) => { calls += 1; return fixture(state).cli.json(args) } }
+      cli: { json: async (args: string[]) => { calls += 1; return fixture(state, state === 'working' ? 3_000 : 4_000).cli.json(args) } }
     })
     try {
       bridge.watchInventory(() => {})

@@ -35,16 +35,25 @@ describe('KeybindingIndex V7', () => {
     })?.actionId).toBe('favorites.slot.manager.close')
 
     expect(index.resolve('Ctrl+N', promptContext)).toBeNull()
-    expect(index.resolveWithBarrier('Ctrl+N', promptContext)).toMatchObject({
-      binding: null,
-      consumed: true,
-      blockedBy: 'favorites-run-prompt'
+    for (const shortcut of ['', 'Shift', 'Ctrl+Shift', 'Ctrl+Meta', 'Ctrl+C', 'Ctrl+N', 'Alt+J', 'Delete']) {
+      for (const textInputFocused of [false, true]) {
+        expect(index.resolveWithBarrier(shortcut, { ...promptContext, textInputFocused })).toMatchObject({
+          binding: null, consumed: false, blockedBy: 'favorites-run-prompt'
+        })
+      }
+    }
+    expect(index.resolveWithBarrier('Ctrl+Enter', promptContext)).toMatchObject({
+      binding: { actionId: 'favorites.run.prompt.submit' }, consumed: true, blockedBy: 'favorites-run-prompt'
     })
-    expect(index.resolveWithBarrier('Delete', promptContext)).toMatchObject({
-      binding: null,
-      consumed: false,
-      blockedBy: 'favorites-run-prompt'
-    })
+  })
+
+  it('ignores incomplete or wildcard user bindings without stealing ordinary letters', () => {
+    const index = createKeybindingIndexV7(1, buildEffectiveKeybindings([
+      { commandId: 'app.hide', shortcutIds: ['Meta', 'Ctrl+Shift', 'Ctrl+Alt', '*', 'Ctrl+A', 'Ctrl+S'] }
+    ]))
+    const context = { tab: 'ports' as const, textInputFocused: false }
+    for (const key of ['', 'Meta', 'Ctrl+Shift', 'Ctrl+Alt', 'Alt+F11']) expect(index.resolve(key, context)).toBeNull()
+    for (const key of ['Ctrl+A', 'Ctrl+S']) expect(index.resolve(key, context)?.actionId).toBe('app.hide')
   })
 
   it('filters surface-local commands before choosing a winning chord', () => {

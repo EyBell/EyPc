@@ -18,16 +18,20 @@ const REF = /^h:[a-f0-9]{16}$/
 const HEARTBEAT_MS = 1_000
 const MAX_WATCHERS = 8
 const MAX_RECENT_ROWS = 128
+const MAX_RECENT_EXPANSIONS = 12
 const MAX_QUEUED_BYTES = 2 * 1024 * 1024
 const RECEIPT_EVENTS = {
   'main-task-package-ack': ['main', 'delivery'],
   'main-task-presented': ['main', 'presentation'],
   'task-package-ack': ['float', 'delivery'],
+  'float-badges-presented': ['float', 'badges'],
+  'float-frame-presented': ['float', 'frame'],
   'float-task-presented': ['float', 'row']
 }
 const PIN_AUTHORITIES = new Set(['app-server', 'codexhost', 'claude-metadata', 'cursor-workspace', 'orca-tab', 'legacy-mirror'])
 const PIN_SOURCES = new Set(['none', 'local', 'native'])
 const ROW_GROUPS = new Set(['pinned', 'input', 'active', 'unknown', 'stopped', 'unread', 'completed'])
+const FLOAT_TABS = new Set(['dynamic', 'completed', 'hidden', 'projects'])
 const MEMBER_TURNS = new Set(['not-started', 'turn-running', 'turn-completed', 'turn-interrupted', 'turn-failed', 'unknown'])
 const MEMBER_GOALS = new Set(['', 'unknown', 'none', 'active', 'paused', 'blocked', 'usageLimited', 'budgetLimited', 'complete'])
 const MEMBER_THREADS = new Set(['unknown', 'active', 'idle', 'notLoaded', 'systemError'])
@@ -36,7 +40,9 @@ const CONNECTION_MODES = new Set(['normal', 'disconnected'])
 const SPAWN_STATES = new Set(['open', 'closed', 'absent', 'unknown'])
 const MEMBER_REASONS = new Set(['child-missing', 'child-archived', 'source-changed', 'parent-missing', 'parent-archived',
   'parent-excluded', 'parent-changed', 'conflicting-parents', 'edge-missing', 'unverified', 'missing-index-row',
-  'unverified-membership', 'unverified-turn'])
+  'unverified-membership', 'unverified-project', 'unverified-turn'])
+const INDEX_ISSUES = new Set(['none', 'incomplete', 'database-missing', 'database-changed', 'invalid-row',
+  'row-limit', 'busy', 'locked', 'read-error', 'timeout', 'buffer-limit', 'query-killed', 'invalid-result', 'superseded'])
 const ANONYMOUS_REF = /^h:[a-f0-9]{16}$/
 const REQUEST_REF = /^[a-f0-9]{32}$/
 const REQUEST_EDGES = new Set(['opened', 'resolved', 'cancelled', 'execution-started'])
@@ -133,6 +139,7 @@ function projectPackage(value, taskRef, membersByRoot, activeBadgeKeys) {
       taskRef: ref,
       provider: task.provider,
       phase: phase(task.phase),
+      ...(task.provider === 'codex' && task.phase === 'running' && task.pendingReply === true ? { pendingReply: true } : {}),
       ...(manualPhase ? { manualPhase } : {}),
       ...(typeof task.capabilities?.continueTask === 'boolean' ? { continueTask: task.capabilities.continueTask } : {}),
       semanticRevision: revision(task.semanticRevision),
@@ -180,7 +187,13 @@ function projectPackage(value, taskRef, membersByRoot, activeBadgeKeys) {
     tasks,
     views: {
       counts: { ...value.views.counts, ...pinTotals(value.tasks, value.views?.groups?.pinned) },
-      ...(Array.isArray(activeBadgeKeys) ? { badgeMembers: { active: references(activeBadgeKeys) } } : {}),
+      ...(Array.isArray(activeBadgeKeys) ? { badgeMembers: {
+        active: references(activeBadgeKeys),
+        input: references(value.views.attentionKeys.input),
+        // The unread shortcut falls back to parked pins when the count is
+        // zero. Those pins must never become unread badge evidence.
+        unread: value.views.counts.unread === 0 ? [] : references(value.views.attentionKeys.completedUnread)
+      } } : {}),
       groups: Object.fromEntries(Object.entries(value.views.groups).map(([group, keys]) => [group, references(keys)])),
       cycleKeys: references(value.views.cycleKeys),
       attentionKeys: {
@@ -191,7 +204,7 @@ function projectPackage(value, taskRef, membersByRoot, activeBadgeKeys) {
   }
 }
 
-function presentationReceipt(event, taskRef, observedAt) {
+function presentationReceipt(event, taskRef, observedAt, anonymize) {
   if (!Object.hasOwn(RECEIPT_EVENTS, event.event)) return null
   const [surface, kind] = RECEIPT_EVENTS[event.event]
   const details = event.details || {}
@@ -204,6 +217,46 @@ function presentationReceipt(event, taskRef, observedAt) {
     surface, kind, packageRevision, windowGeneration, observedAt,
     ...(typeof details.continueTask === 'boolean' ? { continueTask: details.continueTask } : {})
   }
+  if (details.sampledAt !== undefined) {
+    if (revision(details.sampledAt) && details.sampledAt <= observedAt) receipt.sampledAt = details.sampledAt
+    else receipt.clockInvalid = true
+  }
+  if (surface === 'float' && revision(details.expansionId)) receipt.expansionId = details.expansionId
+  if ((kind === 'row' || kind === 'frame') && typeof details.firstFrame === 'boolean') receipt.firstFrame = details.firstFrame
+  if (surface === 'float' && ['row', 'frame', 'badges'].includes(kind)) receipt.evidence = 'dom'
+  if (surface === 'float' && (kind === 'row' || kind === 'frame') && FLOAT_TABS.has(details.tab)) receipt.tab = details.tab
+  if (kind === 'frame' || kind === 'badges') {
+    if (!['visible', 'mismatch', 'unconfirmed', 'hidden'].includes(event.outcome)) return null
+    receipt.outcome = event.outcome
+    if (kind === 'badges') {
+      if (!['ball', 'card', 'rail'].includes(details.layout)) return null
+      receipt.layout = details.layout
+      const counts = badgeCounts(details.counts)
+      const expected = badgeCounts(details.expectedCounts)
+      if (counts) receipt.counts = counts
+      if (expected) receipt.expectedCounts = expected
+      if (receipt.outcome === 'visible' && BADGE_COUNTS.some(key => !Number.isSafeInteger(counts?.[key])
+        || !Number.isSafeInteger(expected?.[key]))) receipt.outcome = 'unconfirmed'
+      if (receipt.outcome === 'visible' && BADGE_COUNTS.some(key => counts[key] !== expected[key])) receipt.outcome = 'mismatch'
+      return receipt
+    }
+    if (!receipt.expansionId || receipt.firstFrame === undefined || !Array.isArray(details.rows)) return null
+    if (revision(details.renderedRevision)) receipt.renderedRevision = details.renderedRevision
+    const seen = new Set()
+    receipt.rows = []
+    for (const row of details.rows.slice(0, 40)) {
+      if (typeof row?.key !== 'string' || !row.key || typeof row.provider !== 'string' || !row.provider
+        || !phase(row.phase) || !revision(row.semanticRevision)
+        || (receipt.tab && receipt.tab !== 'dynamic' ? row.group !== '' : !ROW_GROUPS.has(row.group))) continue
+      const ref = anonymize(row.provider, row.key)
+      if (!REF.test(ref) || seen.has(ref)) continue
+      seen.add(ref)
+      receipt.rows.push({ taskRef: ref, phase: row.phase, group: row.group, semanticRevision: row.semanticRevision })
+    }
+    receipt.completeRoster = details.completeRoster === true && receipt.rows.length === details.rows.length
+    if (receipt.rows.length !== details.rows.length && receipt.outcome === 'visible') receipt.outcome = 'unconfirmed'
+    return receipt
+  }
   if (kind === 'row') {
     if (!REF.test(taskRef) || !['visible', 'mismatch'].includes(event.outcome)) return null
     const observedPin = pinSourceValue(details.pinSource)
@@ -211,10 +264,13 @@ function presentationReceipt(event, taskRef, observedAt) {
     return {
       ...receipt, taskRef, outcome: event.outcome,
       ...(typeof details.expectedContinueTask === 'boolean' ? { expectedContinueTask: details.expectedContinueTask } : {}),
+      ...(typeof details.expectedPendingReply === 'boolean' ? { expectedPendingReply: details.expectedPendingReply } : {}),
+      ...(typeof details.pendingReply === 'boolean' ? { pendingReply: details.pendingReply } : {}),
       phase: phase(event.phase) || phase(details.phase),
       expectedPhase: phase(details.expectedPhase),
       semanticRevision: revision(details.semanticRevision),
-      ...(ROW_GROUPS.has(details.group) ? { group: details.group } : {}),
+      ...(ROW_GROUPS.has(details.group) ? { group: details.group }
+        : receipt.tab && receipt.tab !== 'dynamic' ? { group: '' } : {}),
       ...(ROW_GROUPS.has(details.expectedGroup) ? { expectedGroup: details.expectedGroup } : {}),
       ...(observedPin ? { pinSource: observedPin } : {}),
       ...(expectedPin ? { expectedPinSource: expectedPin } : {}),
@@ -335,6 +391,9 @@ function acceptInventory(event, observedAt) {
   if (rootCount !== null) sample.rootCount = rootCount
   if (memberCount !== null) sample.memberCount = memberCount
   if (emittedAt) sample.emittedAt = emittedAt
+  for (const key of ['discoveredAt', 'enqueuedAt', 'receivedAt']) {
+    if (revision(details[key])) sample[key] = details[key]
+  }
   if (queuedAt) sample.queuedAt = queuedAt
   if (requestedAt && (!queuedAt || requestedAt >= queuedAt)) sample.requestedAt = requestedAt
   if (packageRevision) sample.packageRevision = packageRevision
@@ -342,6 +401,33 @@ function acceptInventory(event, observedAt) {
   if (durationMs !== null) sample.durationMs = durationMs
   if (INVENTORY_DISPOSITIONS.has(details.disposition)) sample.disposition = details.disposition
   if (INVENTORY_REASON.test(details.reason)) sample.reason = details.reason
+  if (sample.reason === 'native-index' || (sample.segment === 'full' && segmentIndex === 2)) {
+    if (INDEX_ISSUES.has(details.indexIssue)) sample.indexIssue = details.indexIssue
+    for (const key of ['indexReadMs', 'indexWaitMs', 'firstRegistrations', 'confirmedAdditions',
+      'rejectedAdditions', 'registrationGaps', 'emptyAdditions', 'firstOutputMs', 'lastOutputMs',
+      'receivedBytes', 'chunks', 'timerLagMs', 'exitMs', 'cliMs',
+      'ambiguousRoots', 'sourceProofs', 'heldEdgeCount', 'unresolvedProjectCount', 'recheckMs']) {
+      const count = safeWhole(details[key], key === 'receivedBytes' ? 4 * 1024 * 1024 : undefined)
+      if (count !== null) sample[key] = count
+    }
+    for (const key of ['registrationsMerged', 'attachmentVerified', 'attachmentRetried', 'deadlineFired', 'signaled']) {
+      if (typeof details[key] === 'boolean') sample[key] = details[key]
+    }
+    for (const [name, keys] of [
+      ['registrationIssues', ['indexMissing', 'rootMissing', 'rootTurn', 'memberMissing', 'rootChanged',
+        'directChanged', 'attachmentUnverified', 'spawnUnverified', 'turnUnverified', 'turnMissing',
+        'turnChanged', 'statusChanged', 'timeChanged']],
+      ['warmRoots', ['candidates', 'turnReads', 'turnUsed', 'goalReads', 'failures', 'drainMs']]
+    ]) {
+      if (!details[name]) continue
+      const values = {}
+      for (const key of keys) {
+        const count = safeWhole(details[name][key])
+        if (count !== null) values[key] = count
+      }
+      if (Object.keys(values).length) sample[name] = values
+    }
+  }
   const dispatchReason = sample.reason === 'targeted-dispatch' && codexTargetedReadReason(details.dispatchReason)
   if (dispatchReason) sample.dispatchReason = dispatchReason
   const stage = INVENTORY_STAGES.includes(details.stage) ? details.stage
@@ -372,6 +458,7 @@ function startCompanionTaskStateBridge({
   const sockets = new Set()
   const recent = new Map()
   const recentRows = new Map()
+  const firstFrames = new Map()
   const windowGenerations = { main: 0, float: 0 }
   const capturedByRevision = new Map()
   const inventorySegments = []
@@ -433,7 +520,7 @@ function startCompanionTaskStateBridge({
     return {
       type: 'snapshot', host: runtime, firstComplete: first, package: packaged, consumerWindowGenerations: generations,
       ...(inventory ? { inventory } : {}),
-      ...(includeReceipts ? { consumerReceipts: [...recent.values(), ...recentRows.values()] } : {})
+      ...(includeReceipts ? { consumerReceipts: [...recent.values(), ...recentRows.values(), ...firstFrames.values()] } : {})
     }
   }
 
@@ -476,6 +563,28 @@ function startCompanionTaskStateBridge({
 
   function recordReceipt(event, ref) {
     if (closed || !event || typeof event !== 'object') return
+    if (event.event === 'shortcut-local-read' && event.provider === 'orca') {
+      if (!watchers.size || !REF.test(ref) || !['applied', 'stale', 'unconfirmed'].includes(event.outcome)) return
+      const details = event.details || {}
+      const shortcutRead = {
+        provider: 'orca', taskRef: ref, outcome: event.outcome,
+        packageRevision: revision(event.packageRevision), observedAt: Date.now()
+      }
+      for (const field of ['selectedAt', 'dispatchedAt', 'switchRequestedAt', 'switchReturnedAt', 'raiseReturnedAt', 'foregroundCheckedAt', 'settledAt']) {
+        if (revision(details[field])) shortcutRead[field] = details[field]
+      }
+      if (['confirmed', 'unconfirmed', 'background', 'target-changed', 'stale', 'navigation-failed', 'window-unavailable',
+        'identity-unavailable'].includes(details.foreground)) shortcutRead.foreground = details.foreground
+      for (const field of ['operationRef', 'completionRef']) {
+        if (ANONYMOUS_REF.test(details[field])) shortcutRead[field] = details[field]
+      }
+      for (const field of ['paneNavigated', 'raised']) {
+        if (typeof details[field] === 'boolean') shortcutRead[field] = details[field]
+      }
+      const inventory = { ...inventoryView(), shortcutRead }
+      enqueue(() => ({ type: 'inventory', inventory }))
+      return
+    }
     if (event.event === 'codex-task-sync') {
       const details = event.details
       const reason = codexDesktopAdmissionReason(details?.stage, details?.reason)
@@ -493,6 +602,15 @@ function startCompanionTaskStateBridge({
     if (event.event === 'codex-inventory-sample') {
       const sample = acceptInventory(event, Date.now())
       if (!sample) return
+      if (sample.reason === 'targeted-response') {
+        // A response can still be empty or superseded. It does not replace
+        // the dispatch or advance coverage for any member.
+        if (watchers.size) {
+          const inventory = { ...inventoryView(), latest: publicInventorySample(sample) }
+          enqueue(() => ({ type: 'inventory', inventory }))
+        }
+        return
+      }
       if (['stream-evidence', 'rollout-evidence', 'rollout-observation', 'notify-wake'].includes(sample.reason)) {
         if (!watchers.size) return
         const inventory = { ...inventoryView(), hotUpdateEvidence: publicInventorySample(sample) }
@@ -520,12 +638,17 @@ function startCompanionTaskStateBridge({
       return
     }
     if (!Object.hasOwn(RECEIPT_EVENTS, event.event)) return
-    const receipt = presentationReceipt(event, ref, Date.now())
+    const receipt = presentationReceipt(event, ref, Date.now(), taskRef)
     if (!receipt || receipt.packageRevision > kernel.getLatest().packageRevision) return
+    const fields = ['hostAssetId', 'rendererAssetId', 'builtAt']
+    if (fields.every(key => host[key] && event.details?.[key] === host[key])) {
+      for (const key of fields) receipt[key] = host[key]
+    }
     const { surface, kind, packageRevision, windowGeneration } = receipt
     if (windowGeneration < windowGenerations[surface]) return
     if (windowGeneration > windowGenerations[surface]) {
       windowGenerations[surface] = windowGeneration
+      if (surface === 'float') firstFrames.clear()
       for (const [key, value] of recent) if (value.surface === surface) recent.delete(key)
       for (const [key, value] of recentRows) if (value.surface === surface) recentRows.delete(key)
     }
@@ -533,13 +656,23 @@ function startCompanionTaskStateBridge({
       && ['folded', 'background'].includes(receipt.presentation)
     // Keep the last occlusion alongside the latest normal application so a
     // snapshot can order previously reported rows after the window reopens.
-    const suffix = occluded ? 'applied-occluded' : kind === 'delivery' ? receipt.outcome : receipt.taskRef || ''
+    const suffix = occluded ? 'applied-occluded' : kind === 'delivery' ? receipt.outcome
+      : surface === 'float' && kind === 'row' ? `${receipt.taskRef}:${receipt.expansionId || 0}:${receipt.tab || ''}:${receipt.firstFrame}`
+        : receipt.taskRef || ''
     const key = `${surface}:${kind}:${suffix}`
-    const receiptMap = kind === 'row' ? recentRows : recent
-    if ((receiptMap.get(key)?.packageRevision || 0) > packageRevision) return
+    if (kind === 'frame' && receipt.firstFrame) {
+      // A new expansion can show a *lower* revision. Keep that failure
+      // independent from the most recent normal row and frame updates.
+      if (firstFrames.has(receipt.expansionId)) return
+      firstFrames.set(receipt.expansionId, receipt)
+      if (firstFrames.size > MAX_RECENT_EXPANSIONS) firstFrames.delete(firstFrames.keys().next().value)
+    } else {
+      const receiptMap = kind === 'row' ? recentRows : recent
+      if (kind !== 'frame' && kind !== 'row' && (receiptMap.get(key)?.packageRevision || 0) > packageRevision) return
+      receiptMap.delete(key)
+      receiptMap.set(key, receipt)
+    }
     receipt.receiptSequence = sequence + 1
-    receiptMap.delete(key)
-    receiptMap.set(key, receipt)
     if (recentRows.size > MAX_RECENT_ROWS) recentRows.delete(recentRows.keys().next().value)
     enqueue(() => ({ type: 'receipt', receipt }))
   }

@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, provide, ref, watch } from 'vue'
 import { FEATURE_MODULE_IDS, type AppTabId } from './domain/types'
 import { normalizeAppState } from './domain/state'
+import { isComposingKey } from './domain/shortcuts'
 import { getPlatform } from './platform/eypcPlatform'
 import ConfirmLayer from './components/ConfirmLayer.vue'
 import FavoriteRunPromptLayer from './components/FavoriteRunPromptLayer.vue'
@@ -15,7 +16,7 @@ import { FEATURE_MODULES_V7, featureModuleV7 } from './runtime/feature/featureMo
 import { routePluginFeature } from './runtime/feature/featureRouting'
 import { selectTabShellRuntimeSliceV7 } from './runtime/feature/featureRuntimeSlices'
 import { createRuntimeSliceV7, type RuntimeSliceOwnerV7 } from './runtime/runtimeSlice'
-import { activeInputRoleFromTarget, blockHandledShortcutEvent, isEditableTarget, shortcutFromEvent, shouldEnableShiftPreview } from './runtime/keyboardEvent'
+import { activeInputRoleFromTarget, blockHandledShortcutEvent, isEditableTarget, markUnmatchedShortcut, shortcutFromEvent, shouldEnableShiftPreview } from './runtime/keyboardEvent'
 import { createShortcutHintTiming } from './runtime/shortcutHintTiming'
 import { createQuickJumpRegistryV7, defaultQuickJumpTargetVisibleV7, quickJumpRegistryKeyV7, type QuickJumpDomTargetV7 } from './ui/quickJumpRegistry'
 import { dispatchKeyboardContextMenuV7 } from './ui/contextMenuKeyboard'
@@ -27,7 +28,7 @@ const shiftPreview = ref(false)
 const shortcutHints = ref(false)
 const initialMaintenanceSection = ref<'features' | null>(null)
 const appRoot = ref<HTMLElement | null>(null)
-const operationTooltipLayer = ref<{ handleSurfaceKeydown: (event: KeyboardEvent) => void } | null>(null)
+const operationTooltipLayer = ref<InstanceType<typeof OperationTooltipLayer> | null>(null)
 let disposeCompanionRuntime: (() => void) | null = null
 let disposeEnterPayload: (() => void) | null = null
 let disposeFloatAction: (() => void) | null = null
@@ -155,7 +156,7 @@ const QUICK_JUMP_TARGET_SELECTOR = [
   '[role="textbox"]',
   '[role="searchbox"]'
 ].join(',')
-const SETTINGS_SHORTCUT_RECORD_SELECTOR = '[data-role="settings-shortcut-record"]'
+const SETTINGS_SHORTCUT_RECORD_SELECTOR = '[data-role="settings-shortcut-record"], [data-role="settings-when-edit"]'
 const QUICK_JUMP_EDITING_SELECTOR = [
   '[data-role$="-editor"]',
   '[data-role="favorite-pick-review"]',
@@ -287,56 +288,68 @@ function quickJumpLetter(shortcutId: string) {
   return /^[A-Z]$/.test(shortcutId) ? shortcutId.toLocaleLowerCase() : null
 }
 
-function handleQuickJumpShortcut(shortcutId: string) {
+function handleQuickJumpShortcut(shortcutId: string): boolean {
   if (shortcutId === 'Escape') {
     if (quickJump.value.query) applyQuickJumpQuery('')
     else closeQuickJump()
-    return
+    return true
   }
   if (shortcutId === 'Enter') {
-    activateQuickJumpTarget()
-    return
+    return activateQuickJumpTarget()
   }
   if (shortcutId === 'ArrowDown' || shortcutId === 'Ctrl+J') {
+    if (!quickJump.value.targets.length) return false
     quickJump.value.activeTargetId = moveQuickJumpActive(quickJump.value.targets, quickJump.value.activeTargetId, 1)
     syncQuickJumpActiveTarget(true)
-    return
+    return true
   }
   if (shortcutId === 'ArrowUp' || shortcutId === 'Ctrl+K') {
+    if (!quickJump.value.targets.length) return false
     quickJump.value.activeTargetId = moveQuickJumpActive(quickJump.value.targets, quickJump.value.activeTargetId, -1)
     syncQuickJumpActiveTarget(true)
-    return
+    return true
   }
-  if (shortcutId === 'Backspace') {
+  if (shortcutId === 'Backspace' && quickJump.value.query) {
     applyQuickJumpQuery(quickJump.value.query.slice(0, -1))
-    return
+    return true
   }
   const letter = quickJumpLetter(shortcutId)
-  if (letter) applyQuickJumpQuery(`${quickJump.value.query}${letter}`)
+  if (!letter) return false
+  applyQuickJumpQuery(`${quickJump.value.query}${letter}`)
+  return true
 }
 
 function onKeydown(event: KeyboardEvent) {
-  if (event.target instanceof Element && event.target.closest(SETTINGS_SHORTCUT_RECORD_SELECTOR)) return
-  operationTooltipLayer.value?.handleSurfaceKeydown(event)
+  const target = event.target instanceof Element ? event.target : document.activeElement
+  if (event.defaultPrevented || isComposingKey(event) || target?.closest(SETTINGS_SHORTCUT_RECORD_SELECTOR)) {
+    clearShiftPreview()
+    return
+  }
+  if (!quickJump.value.open) {
+    shiftPreview.value = shouldEnableShiftPreview(event) && !isEditableTarget(target)
+    shortcutHintTiming.keydown(event)
+  }
   const shortcutId = shortcutFromEvent(event)
+  if (!shortcutId) return
+  operationTooltipLayer.value?.handleSurfaceKeydown(shortcutId)
   const shortcutInput = {
-    textInputFocused: isEditableTarget(event.target),
-    activeInputRole: activeInputRoleFromTarget(event.target, snapshot.value.state.activeTab)
+    textInputFocused: isEditableTarget(target),
+    activeInputRole: activeInputRoleFromTarget(target, snapshot.value.state.activeTab)
   }
   if (quickJump.value.open) {
-    blockHandledShortcutEvent(event)
-    const hideHandled = runtime.tryHandleAppHideShortcut?.(shortcutId, shortcutInput)
-    if (hideHandled) closeQuickJump()
-    else handleQuickJumpShortcut(shortcutId)
+    if (runtime.tryHandleAppHideShortcut?.(shortcutId, shortcutInput)) {
+      closeQuickJump()
+      blockHandledShortcutEvent(event)
+    } else if ((!shortcutInput.textInputFocused || shortcutId === 'Escape') && handleQuickJumpShortcut(shortcutId)) {
+      blockHandledShortcutEvent(event)
+    } else markUnmatchedShortcut(event)
     return
   }
   if (dispatchKeyboardContextMenuV7(event, appRoot.value || document)) return
-  shiftPreview.value = shouldEnableShiftPreview(event)
-  if (event.defaultPrevented) return
-  shortcutHintTiming.keydown(event)
   const handled = runtime.handleShortcut(shortcutId, shortcutInput)
   if (handled && typeof handled === 'object') {
     if (handled.consumed) blockHandledShortcutEvent(event)
+    else markUnmatchedShortcut(event)
     return
   }
   if (handled === 'quickJump.openForward') {
@@ -348,10 +361,11 @@ function onKeydown(event: KeyboardEvent) {
     return
   }
   if (handled) blockHandledShortcutEvent(event)
+  else if (shortcutInput.activeInputRole) markUnmatchedShortcut(event)
 }
 
 function onKeyup(event: KeyboardEvent) {
-  shiftPreview.value = shouldEnableShiftPreview(event)
+  if (!shouldEnableShiftPreview(event)) shiftPreview.value = false
   shortcutHintTiming.keyup(event)
 }
 
@@ -427,7 +441,7 @@ onMounted(() => {
     companionVersion.value += 1
   })
   window.addEventListener('keydown', onKeydown, true)
-  window.addEventListener('keyup', onKeyup, true)
+  window.addEventListener('keyup', onKeyup, { capture: true, passive: true })
   window.addEventListener('blur', clearShiftPreview)
   runtime.startCodex()
   applyPluginRoute(platform.getEnterPayload())

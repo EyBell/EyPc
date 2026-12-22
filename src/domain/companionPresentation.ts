@@ -274,6 +274,7 @@ export function resolveCompanionQuotaSurface(
   const result = resolveCompanionQuota({
     quota: codex.quota,
     quotaAccount: codex.quotaAccount,
+    compact: [codex.primary, codex.secondary],
     magpieProviders: magpie?.providers,
     magpieIdentities: magpie?.identities,
     magpieEnabled: Boolean(magpie),
@@ -350,6 +351,7 @@ export function resolveCompanionWaterBallPresentation(
   const companion = resolved && 'ring' in resolved ? resolved : resolveCompanionQuota({
     quota: codex.quota,
     quotaAccount: codex.quotaAccount,
+    compact: [codex.primary, codex.secondary],
     magpieProviders: magpie?.providers,
     magpieIdentities: magpie?.identities,
     magpieEnabled: Boolean(magpie),
@@ -396,9 +398,9 @@ export function resolveCompanionWaterBallPresentation(
     quotaStale: false,
     liquidPercent: !codexEnabled && mapping.liquid === 'claude'
       ? authorizedClaudeQuota(slice)?.short?.remainingPercent ?? authorizedClaudeQuota(slice)?.weekly?.remainingPercent ?? 0
-      : null,
-    quotaHint: quotaGrid.cells.map((cell) => cell.detail).join('；')
+      : null
   }, companion, mapping.ring)
+  base.quotaHint = base.quotaGrid.cells.map((cell) => cell.detail).join('；')
   if (!slice) return base
   if (companion?.remoteKey && mapping.ring === 'codex') {
     const selected = companion.remoteKey

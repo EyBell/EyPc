@@ -20,6 +20,7 @@
  * vm sandbox than the one the entry sees.
  */
 
+const usage = require('./resource-usage.cjs')
 const CODEX_NATIVE_STATE_PATHS_REVISION = 'codex-native-state-paths-v1'
 const ROLLOUT_TAIL_CACHE_BYTES = 8 * 1024 * 1024
 
@@ -50,6 +51,9 @@ function rolloutInputSample(stat, sample, input, turnId, seed) {
     asyncQuestionCovered: sameTurn && !input.asyncQuestionOverflow && !input.asyncQuestionUnordered
       && (sample.start === 0 || input.asyncQuestionTurnStarted === true || seed?.asyncQuestionCovered === true),
     asyncQuestionEdges: sameTurn ? input.asyncQuestionEdges : undefined,
+    blockingQuestionEdges: sameTurn
+      ? input.blockingQuestionEdges || (input.asyncQuestionTurnStarted || seed?.blockingQuestionEdges ? [] : undefined)
+      : undefined,
     asyncQuestionTerminal: sameTurn ? input.asyncQuestionTerminal : undefined,
     ...(sameTurn && input.asyncQuestionFinalAnswer ? { asyncQuestionFinalAnswer: input.asyncQuestionFinalAnswer } : {}),
     asyncQuestionIdentityOverflow: sameTurn && input.asyncQuestionIdentityOverflow === true
@@ -92,8 +96,12 @@ function createCodexNativeStatePaths(dependencies = {}) {
     if (!thread || typeof thread.path !== 'string') return null
     const { codexHome } = codexNativeStatePaths()
     try {
-      const sessionsRoot = fs.realpathSync(path.join(codexHome, 'sessions'))
-      const candidate = fs.realpathSync(thread.path)
+      // A cold scan resolves both paths thousands of times. Use the native
+      // resolver on macOS, retaining the containment and per-read stat checks.
+      const resolve = process.platform === 'darwin' && typeof fs.realpathSync.native === 'function'
+        ? fs.realpathSync.native : fs.realpathSync
+      const sessionsRoot = resolve(path.join(codexHome, 'sessions'))
+      const candidate = resolve(thread.path)
       if (!codexPathInside(sessionsRoot, candidate)) return null
       const stat = fs.statSync(candidate)
       if (!stat?.isFile?.() || !Number.isFinite(stat.size) || stat.size <= 0) return null
@@ -108,17 +116,26 @@ function createCodexNativeStatePaths(dependencies = {}) {
     const sampleKey = `${candidate}\0${stat.dev}\0${stat.ino}\0${stat.size}\0${stat.mtimeMs}`
     const needed = Math.min(stat.size, maximumBytes)
     const cached = tailSamples.get(sampleKey)
-    if (cached?.length >= needed) return rolloutTailText(cached, stat.size, maximumBytes, sample)
+    if (cached?.length >= needed) {
+      usage.count('tailHit')
+      return rolloutTailText(cached, stat.size, maximumBytes, sample)
+    }
     let descriptor
     let buffer
     try {
       buffer = Buffer.alloc(needed)
       descriptor = fs.openSync(candidate, 'r')
       const bytesRead = fs.readSync(descriptor, buffer, 0, needed, stat.size - needed)
-      if (bytesRead !== needed) return ''
+      usage.count('tailReads')
+      usage.count('tailBytes', bytesRead)
+      if (bytesRead !== needed) { usage.count('tailErrors'); return '' }
       const after = typeof fs.fstatSync === 'function' ? fs.fstatSync(descriptor) : fs.statSync(candidate)
-      if (after?.dev !== stat.dev || after?.ino !== stat.ino || after?.size !== stat.size || after?.mtimeMs !== stat.mtimeMs) return ''
+      if (after?.dev !== stat.dev || after?.ino !== stat.ino || after?.size !== stat.size || after?.mtimeMs !== stat.mtimeMs) {
+        usage.count('tailErrors')
+        return ''
+      }
     } catch {
+      usage.count('tailErrors')
       return ''
     } finally {
       try { if (descriptor !== undefined) fs.closeSync(descriptor) } catch {}

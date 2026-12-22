@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 const nodeRequire = createRequire(import.meta.url)
 const temporaryRoots: string[] = []
+const fixtureVersion = process.version
 
 interface ActionRuntimeTestApi {
   runtime(projectKey: string, projectRoot: string, force?: boolean): {
@@ -31,7 +32,7 @@ function fixture() {
   temporaryRoots.push(root)
   const home = join(root, 'home')
   const nvmRoot = join(home, '.nvm')
-  const versionRoot = join(nvmRoot, 'versions', 'node', 'v24.14.0')
+  const versionRoot = join(nvmRoot, 'versions', 'node', fixtureVersion)
   const binDir = join(versionRoot, 'bin')
   const pnpmEntry = join(versionRoot, 'lib', 'node_modules', 'pnpm', 'bin', 'pnpm.cjs')
   const projectRoot = join(root, 'project')
@@ -42,7 +43,7 @@ function fixture() {
   symlinkSync(process.execPath, join(binDir, 'node'))
   writeFileSync(pnpmEntry, '#!/usr/bin/env node\n', 'utf8')
   symlinkSync('../lib/node_modules/pnpm/bin/pnpm.cjs', join(binDir, 'pnpm'))
-  writeFileSync(join(nvmRoot, 'alias', 'default'), 'v24.14.0\n', 'utf8')
+  writeFileSync(join(nvmRoot, 'alias', 'default'), `${fixtureVersion}\n`, 'utf8')
   return { home, projectRoot, pnpmEntry }
 }
 
@@ -218,7 +219,7 @@ describe('Codex Action macOS Node runtime', () => {
     const { home, projectRoot } = fixture()
     const api = loadApi(home)
     const runtime = api.runtime('project', projectRoot, true)
-    expect(runtime.public).toMatchObject({ mode: 'auto', state: 'ready', version: 'v24.14.0', source: 'nvm' })
+    expect(runtime.public).toMatchObject({ mode: 'auto', state: 'ready', version: fixtureVersion, source: 'nvm' })
   })
 
   it('fails closed for an unavailable project version but permits an explicit verified manual override', () => {
@@ -229,8 +230,8 @@ describe('Codex Action macOS Node runtime', () => {
 
     const candidate = api.runtime('project', projectRoot, true).resolved
     expect(candidate).toBeNull()
-    api.setManual('project', 'nvm:v24.14.0')
-    expect(api.runtime('project', projectRoot, true).public).toMatchObject({ mode: 'manual', state: 'ready', version: 'v24.14.0' })
+    api.setManual('project', `nvm:${fixtureVersion}`)
+    expect(api.runtime('project', projectRoot, true).public).toMatchObject({ mode: 'manual', state: 'ready', version: fixtureVersion })
   })
 
   it('redacts secrets, paths, ANSI and UTF-8 safely across arbitrary stream chunks', () => {

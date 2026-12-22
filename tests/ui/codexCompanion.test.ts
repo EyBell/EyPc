@@ -21,6 +21,7 @@ import {
   type CodexHostProject,
   type CodexHostThread,
   type CodexQuotaSnapshotV1,
+  type CodexQuotaSnapshotV2,
   type CodexTaskCard,
   type ConversationSnapshotV1
 } from '../../src/domain/codex'
@@ -235,7 +236,7 @@ function quota(short = true, weekly = true): CodexQuotaSnapshotV1 {
   }
 }
 
-function sparkQuota(): CodexQuotaSnapshotV1 {
+function sparkQuota(): CodexQuotaSnapshotV2 {
   const short = { remainingPercent: 0, resetAt: NOW + 3_600_000, windowMinutes: 300 }
   const weekly = { remainingPercent: 0, resetAt: NOW + 86_400_000, windowMinutes: 10_080 }
   return {
@@ -256,12 +257,28 @@ function sparkQuota(): CodexQuotaSnapshotV1 {
   }
 }
 
+const loadedBuild = {
+  hostAssetId: __EYPC_HOST_ASSET_ID__,
+  rendererAssetId: __EYPC_RENDERER_ASSET_ID__,
+  kernelRevision: __EYPC_COMPANION_KERNEL_REVISION__,
+  registryRevision: __EYPC_COMPANION_PROVIDER_REGISTRY_REVISION__,
+  topologyRevision: __EYPC_COMPANION_TASK_TOPOLOGY_REVISION__,
+  taskPackageRevision: __EYPC_COMPANION_TASK_PACKAGE_REVISION__,
+  commandRevision: __EYPC_COMPANION_TASK_COMMAND_REVISION__,
+  subscribeRevision: __EYPC_COMPANION_TASK_SUBSCRIBE_REVISION__,
+  ackRevision: __EYPC_COMPANION_TASK_ACK_REVISION__
+}
+
 function floatSnapshot(activeTab: 'all' | 'input' | 'ongoing' | 'hidden' | 'completed' | 'projects' = 'ongoing', quotaValue = quota()): FloatFixture {
   const conversations = conversation(activeTab)
   const taskState = buildCodexTaskStatePackage(conversations, { sourceRevision: CODEX_TASK_STATE_REVISION, now: NOW })
   return {
     version: 2,
     baseRevision: 1,
+    runtimeIdentity: {
+      revision: 'runtime-identity-v2', status: 'host-loaded', expected: loadedBuild, actual: loadedBuild,
+      kernelRevision: loadedBuild.kernelRevision, taskPackageRevision: loadedBuild.taskPackageRevision, message: 'loaded'
+    },
     style: 'water',
     conversationInboxEnabled: true,
     compactFields: ['short', 'weekly', 'tasks'],
@@ -326,7 +343,12 @@ function mountFloat(expanded: boolean, source: FloatFixture = floatSnapshot(), o
       })
     },
     getSnapshot: () => source,
-    getState: () => ({ expanded, pinned: false, resizing: false, resizeCorner: expanded ? 'bottom-right' : null, expandedSize: expanded ? { displayId: '1', width: 360, height: 420, manual: false } : null }),
+    getState: () => ({
+      expanded, pinned: false, resizing: false, resizeCorner: expanded ? 'bottom-right' : null,
+      expandedSize: expanded ? { displayId: '1', width: 360, height: 420, manual: false } : null,
+      style: source.style, presentationId: 1, windowGeneration: 1, nativeVisible: true, nativeOpacity: 1,
+      viewportSize: { width: window.innerWidth, height: window.innerHeight }
+    }),
     onSnapshot: () => () => undefined,
     onState: () => () => undefined,
     onActivate: () => () => undefined,
@@ -352,6 +374,60 @@ function mountFloat(expanded: boolean, source: FloatFixture = floatSnapshot(), o
   return { wrapper, action, setExpansion, returnFocus, createThread, reopenThread, openBlank }
 }
 
+function mountTaskAction(source: FloatFixture) {
+  let receive!: (snapshot: CodexFloatSnapshotV1) => void
+  const { wrapper, action } = mountFloat(true, source, {
+    onSnapshot: listener => { receive = listener; return () => undefined }
+  })
+  function singleOperation(command: 'continue-task' | 'execute-plan', task: CodexTaskCard) {
+    const name = command === 'continue-task' ? 'codex.task.continueTask' : 'codex.task.executePlan'
+    const calls = action.mock.calls.filter(([id]) => id === name)
+    expect(calls).toEqual([[name, {
+      key: task.key, revisionAt: task.revisionAt, operationId: expect.stringMatching(new RegExp(`^float-${command}-[a-z0-9]+-[a-z0-9]+$`))
+    }]])
+    return (calls[0][1] as { operationId: string }).operationId
+  }
+  async function finish(command: 'continue-task' | 'execute-plan', task: CodexTaskCard, operationId: string) {
+    receive({ ...source, baseRevision: 2, taskActionReceipts: [{
+      command, operationId, key: task.key, revisionAt: task.revisionAt, status: 'failed', message: '未执行，请重试'
+    }] })
+    await wrapper.vm.$nextTick()
+  }
+  return { wrapper, action, singleOperation, finish }
+}
+
+function floatTip(kind: 'float' | 'compact' = 'float') {
+  return document.querySelector(`.operation-tooltip--${kind}[role="tooltip"]`)
+}
+
+function floatKey(target: EventTarget, init: KeyboardEventInit, type = 'keydown') {
+  const event = new KeyboardEvent(type, { bubbles: true, cancelable: true, ...init })
+  target.dispatchEvent(event)
+  return event.defaultPrevented
+}
+
+function expectFloatKeysToPass(target: Element, extra: KeyboardEventInit[]) {
+  const listener = vi.fn()
+  document.addEventListener('keydown', listener)
+  document.addEventListener('keyup', listener)
+  try {
+    for (const init of [
+      { key: 'Shift', shiftKey: true }, { key: 'Meta', metaKey: true }, { key: 'Alt', altKey: true },
+      { key: 'x', metaKey: true, altKey: true }, { key: 'Escape', altKey: true },
+      { key: 'Escape', isComposing: true }, { key: 'Process', code: 'KeyF' }, ...extra
+    ]) {
+      for (const type of ['keydown', 'keyup']) {
+        listener.mockClear()
+        expect(floatKey(target, init, type), JSON.stringify(init)).toBe(false)
+        expect(listener, JSON.stringify(init)).toHaveBeenCalledTimes(1)
+      }
+    }
+  } finally {
+    document.removeEventListener('keydown', listener)
+    document.removeEventListener('keyup', listener)
+  }
+}
+
 afterEach(() => {
   for (const wrapper of mounted.splice(0)) wrapper.unmount()
   vi.useRealTimers()
@@ -371,7 +447,7 @@ async function mountRuntimePage(options: { claudeHooks?: 'outdated' | 'installed
     taskState: { dynamic: { compactCounts: { input: 0, active: 0, unread: 0 } } },
     environment: emptyCodexEnvironment(),
     floatHost: {},
-    taskSnapshot: { packageRevision: 0 },
+    taskSnapshot: emptyCompanionTaskPackage(),
     config: emptyCodexConfig(),
     modelCatalog: emptyCodexModelCatalog(),
     refreshing: false,
@@ -429,17 +505,21 @@ describe('Codex Companion V4 UI contract', () => {
     const task = source.conversations.all.find((candidate) => candidate.key === TASK_FAILED)!
     task.companionCapabilities = { open: true, archive: true, pause: false, resume: false, executePlan: false, continueTask }
     refreshTaskState(source)
-    const { wrapper, action } = mountFloat(true, source)
+    const { wrapper, action, singleOperation, finish } = mountTaskAction(source)
     await wrapper.vm.$nextTick()
     const row = wrapper.get(`[data-focus-key="task:${TASK_FAILED}"]`)
     expect(row.get('.action-create').find('svg').exists()).toBe(true)
     expect(row.find('.action-continue').exists()).toBe(continueTask === true)
     action.mockClear()
+    let firstId: string | undefined
     if (continueTask === true) {
       expect(row.get('.action-continue').attributes('aria-label')).toContain('继续任务')
       await row.get('.action-continue').trigger('click')
       expect(action.mock.calls.filter(([id]) => id === 'codex.task.continueTask')).toHaveLength(1)
-      expect(action).toHaveBeenCalledWith('codex.task.continueTask', { key: task.key, revisionAt: task.revisionAt })
+      firstId = singleOperation('continue-task', task)
+      await row.get('.action-continue').trigger('click')
+      expect(singleOperation('continue-task', task)).toBe(firstId)
+      await finish('continue-task', task, firstId)
     }
     action.mockClear()
     await row.trigger('contextmenu')
@@ -447,7 +527,7 @@ describe('Codex Companion V4 UI contract', () => {
     if (continueTask === true) {
       await wrapper.get('[data-drawer-action-id="task-continue"]').trigger('click')
       expect(action.mock.calls.filter(([id]) => id === 'codex.task.continueTask')).toHaveLength(1)
-      expect(action).toHaveBeenCalledWith('codex.task.continueTask', { key: task.key, revisionAt: task.revisionAt })
+      expect(singleOperation('continue-task', task)).not.toBe(firstId)
     } else expect(action).not.toHaveBeenCalledWith('codex.task.continueTask', expect.anything())
   })
 
@@ -481,7 +561,7 @@ describe('Codex Companion V4 UI contract', () => {
     task.planPaused = false
     task.companionCapabilities = { open: true, archive: true, pause: true, resume: false, executePlan: true }
     refreshTaskState(source)
-    const { wrapper, action } = mountFloat(true, source)
+    const { wrapper, action, singleOperation, finish } = mountTaskAction(source)
     await wrapper.vm.$nextTick()
     const row = wrapper.get(`[data-focus-key="task:${TASK_FAILED}"]`)
     expect(row.findAll('.task-inline-actions button')).toHaveLength(4)
@@ -500,9 +580,12 @@ describe('Codex Companion V4 UI contract', () => {
     action.mockClear()
     await row.get('.action-create').trigger('click')
     expect(row.get('.action-create').attributes('aria-label')).not.toContain('确认')
-    expect(action).toHaveBeenCalledWith('codex.task.executePlan', { key: TASK_FAILED, revisionAt: task.revisionAt })
+    const firstId = singleOperation('execute-plan', task)
     expect(action).toHaveBeenCalledTimes(1)
     expect(row.get('.action-create').attributes('aria-label')).toContain('实施计划')
+    await row.get('.action-create').trigger('click')
+    expect(singleOperation('execute-plan', task)).toBe(firstId)
+    await finish('execute-plan', task, firstId)
 
     await row.trigger('contextmenu')
     expect(wrapper.get('[data-drawer-action-id="task-new-thread"]').text()).toContain('在当前项目新建会话')
@@ -512,7 +595,7 @@ describe('Codex Companion V4 UI contract', () => {
     action.mockClear()
     await wrapper.get('[data-drawer-action-id="task-execute-plan"]').trigger('click')
     expect(action).toHaveBeenCalledTimes(1)
-    expect(action).toHaveBeenCalledWith('codex.task.executePlan', { key: TASK_FAILED, revisionAt: task.revisionAt })
+    expect(singleOperation('execute-plan', task)).not.toBe(firstId)
     await wrapper.get('.float-side-panel [aria-label="关闭"]').trigger('click')
     await wrapper.vm.$nextTick()
 
@@ -551,20 +634,63 @@ describe('Codex Companion V4 UI contract', () => {
     expect(action).toHaveBeenCalledWith('codex.task.resumePlan', { key: TASK_HIDDEN, revisionAt: paused.revisionAt })
   })
 
-  it('separates unknown Claude evidence from the stopped section', async () => {
+  it('keeps unknown Claude out of stopped and shows unknown Codex separately', async () => {
+    vi.useFakeTimers({ now: NOW })
+    // Kernel groups are authoritative. An unpinned Claude session is project-only.
     const source = floatSnapshot('ongoing')
-    const task = source.conversations.stopped.find((candidate) => candidate.key === TASK_FAILED)!
-    task.provider = 'claude'
-    task.claudePhase = 'unknown'
-    task.state = 'attention'
-    task.activityState = 'ongoing'
-    refreshTaskState(source)
+    source.companion = {
+      providers: { codex: true, claude: true, cursor: false },
+      claudeQuota: emptyClaudeQuota(), claudeEnvironment: emptyClaudeEnvironment()
+    }
+    source.taskSnapshot!.providers.claude = true
+    const { tasks, views } = source.taskSnapshot!
+    const task = tasks.find(item => item.key === TASK_FAILED)!
+    Object.assign(task, {
+      provider: 'claude', kind: 'claude-session', phase: 'unknown', idleConfirmed: false, dynamicEligible: false, dynamicGroup: 'none'
+    })
+    task.capabilities.archive = false
+    const pinnedKey = 'claude:unknown-pin'
+    tasks.push({ ...task, key: pinnedKey, displayName: '证据待核', localPin: true, dynamicGroup: 'pinned' })
+    views.groups.pinned = [pinnedKey]
+    views.attentionKeys.completedUnread.push(pinnedKey)
+    views.groups.stopped = []
+    views.cycleKeys = views.cycleKeys.filter(key => key !== TASK_FAILED)
+    views.attentionKeys.archive = views.attentionKeys.archive.filter(key => key !== TASK_FAILED)
     const { wrapper } = mountFloat(true, source)
     await wrapper.vm.$nextTick()
-    const sectionTitles = wrapper.findAll('.float-status-section').map((row) => row.text())
-    expect(sectionTitles.some((text) => text.includes('状态未知'))).toBe(true)
-    expect(sectionTitles.some((text) => text.includes('已停止'))).toBe(false)
-    expect(wrapper.get(`[data-focus-key="task:${TASK_FAILED}"]`).text()).toContain('状态未知')
+    const row = `[data-focus-key="task:${TASK_FAILED}"]`
+    expect(wrapper.find(row).exists()).toBe(false)
+    const pinned = wrapper.get(`[data-focus-key="task:${pinnedKey}"]`)
+    expect(pinned.attributes('data-companion-group')).toBe('pinned')
+    expect(pinned.attributes('aria-label')).toContain('状态未知')
+    expect(wrapper.findAll('.float-status-section').map(el => el.text()).join('')).not.toMatch(/状态未知|待继续|已停止/)
+    await wrapper.findAll('.float-task-tabs button')[3].trigger('click')
+    const projectRow = wrapper.get(row)
+    expect(projectRow.attributes('data-companion-phase')).toBe('unknown')
+    expect(projectRow.attributes('aria-label')).toContain('状态未知')
+    expect(projectRow.attributes('aria-label')).toContain('归属 Claude')
+    await projectRow.get('.task-state-button').trigger('pointerenter')
+    await vi.advanceTimersByTimeAsync(200)
+    expect(floatTip()?.textContent).toContain('状态未知；点击切换选择')
+    await projectRow.get('.task-state-button').trigger('pointerleave')
+    expect(projectRow.attributes('aria-label')).not.toMatch(/待继续|已停止/)
+    expect(projectRow.find('.action-continue').exists()).toBe(false)
+    expect(projectRow.get('.action-archive').attributes('aria-disabled')).toBe('true')
+
+    const other = floatSnapshot('ongoing')
+    const codex = other.taskSnapshot!
+    Object.assign(codex.tasks.find(item => item.key === TASK_FAILED)!, {
+      phase: 'unknown', idleConfirmed: false, dynamicGroup: 'unknown'
+    })
+    codex.views.groups.stopped = []
+    codex.views.groups.unknown = [TASK_FAILED]
+    const dynamic = mountFloat(true, other).wrapper
+    await dynamic.vm.$nextTick()
+    const titles = dynamic.findAll('.float-status-section').map(el => el.text())
+    expect(titles).toContain('状态未知1')
+    expect(titles).toContain('正在进行中1')
+    expect(titles.join('')).not.toMatch(/待继续|已停止/)
+    expect(dynamic.get(row).attributes('aria-label')).toContain('状态未知')
   })
 
   it('removes the legacy completion presentation delay control', () => {
@@ -631,8 +757,7 @@ describe('Codex Companion V4 UI contract', () => {
     } as Parameters<typeof buildCodexEnvironmentPresentation>[1])
     const row = presentation.rows.find((candidate) => candidate.label === '状态裁决')!
     expect(row.value).toBe('保护 26 · 周期 2')
-    expect(row.detail).toContain('丢弃旧读 3')
-    expect(row.detail).toContain('延后分支终态 5')
+    expect(row.detail).toBe('开启新周期 2；丢弃旧读 3；分支结束后组仍活动 5；抑制冲突快照 7；保留缺行映射 11')
     expect(JSON.stringify(row)).not.toContain('private-task-id')
   })
 
@@ -692,7 +817,7 @@ describe('Codex Companion V4 UI contract', () => {
     expect(dualBall.get('.codex-water-ball__value').text()).toBe('78%')
   })
 
-  it('reads the Claude pair as `{fable}/{plain}` on a denser type scale with no percent sign', () => {
+  it('reads the Claude pair as `{fable}/{plain}` on a denser type scale with no percent sign', async () => {
     const compact = buildCodexCompactPresentation({
       quota: quota(true, true),
       compactFields: [],
@@ -716,6 +841,12 @@ describe('Codex Companion V4 UI contract', () => {
     expect(wrapper.get('.codex-water-ball__pair').text()).toBe('79/45')
     expect(wrapper.get('.codex-water-ball__value').text()).not.toContain('%')
     expect(wrapper.get('.codex-water-ball__percent-source').text()).toBe('Claude')
+    await wrapper.setProps({ scopedPercent: 100, percentOverride: 100 })
+    expect(wrapper.get('.codex-water-ball__pair').text()).toBe('100/100')
+    await wrapper.setProps({ scopedPercent: 0.5, percentOverride: 0 })
+    expect(wrapper.get('.codex-water-ball__pair').text()).toBe('<1/0')
+    await wrapper.setProps({ scopedPercent: 28.5, percentOverride: 99.1 })
+    expect(wrapper.get('.codex-water-ball__pair').text()).toBe('28.5/99.1')
     // `percentSize` reaches 32px, where an uncapped pair would push `100/100`
     // through the ring, so the pair is bounded by the ball as well.
     const source = readFileSync(resolve(process.cwd(), 'src/components/CodexWaterBall.vue'), 'utf8')
@@ -982,7 +1113,8 @@ describe('Codex Companion V4 UI contract', () => {
     expect(archive.attributes('aria-disabled')).toBe('true')
     const create = wrapper.get('[data-focus-key="task:claude:shared-task"] .action-create')
     expect(create.attributes()).toHaveProperty('disabled')
-    expect(create.attributes('title')).toContain('不会转发 Codex 新建动作')
+    expect(create.attributes('title')).toBeUndefined()
+    expect(create.attributes('aria-label')).toContain('不会转发 Codex 新建动作')
     const claudeOnlyProject = wrapper.findAll('.float-project-row').find((row) => row.text().includes('ClaudeSolo'))!
     expect(claudeOnlyProject.get('.action-create').attributes()).toHaveProperty('disabled')
     expect(claudeOnlyProject.get('.action-remove').attributes()).toHaveProperty('disabled')
@@ -1209,7 +1341,7 @@ describe('Codex Companion V4 UI contract', () => {
     await localPin.trigger('focus')
     vi.advanceTimersByTime(200)
     await wrapper.vm.$nextTick()
-    expect(wrapper.get('.float-action-hint').text()).toBe('来源：EyPc 本地置顶 · 点击取消')
+    expect(floatTip()?.textContent).toBe('来源：EyPc 本地置顶 · 点击取消')
 
     const projects = mountFloat(true, floatSnapshot('projects'))
     await projects.wrapper.vm.$nextTick()
@@ -1228,7 +1360,12 @@ describe('Codex Companion V4 UI contract', () => {
     expect(css).toContain('.action-pin-glyph.is-pinned')
     expect(css).toContain('rotate(-45deg)')
     expect(component).toContain('pinGlyphStyle')
-    expect(component).toContain("allowAriaDisabled: element.matches('.action-pin')")
+    expect(localPin.attributes('aria-describedby')).toBe(floatTip()?.id)
+    await localPin.trigger('blur')
+    expect(floatTip()).toBeNull()
+    await chatsPin.trigger('pointerenter')
+    await vi.advanceTimersByTimeAsync(200)
+    expect(floatTip()?.textContent).toContain('Chats 分组不可置顶')
   })
 
   it('moves only the floating batch bar between top and bottom without changing list flow', async () => {
@@ -1267,13 +1404,13 @@ describe('Codex Companion V4 UI contract', () => {
     await status.trigger('pointerenter')
     vi.advanceTimersByTime(199)
     await wrapper.vm.$nextTick()
-    expect(wrapper.find('.float-action-hint').exists()).toBe(false)
+    expect(floatTip()).toBeNull()
     vi.advanceTimersByTime(1)
     await wrapper.vm.$nextTick()
-    expect(wrapper.get('.float-action-hint').text()).toContain('点击切换选择')
-    expect(wrapper.get('.float-action-hint').attributes('role')).toBe('tooltip')
+    expect(floatTip()?.textContent).toContain('点击切换选择')
+    expect(floatTip()?.getAttribute('role')).toBe('tooltip')
     await status.trigger('pointerleave')
-    expect(wrapper.find('.float-action-hint').exists()).toBe(false)
+    expect(floatTip()).toBeNull()
 
     const stoppedArchive = failed.get('.task-inline-actions .action-archive')
     expect(stoppedArchive.attributes('aria-disabled')).toBe('false')
@@ -1281,14 +1418,14 @@ describe('Codex Companion V4 UI contract', () => {
     await stoppedArchive.trigger('pointerenter')
     vi.advanceTimersByTime(200)
     await wrapper.vm.$nextTick()
-    expect(wrapper.get('.float-action-hint').text()).toContain('真实归档会话')
+    expect(floatTip()?.textContent).toContain('真实归档会话')
     await stoppedArchive.trigger('pointerleave')
 
     const archive = wrapper.get(`[data-focus-key="task:${TASK_DONE}"] .task-inline-actions .action-archive`)
     await archive.trigger('pointerenter')
     vi.advanceTimersByTime(200)
     await wrapper.vm.$nextTick()
-    expect(wrapper.get('.float-action-hint').text()).toContain('真实归档')
+    expect(floatTip()?.textContent).toContain('真实归档')
     expect(archive.attributes('title')).toBeUndefined()
     vi.useRealTimers()
   })
@@ -1302,7 +1439,7 @@ describe('Codex Companion V4 UI contract', () => {
 
     await archive.trigger('click')
     expect(wrapper.find('.float-source-status').exists()).toBe(false)
-    expect(wrapper.get('.float-action-hint').text()).toContain('再次操作确认')
+    expect(floatTip()?.textContent).toContain('再次操作确认')
     await wrapper.get(`[data-focus-key="task:${TASK_FAILED}"] .task-inline-actions .action-archive`).trigger('click')
 
     expect(action).toHaveBeenCalledWith('codex.tasks.archive', expect.objectContaining({
@@ -1329,6 +1466,162 @@ describe('Codex Companion V4 UI contract', () => {
     expect(source.conversations.all.some((task) => task.projectKey === PROJECT_B)).toBe(true)
     await hiddenRow.get('.project-inline-actions .action-hide').trigger('click')
     expect(action).toHaveBeenCalledWith('codex.project.show', { key: PROJECT_B })
+  })
+
+  it('keeps Quick Jump exclusive without claiming unknown keys or opening the underlying task', async () => {
+    const rect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({ top: 20, bottom: 52, left: 20, right: 100, width: 80, height: 32, x: 20, y: 20, toJSON: () => ({}) })
+    try {
+      const { wrapper, action } = mountFloat(true, floatSnapshot('all'))
+      await wrapper.vm.$nextTick()
+      const row = wrapper.get(`[data-focus-key="task:${TASK_FAILED}"]`).element as HTMLElement
+      row.focus()
+      expect(floatKey(row, { key: 'f', code: 'KeyF' })).toBe(true)
+      await wrapper.vm.$nextTick()
+      expect(wrapper.find('.quick-jump-top-layer').exists()).toBe(true)
+      action.mockClear()
+      expectFloatKeysToPass(row, [
+        { key: '1', altKey: true }, { key: 't', metaKey: true }, { key: 'ArrowRight' },
+        { key: 'F10', shiftKey: true }, { key: 'ContextMenu' }, { key: 'Backspace' }
+      ])
+      expect(floatKey(window, { key: 't', ctrlKey: true })).toBe(false)
+      await wrapper.vm.$nextTick()
+      expect(wrapper.find('.quick-jump-top-layer').exists()).toBe(true)
+      expect(wrapper.find('.float-side-panel, .float-composer-layer').exists()).toBe(false)
+      expect(action).not.toHaveBeenCalled()
+      expect(floatKey(row, { key: 'j', metaKey: true })).toBe(true)
+      expect(floatKey(row, { key: 'x', metaKey: true })).toBe(false)
+      expect(floatKey(row, { key: 'k', metaKey: true })).toBe(true)
+      expect(floatKey(row, { key: 'Escape' })).toBe(true)
+      await wrapper.vm.$nextTick()
+      expect(wrapper.find('.quick-jump-top-layer').exists()).toBe(false)
+    } finally {
+      rect.mockRestore()
+    }
+  })
+
+  it('keeps the floating composer and its picker isolated while preserving native typing and exact submit', async () => {
+    const { wrapper, createThread, action } = mountFloat(true, floatSnapshot('all'))
+    await wrapper.vm.$nextTick()
+    const row = wrapper.get(`[data-focus-key="task:${TASK_FAILED}"]`).element
+    expect(floatKey(row, { key: 't', metaKey: true })).toBe(true)
+    await wrapper.vm.$nextTick()
+    const input = wrapper.get('.float-composer-dialog textarea')
+    await input.setValue('first')
+    action.mockClear()
+    expectFloatKeysToPass(input.element, [
+      { key: 'f' }, { key: 'F', shiftKey: true }, { key: 'f', metaKey: true },
+      { key: 'Tab', ctrlKey: true }, { key: 'Enter' }, { key: 'Enter', ctrlKey: true, shiftKey: true },
+      { key: 'Enter', metaKey: true, isComposing: true }, { key: 'k', ctrlKey: true, altKey: true }
+    ])
+    expect(floatKey(window, { key: 'k', ctrlKey: true, altKey: true })).toBe(false)
+    expect(floatKey(row, { key: '1', altKey: true })).toBe(false)
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('.composer-project-picker').exists()).toBe(false)
+    expect(createThread).not.toHaveBeenCalled()
+    expect(action).not.toHaveBeenCalled()
+    expect(floatKey(input.element, { key: 'Tab', shiftKey: true })).toBe(true)
+    expect(floatKey(wrapper.get('.composer-project-switch').element, { key: 'f' })).toBe(true)
+    await wrapper.vm.$nextTick()
+    const picker = wrapper.get('.composer-project-picker button')
+    expectFloatKeysToPass(picker.element, [{ key: 'ArrowDown', altKey: true }, { key: 'Enter', metaKey: true }])
+    expect(floatKey(picker.element, { key: 'Escape' })).toBe(true)
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('.composer-project-picker').exists()).toBe(false)
+    expect((wrapper.get('.float-composer-dialog textarea').element as HTMLTextAreaElement).value).toBe('first')
+    expect(createThread).not.toHaveBeenCalled()
+    expect(floatKey(input.element, { key: 'Enter', metaKey: true })).toBe(true)
+    await flushPromises()
+    expect(createThread).toHaveBeenCalledTimes(1)
+  })
+
+  it('passes unused keys through floating panels and alias editing without running list commands', async () => {
+    const { wrapper, action } = mountFloat(true, floatSnapshot('all'))
+    await wrapper.vm.$nextTick()
+    const row = wrapper.get(`[data-focus-key="task:${TASK_FAILED}"]`)
+    await row.trigger('contextmenu')
+    const drawer = wrapper.get('.float-side-panel.drawer').element
+    action.mockClear()
+    expectFloatKeysToPass(drawer, [{ key: 'ArrowLeft' }, { key: 't', ctrlKey: true }, { key: '1', altKey: true }])
+    expect(floatKey(window, { key: 't', ctrlKey: true })).toBe(false)
+    expect(floatKey(row.element, { key: 'ArrowRight' })).toBe(false)
+    expect(action).not.toHaveBeenCalled()
+    expect(floatKey(drawer, { key: 'ArrowLeft', metaKey: true })).toBe(true)
+    await wrapper.vm.$nextTick()
+    const detail = wrapper.get('.float-side-panel.detail').element
+    expectFloatKeysToPass(detail, [{ key: 'ArrowDown' }, { key: 'Delete' }])
+    expect(floatKey(detail, { key: 'Escape' })).toBe(true)
+    await wrapper.vm.$nextTick()
+    expect(floatKey(row.element, { key: 'F2' })).toBe(true)
+    await wrapper.vm.$nextTick()
+    const alias = wrapper.get('.float-inline-editor input').element
+    expectFloatKeysToPass(alias, [{ key: 'f', ctrlKey: true }, { key: 'k', ctrlKey: true, altKey: true }])
+    expect(floatKey(alias, { key: 'Escape' })).toBe(true)
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('.float-inline-editor').exists()).toBe(false)
+  })
+
+  it('keeps resize and drag cancellation exact and never turns handle keys into list actions', async () => {
+    const cancelInteraction = vi.fn(() => true)
+    const { wrapper, action } = mountFloat(true, floatSnapshot('all'), { cancelInteraction })
+    await wrapper.vm.$nextTick()
+    const handle = wrapper.get('.float-resize-handle')
+    action.mockClear()
+    expectFloatKeysToPass(handle.element, [
+      { key: 'ArrowLeft', ctrlKey: true }, { key: 'ArrowUp', altKey: true }, { key: 't', metaKey: true }
+    ])
+    expect(window.eypcFloat?.resizeStart).not.toHaveBeenCalled()
+    expect(window.eypcFloat?.resizeCancel).not.toHaveBeenCalled()
+    expect(floatKey(handle.element, { key: 'ArrowRight' })).toBe(true)
+    expect(floatKey(handle.element, { key: 'Shift', shiftKey: true })).toBe(false)
+    expect(floatKey(handle.element, { key: 'ArrowDown', shiftKey: true })).toBe(true)
+    expect(floatKey(handle.element, { key: 'Shift' }, 'keyup')).toBe(false)
+    expect(window.eypcFloat?.resizeMove).toHaveBeenCalledWith(8, 0)
+    expect(window.eypcFloat?.resizeMove).toHaveBeenCalledWith(0, 32)
+    expect(action).not.toHaveBeenCalled()
+    await handle.trigger('pointerdown', { pointerId: 11, button: 0, screenX: 10, screenY: 10 })
+    expect(floatKey(window, { key: 'Escape', metaKey: true })).toBe(false)
+    expect(floatKey(window, { key: 'Escape', isComposing: true })).toBe(false)
+    expect(window.eypcFloat?.resizeCancel).not.toHaveBeenCalled()
+    expect(floatKey(window, { key: 'Escape' })).toBe(true)
+    expect(window.eypcFloat?.resizeCancel).toHaveBeenCalledTimes(1)
+    await wrapper.get('.float-drag-handle').trigger('pointerdown', { pointerId: 12, button: 0, screenX: 10, screenY: 10 })
+    expect(floatKey(window, { key: 'Escape', altKey: true })).toBe(false)
+    expect(cancelInteraction).not.toHaveBeenCalled()
+    expect(floatKey(window, { key: 'Escape' })).toBe(true)
+    expect(cancelInteraction).toHaveBeenCalledTimes(1)
+  })
+
+  it('leaves modifier presses and releases, IME and unmatched chords alone in the floating task list', async () => {
+    const source = floatSnapshot('all')
+    source.keybindings = [{ actionId: 'codex.search.focus', shortcutId: 'Ctrl+K', layer: 'codex', when: "tab == 'codex' && !textInputFocused", weight: 100, executionOwner: 'float-local' }]
+    const { wrapper } = mountFloat(true, source)
+    await wrapper.vm.$nextTick()
+    const card = wrapper.get('.float-expanded-card').element
+    const listener = vi.fn()
+    document.addEventListener('keydown', listener)
+    document.addEventListener('keyup', listener)
+    try {
+      for (const init of [
+        { key: 'Meta', metaKey: true }, { key: 'Shift', shiftKey: true, metaKey: true },
+        { key: 'Alt', altKey: true }, { key: 'k', metaKey: true, altKey: true },
+        { key: 'k', code: 'KeyK', isComposing: true, metaKey: true },
+        { key: 'Process', code: 'KeyK', metaKey: true }
+      ]) {
+        for (const type of ['keydown', 'keyup']) {
+          const event = new KeyboardEvent(type, { ...init, bubbles: true, cancelable: true })
+          card.dispatchEvent(event)
+          expect(event.defaultPrevented, init.key).toBe(false)
+        }
+      }
+      expect(listener).toHaveBeenCalledTimes(12)
+      const hit = new KeyboardEvent('keydown', { key: 'k', metaKey: true, bubbles: true, cancelable: true })
+      card.dispatchEvent(hit)
+      expect(hit.defaultPrevented).toBe(true)
+      expect(document.activeElement).toBe(wrapper.get('input[aria-label="搜索当前 Codex 页签"]').element)
+    } finally {
+      document.removeEventListener('keydown', listener)
+      document.removeEventListener('keyup', listener)
+    }
   })
 
   it('suppresses modified Shift, lets Shift+arrows take over the preview target, and closes on Escape or blur', async () => {
@@ -1503,9 +1796,11 @@ describe('Codex Companion V4 UI contract', () => {
         onState: (listener) => { state = listener; return () => undefined }
       })
       const expanded = { expanded: true, pinned: false, resizing: false, resizeCorner: 'bottom-right' as const, expandedSize: null }
-      const prepare = (windowGeneration: number) => {
+      const prepare = async (windowGeneration: number) => {
         state({ ...expanded, windowGeneration, transition: { id: 1, windowGeneration, phase: 'collapsing' } })
-        return fixture.wrapper.vm.$nextTick()
+        // First commit host state, then let the transition watcher schedule its first frame.
+        await fixture.wrapper.vm.$nextTick()
+        await fixture.wrapper.vm.$nextTick()
       }
       let nextFrame = 0
       const draw = (time: number) => {
@@ -1726,41 +2021,76 @@ describe('Codex Companion V4 UI contract', () => {
   })
 
   it('acks only task rows actually inside the expanded native-visible viewport', async () => {
-    const rect = { x: 20, y: 30, left: 20, right: 180, top: 30, bottom: 90, width: 160, height: 60, toJSON() { return this } }
-    const spy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(rect as DOMRect)
-    let emitState: ((state: CodexFloatWindowState) => void) | undefined
     const source = floatSnapshot('ongoing')
-    source.runtimeIdentity = {
-      status: 'host-loaded',
-      actual: { hostAssetId: __EYPC_HOST_ASSET_ID__, rendererAssetId: __EYPC_RENDERER_ASSET_ID__ }
-    } as CodexFloatSnapshotV1['runtimeIdentity']
+    const windowState: CodexFloatWindowState = {
+      expanded: true, pinned: false, resizing: false, resizeCorner: 'bottom-right', style: 'water',
+      expandedSize: { displayId: '1', width: 360, height: 420, manual: false },
+      viewportSize: { width: window.innerWidth, height: window.innerHeight },
+      windowGeneration: 4, expansionId: 3, presentationId: 1, nativeVisible: false, nativeOpacity: 1
+    }
+    let emit!: (state: CodexFloatWindowState) => void
     const { wrapper } = mountFloat(true, source, {
-      getState: () => ({ expanded: true, pinned: false, resizing: false, resizeCorner: 'bottom-right', expandedSize: { displayId: '1', width: 360, height: 420, manual: false }, nativeVisible: false, windowGeneration: 4 }),
-      onState: (listener) => { emitState = listener; return () => undefined }
+      getState: () => windowState,
+      onState: listener => { emit = listener; return () => undefined }
     })
-    const ack = window.eypcFloat?.ackTaskSnapshot as ReturnType<typeof vi.fn>
-    const frames = async () => { await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))) }
-    await frames()
-    expect(ack).not.toHaveBeenCalledWith('visible', expect.any(Number), expect.anything())
-    emitState?.({ expanded: true, pinned: false, resizing: false, resizeCorner: 'bottom-right', expandedSize: { displayId: '1', width: 360, height: 420, manual: false }, nativeVisible: true, windowGeneration: 4 })
     await wrapper.vm.$nextTick()
-    await frames()
-    expect(ack).toHaveBeenCalledWith('visible', expect.any(Number), expect.objectContaining({
-      keys: expect.arrayContaining([TASK_ACTIVE]),
-      rows: expect.arrayContaining([expect.objectContaining({ key: TASK_ACTIVE, phase: 'running', semanticRevision: expect.any(Number) })])
-    }))
-    const windowState = { expanded: true, pinned: false, resizing: false, resizeCorner: 'bottom-right',
-      expandedSize: { displayId: '1', width: 360, height: 420, manual: false }, windowGeneration: 4 } as const
-    ack.mockClear()
-    emitState?.({ ...windowState, nativeVisible: false })
-    await wrapper.vm.$nextTick()
-    await frames()
-    expect(ack).not.toHaveBeenCalledWith('visible', expect.any(Number), expect.anything())
-    emitState?.({ ...windowState, nativeVisible: true })
-    await wrapper.vm.$nextTick()
-    await frames()
-    expect(ack).toHaveBeenCalledWith('visible', expect.any(Number), expect.objectContaining({ keys: expect.arrayContaining([TASK_ACTIVE]) }))
-    spy.mockRestore()
+    const ack = window.eypcFloat!.ackTaskSnapshot as ReturnType<typeof vi.fn>
+    const row = wrapper.get(`[data-focus-key="task:${TASK_ACTIVE}"]`)
+    const copy = row.get('.task-copy').element
+    const icon = row.get('.task-state-icon').element
+    const scroller = wrapper.get('.float-task-scroll').element
+    const bounds = new Map<Element, DOMRect>([
+      [wrapper.get('.float-expanded-card').element, new DOMRect(0, 0, 360, 420)],
+      [scroller, new DOMRect(10, 100, 340, 120)],
+      [row.element, new DOMRect(10, 130, 340, 60)],
+      [icon, new DOMRect(20, 140, 20, 20)],
+      [copy, new DOMRect(50, 130, 180, 60)]
+    ])
+    const outside = new DOMRect(10, 240, 340, 60)
+    const rect = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+      return bounds.get(this) || (this.matches('.float-task-row') ? outside : new DOMRect())
+    })
+    let covered = true
+    const hits = vi.spyOn(document, 'elementFromPoint').mockImplementation((x, y) => {
+      for (const element of [icon, copy]) {
+        const box = bounds.get(element)!
+        if (x >= box.left && x <= box.right && y >= box.top && y <= box.bottom) {
+          return element === icon && covered ? scroller : element
+        }
+      }
+      return null
+    })
+    const frames = async () => {
+      await wrapper.vm.$nextTick()
+      await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+    }
+    const visible = () => ack.mock.calls.filter(([kind]) => kind === 'visible')
+    try {
+      await frames()
+      expect(visible()).toHaveLength(0)
+      emit({ ...windowState, nativeVisible: true })
+      await frames()
+      expect(visible()).toHaveLength(0) // The status icon is covered.
+      covered = false
+      emit({ ...windowState, nativeVisible: true, nativeOpacity: 0 })
+      await frames()
+      expect(visible()).toHaveLength(0)
+      for (let i = 0; i < 2; i++) {
+        emit({ ...windowState, nativeVisible: true })
+        await frames()
+        expect(visible()).toContainEqual(['visible', source.taskSnapshot!.packageRevision, expect.objectContaining({
+          keys: [TASK_ACTIVE], expansionId: 3, sampledAt: expect.any(Number),
+          rows: [expect.objectContaining({ key: TASK_ACTIVE, phase: 'running', semanticRevision: expect.any(Number) })]
+        })])
+        ack.mockClear()
+        emit(windowState)
+        await frames()
+        expect(visible()).toHaveLength(0)
+      }
+    } finally {
+      hits.mockRestore()
+      rect.mockRestore()
+    }
   })
 
   it('acks the visible Main appearance badge counts', async () => {
@@ -1781,7 +2111,7 @@ describe('Codex Companion V4 UI contract', () => {
       expect(wrapper.find('.appearance-counter.active').exists()).toBe(true)
       await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
       expect(acknowledge).toHaveBeenCalledWith({
-        consumer: 'main-visible', revision: 7, presentation: 'visible', activeCount: 2,
+        consumer: 'main-visible', sampledAt: expect.any(Number), revision: 7, presentation: 'visible', activeCount: 2,
         counts: { input: 1, active: 2, unread: 4 }
       })
       acknowledge.mockClear()
@@ -1789,7 +2119,7 @@ describe('Codex Companion V4 UI contract', () => {
       window.dispatchEvent(new Event('scroll'))
       await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
       expect(acknowledge).toHaveBeenCalledWith({
-        consumer: 'main-visible', revision: 7, presentation: 'visible', countStatus: 'mismatch', counts: { input: 1, unread: 4 }
+        consumer: 'main-visible', sampledAt: expect.any(Number), revision: 7, presentation: 'visible', countStatus: 'mismatch', counts: { input: 1, unread: 4 }
       })
       expect(acknowledge.mock.calls.at(-1)?.[0]).not.toHaveProperty('activeCount')
       wrapper.get('.appearance-counter.active').element.remove()
@@ -1797,20 +2127,20 @@ describe('Codex Companion V4 UI contract', () => {
       await wrapper.setProps({ snapshot: { ...snapshot } })
       await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
       expect(acknowledge).toHaveBeenCalledWith({
-        consumer: 'main-visible', revision: 7, presentation: 'visible', activeCount: 0,
+        consumer: 'main-visible', sampledAt: expect.any(Number), revision: 7, presentation: 'visible', activeCount: 0,
         counts: { input: 1, active: 0, unread: 4 }
       })
       await wrapper.get('#codex-config-tab-shortcuts').trigger('click')
       await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
-      expect(acknowledge).toHaveBeenCalledWith({ consumer: 'main-visible', revision: 7, presentation: 'not-displayed' })
+      expect(acknowledge).toHaveBeenCalledWith({ consumer: 'main-visible', sampledAt: expect.any(Number), revision: 7, presentation: 'not-displayed' })
       const animation = vi.spyOn(window, 'requestAnimationFrame').mockReturnValue(42)
       const visibility = vi.spyOn(document, 'visibilityState', 'get')
       try {
         await wrapper.setProps({ snapshot: { ...snapshot, taskSnapshot: { ...snapshot.taskSnapshot, packageRevision: 8 } } })
-        expect(acknowledge).toHaveBeenCalledWith({ consumer: 'main-visible', revision: 8, presentation: 'not-displayed' })
+        expect(acknowledge).toHaveBeenCalledWith({ consumer: 'main-visible', sampledAt: expect.any(Number), revision: 8, presentation: 'not-displayed' })
         visibility.mockReturnValue('hidden')
         await wrapper.setProps({ snapshot: { ...snapshot, taskSnapshot: { ...snapshot.taskSnapshot, packageRevision: 9 } } })
-        expect(acknowledge).toHaveBeenCalledWith({ consumer: 'main-visible', revision: 9, presentation: 'hidden' })
+        expect(acknowledge).toHaveBeenCalledWith({ consumer: 'main-visible', sampledAt: expect.any(Number), revision: 9, presentation: 'hidden' })
       } finally {
         visibility.mockRestore()
         animation.mockRestore()
@@ -2029,7 +2359,7 @@ describe('Codex Companion V4 UI contract', () => {
     await input.trigger('pointerenter', { pointerType: 'touch' })
     vi.advanceTimersByTime(200)
     await wrapper.vm.$nextTick()
-    expect(wrapper.find('.float-compact-counter-hint').exists()).toBe(false)
+    expect(floatTip('compact')).toBeNull()
 
     for (const [counter, label] of [
       [input, '待输入 1 · 最新优先，循环打开；新增待输入后重新开始'],
@@ -2039,20 +2369,20 @@ describe('Codex Companion V4 UI contract', () => {
       await counter.trigger('pointerenter', { pointerType: 'mouse' })
       vi.advanceTimersByTime(199)
       await wrapper.vm.$nextTick()
-      expect(wrapper.find('.float-compact-counter-hint').exists()).toBe(false)
+      expect(floatTip('compact')).toBeNull()
       vi.advanceTimersByTime(1)
       await wrapper.vm.$nextTick()
-      expect(wrapper.get('.float-compact-counter-hint').text()).toBe(label)
+      expect(floatTip('compact')?.textContent).toBe(label)
       expect(wrapper.find('.float-expanded-card').exists()).toBe(false)
       await counter.trigger('pointerleave', { pointerType: 'mouse' })
-      expect(wrapper.find('.float-compact-counter-hint').exists()).toBe(false)
+      expect(floatTip('compact')).toBeNull()
     }
     await unread.trigger('focus')
     vi.advanceTimersByTime(200)
     await wrapper.vm.$nextTick()
-    expect(wrapper.get('.float-compact-counter-hint').text()).toBe('未读 1 · 最新优先，连续触发依次打开')
+    expect(floatTip('compact')?.textContent).toBe('未读 1 · 最新优先，连续触发依次打开')
     await unread.trigger('blur')
-    expect(wrapper.find('.float-compact-counter-hint').exists()).toBe(false)
+    expect(floatTip('compact')).toBeNull()
     expect(action).not.toHaveBeenCalledWith('codex.tab.set', { tab: 'input' })
     expect(setExpansion).not.toHaveBeenCalledWith(true, false)
 
@@ -2151,11 +2481,14 @@ describe('Codex Companion V4 UI contract', () => {
     const archive = wrapper.findAll('.float-drawer-actions button').find((button) => button.text().includes('真实归档'))!
     await archive.trigger('click')
     expect(wrapper.find('.float-source-status').exists()).toBe(false)
-    expect(wrapper.get('.float-action-hint').text()).toContain('再次操作确认')
+    const hint = () => document.querySelector('.operation-tooltip--float[role="tooltip"]')
+    expect(hint()?.textContent).toContain('再次操作确认')
+    expectFloatKeysToPass(archive.element, [{ key: 't', metaKey: true }, { key: '1', altKey: true }])
+    expect(hint()?.textContent).toContain('再次操作确认')
 
     await wrapper.get('.float-side-panel').trigger('keydown', { key: 'Escape', code: 'Escape' })
     expect(wrapper.find('.float-side-panel.drawer').exists()).toBe(true)
-    expect(wrapper.find('.float-action-hint').exists()).toBe(false)
+    expect(hint()).toBeNull()
     expect(wrapper.text()).not.toContain('再次操作确认')
     expect(action).not.toHaveBeenCalledWith('codex.tasks.archive', expect.anything())
 
@@ -2175,7 +2508,7 @@ describe('Codex Companion V4 UI contract', () => {
     await wrapper.vm.$nextTick()
     const firstRow = wrapper.get(`[data-focus-key="task:${TASK_DONE}"]`)
     await firstRow.find('button[aria-label^="归档"]').trigger('click')
-    expect(wrapper.text()).toContain('再次操作确认')
+    expect(floatTip()?.textContent).toContain('再次操作确认')
 
     const next = floatSnapshot('all')
     const nextTask = next.conversations.completedUnread.find((task) => task.key === TASK_DONE)!
@@ -2217,7 +2550,7 @@ describe('Codex Companion V4 UI contract', () => {
     })
     await wrapper.vm.$nextTick()
     await wrapper.get(`[data-focus-key="task:${TASK_DONE}"]`).find('button[aria-label^="归档"]').trigger('click')
-    expect(wrapper.text()).toContain('再次操作确认')
+    expect(floatTip()?.textContent).toContain('再次操作确认')
 
     const next = floatSnapshot('all')
     const nextTask = next.conversations.completedUnread.find((task) => task.key === TASK_DONE)!
@@ -2229,11 +2562,11 @@ describe('Codex Companion V4 UI contract', () => {
     snapshotListener.current?.(next)
     await wrapper.vm.$nextTick()
 
-    expect(wrapper.text()).not.toContain('再次操作确认')
+    expect(floatTip()).toBeNull()
     const refreshed = wrapper.get(`[data-focus-key="task:${TASK_DONE}"]`).find('button[aria-label^="归档"]')
     await refreshed.trigger('click')
     expect(action).not.toHaveBeenCalledWith('codex.tasks.archive', expect.anything())
-    expect(wrapper.text()).toContain('再次操作确认')
+    expect(floatTip()?.textContent).toContain('再次操作确认')
   })
 
   it('keeps the batch drawer flat and closes it with one Escape', async () => {
@@ -2275,43 +2608,56 @@ describe('Codex Companion V4 UI contract', () => {
     rect.mockRestore()
   })
 
-  it('collapses 220ms after pointer departure or window blur', async () => {
+  it('requests collapse after 220ms and waits for host state after pointer departure or blur', async () => {
     vi.useFakeTimers()
-    const expandedMount = mountFloat(true)
-    await expandedMount.wrapper.get('.codex-float-root').trigger('pointerleave')
-    await vi.advanceTimersByTimeAsync(219)
-    expect(expandedMount.setExpansion).not.toHaveBeenCalledWith(false, false)
-    await vi.advanceTimersByTimeAsync(1)
-    expect(expandedMount.wrapper.get('.codex-float-root').classes()).not.toContain('expanded')
-    expect(expandedMount.setExpansion).not.toHaveBeenCalledWith(false, false)
-    await vi.advanceTimersByTimeAsync(200)
-    expect(expandedMount.setExpansion).toHaveBeenCalledWith(false, false)
-
-    const blurredMount = mountFloat(true)
-    window.dispatchEvent(new Event('blur'))
-    await vi.advanceTimersByTimeAsync(219)
-    expect(blurredMount.setExpansion).not.toHaveBeenCalledWith(false, false)
-    await vi.advanceTimersByTimeAsync(1)
-    expect(blurredMount.wrapper.get('.codex-float-root').classes()).not.toContain('expanded')
-    expect(blurredMount.setExpansion).not.toHaveBeenCalledWith(false, false)
-    await vi.advanceTimersByTimeAsync(200)
-    expect(blurredMount.setExpansion).toHaveBeenCalledWith(false, false)
+    for (const cause of ['pointerleave', 'blur']) {
+      let receive!: (state: CodexFloatWindowState) => void
+      const { wrapper, setExpansion } = mountFloat(true, floatSnapshot(), {
+        onState: listener => { receive = listener; return () => undefined }
+      })
+      const root = wrapper.get('.codex-float-root')
+      if (cause === 'pointerleave') await root.trigger('pointerleave')
+      else window.dispatchEvent(new Event('blur'))
+      await vi.advanceTimersByTimeAsync(219)
+      expect(setExpansion).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(setExpansion.mock.calls).toEqual([[false, false]])
+      expect(root.classes()).toContain('expanded')
+      receive({ ...window.eypcFloat!.getState(), expanded: false, resizeCorner: null, expandedSize: null })
+      await wrapper.vm.$nextTick()
+      expect(root.classes()).not.toContain('expanded')
+      await vi.advanceTimersByTimeAsync(200)
+      expect(setExpansion).toHaveBeenCalledTimes(1)
+      wrapper.unmount()
+      mounted.splice(mounted.indexOf(wrapper), 1)
+    }
   })
 
-  it('shows only server-returned quota windows in the expanded card', async () => {
+  it('derives the single account reset and ring only from server-returned quota windows', async () => {
+    vi.useFakeTimers({ now: NOW })
     const { wrapper } = mountFloat(true, floatSnapshot('ongoing', quota(false, true)))
     await wrapper.vm.$nextTick()
-    expect(wrapper.findAll('.float-quota-chip')).toHaveLength(1)
+    expect(wrapper.findAll('.companion-reset-button')).toHaveLength(1)
     expect(wrapper.find('.float-action-slots').exists()).toBe(false)
     expect(wrapper.find('.float-action-picker').exists()).toBe(false)
-    expect(wrapper.text()).toContain('周限额')
+    expect(wrapper.get('.companion-reset-button span').text()).toBe('1D')
+    expect(wrapper.get('.companion-reset-button').attributes('data-operation-description')).toBe('cx-0719-1640-24H')
+    expect(wrapper.get('.codex-water-ball__value strong').text()).toBe('23%')
+    expect(wrapper.get('.codex-water-ball').attributes('style')).toContain('--weekly-ring: 23')
     expect(wrapper.text()).not.toContain('5 小时限额')
 
     const dual = mountFloat(true, floatSnapshot('ongoing', quota(true, true))).wrapper
     await dual.vm.$nextTick()
-    expect(dual.findAll('.float-quota-chip')).toHaveLength(2)
+    expect(dual.findAll('.companion-reset-button')).toHaveLength(1)
+    expect(dual.get('.companion-reset-button span').text()).toBe('1H')
+    expect(dual.get('.companion-reset-button').attributes('data-operation-description')).toBe('cx-0718-1740-1H')
+    expect(dual.get('.codex-water-ball__value strong').text()).toBe('78%')
+    expect(dual.get('.codex-water-ball').attributes('style')).toContain('--weekly-ring: 23')
 
     const emptyQuota = quota(false, false)
+    const empty = mountFloat(true, floatSnapshot('ongoing', emptyQuota)).wrapper
+    await empty.vm.$nextTick()
+    expect(empty.find('.companion-reset-button').exists()).toBe(false)
     const compact = buildCodexCompactPresentation({
       quota: emptyQuota,
       compactFields: [],
@@ -2328,7 +2674,7 @@ describe('Codex Companion V4 UI contract', () => {
     expect(css).toContain('@container (max-width: 350px)')
   })
 
-  it('shows the remote Magpie key limit in the collapsed centre and ring with an accessible hover hint', async () => {
+  it('shows the remote Magpie key limit in the collapsed centre and ring with accessible parent details', async () => {
     vi.useFakeTimers({ now: NOW })
     const source = {
       ...floatSnapshot('ongoing', { ...emptyCodexQuota('ok'), plan: 'free' }),
@@ -2351,16 +2697,21 @@ describe('Codex Companion V4 UI contract', () => {
     await wrapper.vm.$nextTick()
     const ball = wrapper.get('.codex-water-ball')
     expect(ball.get('.codex-water-ball__value strong').text()).toBe('37%')
-    expect(ball.get('.codex-water-ball__percent-source').text()).toBe('Magpie')
+    expect(ball.find('.codex-water-ball__percent-source').exists()).toBe(false)
+    expect(ball.get('.codex-water-ball__stale').text()).toBe('旧')
     expect(ball.attributes('style')).toContain('--weekly-ring: 37')
     expect(ball.find('.codex-water-ball__liquid').exists()).toBe(false)
-    expect(wrapper.get('.float-compact').attributes('aria-label')).toContain('上次数据，可能过期')
-    expect(ball.attributes('data-operation-tooltip')).toContain('上限 10 USD')
+    // The compact parent owns the complete reading. A second whole-ball tooltip would obscure it.
+    const label = wrapper.get('.float-compact').attributes('aria-label')
+    expect(label).toContain('限额剩余 37%；已用 6.3 USD；上限 10 USD；重置 ')
+    expect(label).toContain(new Date(NOW + 3_600_000).toLocaleString('zh-CN', { hour12: false }))
+    expect(label).toContain('上次数据，可能过期')
+    expect(label).not.toMatch(/tokens|office|~keys/)
+    expect(ball.attributes('data-operation-tooltip')).toBeUndefined()
     await ball.trigger('pointerenter')
     await vi.advanceTimersByTimeAsync(200)
-    expect(document.querySelector('[role="tooltip"]')?.textContent).toContain('已用 6.3 USD')
-    expect(document.querySelector('[role="tooltip"]')?.textContent).toContain('重置')
-    expect(ball.attributes('aria-describedby')).toBe('eypc-operation-tooltip')
+    expect(document.querySelector('[role="tooltip"]')).toBeNull()
+    expect(ball.attributes('aria-describedby')).toBeUndefined()
   })
 
   it('aligns quota resets with the leading group and preserves multiline hints', async () => {
@@ -2399,6 +2750,9 @@ describe('Codex Companion V4 UI contract', () => {
     expect(document.querySelector('.operation-tooltip--preserve-lines')?.textContent)
       .toContain('gk-0718-1650-10M\nbo-0718-1710-30M')
 
+    await cursor.trigger('keydown', { key: 'Enter', shiftKey: true })
+    await cursor.trigger('keydown', { key: 'Enter', isComposing: true })
+    expect(action).not.toHaveBeenCalledWith('codex.quota.refresh', expect.anything())
     await cursor.trigger('keydown', { key: 'Enter' })
     expect(action).toHaveBeenCalledWith('codex.quota.refresh', { source: 'float-quota-chip', provider: 'codex' })
     await wrapper.get('input[type="search"]').setValue('没有匹配的任务')
@@ -2406,52 +2760,57 @@ describe('Codex Companion V4 UI contract', () => {
     expect(wrapper.get('.float-leading-row').findAll('.companion-reset-button')).toHaveLength(3)
   })
 
-  it('keeps the quota area on one line and moves titles into hover help', async () => {
-    // Pinned to the fixture clock so the reset wording is a real assertion.
+  it('keeps one compact reset per category with a 200ms account hint and click refresh', async () => {
     vi.useFakeTimers({ now: NOW })
-    const { wrapper } = mountFloat(true, floatSnapshot('ongoing', quota(true, true)))
+    const { wrapper, action } = mountFloat(true, floatSnapshot('ongoing', quota(true, true)))
     await wrapper.vm.$nextTick()
-
-    // One section, one group, no stacked provider block.
-    expect(wrapper.findAll('.float-quota-text')).toHaveLength(1)
-    expect(wrapper.findAll('.float-quota-group')).toHaveLength(1)
-    expect(wrapper.find('.float-quota-group.divided').exists()).toBe(false)
-
-    const chips = wrapper.findAll('.float-quota-chip')
-    expect(chips.map((chip) => chip.get('span[aria-hidden="true"]').text())).toEqual(['5h', '周'])
-    expect(chips.map((chip) => chip.get('strong').text())).toEqual(['78%', '23%'])
-
-    // The dense row must not carry the long title or the reset line any more,
-    // but the accessible name still carries both without a hover.
-    const visible = chips[0].findAll('[aria-hidden="true"]').map((node) => node.text()).join(' ')
-    expect(visible).not.toContain('5 小时限额')
-    expect(visible).not.toContain('重置')
-    expect(chips[0].get('.sr-only').text()).toBe('5 小时限额，剩余 78%，1 小时后重置')
-
-    // Codex-only stays byte-identical to the pre-multi-provider row: no caption.
-    expect(wrapper.find('.float-quota-provider').exists()).toBe(false)
-
-    await chips[0].trigger('pointerenter')
-    vi.advanceTimersByTime(200)
-    await wrapper.vm.$nextTick()
-    expect(wrapper.get('.float-action-hint').text()).toBe('5 小时限额 · 1 小时后重置 · 点击立即刷新')
-
-    await chips[0].trigger('pointerleave')
-    await wrapper.vm.$nextTick()
-    expect(wrapper.find('.float-action-hint').exists()).toBe(false)
+    expect(wrapper.findAll('.companion-reset-row')).toHaveLength(1)
+    const row = wrapper.get('.float-leading-row .companion-reset-row')
+    expect(row.findAll('button')).toHaveLength(1)
+    expect(row.text()).not.toMatch(/%|5 小时限额|周限额|重置/)
+    const reset = row.get('.companion-reset-button')
+    expect(reset.get('.companion-reset-name').text()).toBe('Codex')
+    expect(reset.get('span').text()).toBe('1H')
+    expect(reset.attributes('aria-label')).toBe('Codex重置 1H。cx-0718-1740-1H')
+    await reset.trigger('pointerenter')
+    await vi.advanceTimersByTimeAsync(199)
+    expect(floatTip()).toBeNull()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(floatTip()?.textContent).toBe('cx-0718-1740-1H')
+    expect(reset.attributes('aria-describedby')).toBe(floatTip()?.id)
+    await reset.trigger('pointerleave')
+    expect(floatTip()).toBeNull()
+    action.mockClear()
+    await reset.trigger('click')
+    expect(action.mock.calls).toEqual([['codex.quota.refresh', { source: 'float-quota-chip', provider: 'codex' }]])
   })
 
-  it('marks Spark inside the same row instead of adding a second row', async () => {
+  it('shows both Codex resets and keeps Spark out of the ordinary weekly ring', async () => {
     vi.useFakeTimers({ now: NOW })
-    const { wrapper } = mountFloat(true, floatSnapshot('ongoing', sparkQuota()))
+    const quota = sparkQuota()
+    quota.spark[0].short!.resetAt = NOW + 20 * 60_000
+    quota.spark[0].weekly!.resetAt = NOW + 2 * 86_400_000
+    const { wrapper } = mountFloat(true, floatSnapshot('ongoing', quota))
     await wrapper.vm.$nextTick()
-    expect(wrapper.findAll('.float-quota-group')).toHaveLength(1)
-    expect(wrapper.findAll('.float-quota-chip').map((chip) => chip.get('span[aria-hidden="true"]').text()))
-      .toEqual(['5h', '周', 'S5h', 'S周'])
-    expect(wrapper.findAll('.float-quota-chip.spark')).toHaveLength(2)
+    expect(wrapper.findAll('.companion-reset-row')).toHaveLength(1)
+    expect(wrapper.findAll('.companion-reset-button')).toHaveLength(1)
+    const reset = wrapper.get('.companion-reset-button')
+    expect(reset.get('.companion-reset-name').text()).toBe('Codex')
+    expect(reset.get('span').text()).toBe('20M')
+    const detail = 'cx-0718-1740-1H\ncx-0718-1700-20M'
+    expect(reset.attributes('data-operation-description')).toBe(detail)
+    await reset.trigger('pointerenter')
+    await vi.advanceTimersByTimeAsync(200)
+    expect(floatTip()?.textContent).toBe(detail)
+    expect(wrapper.get('.codex-water-ball__spark').text()).toBe('S')
+    expect(wrapper.get('.codex-water-ball__value strong').text()).toBe('64%')
+    // Spark supplies the centre only. Its 52% weekly pool must not replace the ordinary weekly zero.
+    expect(wrapper.find('.codex-water-ball__ring').exists()).toBe(true)
+    expect(wrapper.get('.codex-water-ball').attributes('style')).toContain('--weekly-ring: 0;')
+    expect(wrapper.get('.float-compact').attributes('aria-label')).toContain('周环 0%')
   })
 
-  it('renders both providers in one row with a caption and a platform tone', async () => {
+  it('distinguishes Codex and stale Claude in one row with accessible provider-specific hints', async () => {
     vi.useFakeTimers({ now: NOW })
     const snapshot = {
       ...floatSnapshot('ongoing', quota(true, true)),
@@ -2472,36 +2831,32 @@ describe('Codex Companion V4 UI contract', () => {
     const { wrapper } = mountFloat(true, snapshot)
     await wrapper.vm.$nextTick()
 
-    // Still one section — the Claude windows join the row rather than stacking.
-    expect(wrapper.findAll('.float-quota-text')).toHaveLength(1)
-    const groups = wrapper.findAll('.float-quota-group')
-    expect(groups).toHaveLength(2)
-    expect(groups[0].classes()).toContain('provider-codex')
-    expect(groups[1].classes()).toContain('provider-claude')
-    expect(groups[1].classes()).toContain('divided')
-    expect(groups[1].get('.float-quota-provider').text()).toBe('Claude')
-    expect(wrapper.findAll('.float-quota-chip')).toHaveLength(4)
-
-    // Once the row is mixed, help and accessible names name the platform.
-    const claudeChip = groups[1].findAll('.float-quota-chip')[0]
-    expect(claudeChip.get('.sr-only').text()).toContain('Claude 5 小时限额，剩余 70%')
-    expect(claudeChip.attributes('tabindex')).toBe('0')
-    expect(claudeChip.attributes('aria-label')).toContain('Claude 5 小时限额，剩余 70%')
-    await claudeChip.trigger('pointerenter')
-    vi.advanceTimersByTime(200)
-    await wrapper.vm.$nextTick()
-    expect(wrapper.get('.float-action-hint').text()).toContain('Claude · 5 小时限额')
-    await claudeChip.trigger('pointerleave')
-    await claudeChip.trigger('focus')
-    vi.advanceTimersByTime(200)
-    await wrapper.vm.$nextTick()
-    expect(wrapper.get('.float-action-hint').text()).toContain('Claude · 5 小时限额')
-
-    // Platform separation is a token, not a hard-coded brand color.
+    expect(wrapper.findAll('.companion-reset-row')).toHaveLength(1)
+    const buttons = wrapper.findAll('.float-leading-row .companion-reset-button')
+    expect(buttons.map(button => button.get('.companion-reset-name').text())).toEqual(['Codex', 'Claude'])
+    expect(buttons.map(button => button.get('span').text())).toEqual(['1H', '—'])
+    expect(buttons[0].attributes('aria-label')).toBe('Codex重置 1H。cx-0718-1740-1H')
+    expect(buttons[0].find('em').exists()).toBe(false)
+    const claude = buttons[1]
+    expect(claude.get('em').text()).toBe('!')
+    expect((claude.element as HTMLButtonElement).tabIndex).toBe(0)
+    expect(claude.attributes('aria-label')).toBe('Claude重置 —。cc-—-—。上次数据')
+    expect(wrapper.get('.codex-water-ball__value').text()).toBe('45%Claude')
+    expect(wrapper.get('.codex-water-ball').attributes('style')).toContain('--water-level: 78%')
+    for (const [enter, leave] of [['pointerenter', 'pointerleave'], ['focus', 'blur']]) {
+      await claude.trigger(enter)
+      await vi.advanceTimersByTimeAsync(199)
+      expect(floatTip()).toBeNull()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(floatTip()?.textContent).toBe('cc-—-—\n上次数据')
+      await claude.trigger(leave)
+      expect(floatTip()).toBeNull()
+    }
     const css = readFileSync(resolve(process.cwd(), 'src/styles/float.css'), 'utf8')
-    expect(css).toContain('.float-quota-group.provider-codex .float-quota-chip strong { color: var(--codex-quota-codex); }')
-    expect(css).toContain('.float-quota-group.provider-claude .float-quota-chip strong { color: var(--codex-quota-claude); }')
-    expect(css).toContain('.float-quota-group.provider-claude .float-quota-chip:focus-visible')
+    expect(css).toMatch(/\.companion-reset-row \{[^}]*display: flex;[^}]*overflow: hidden;/)
+    expect(css).toMatch(/\.companion-reset-button \{[^}]*color: var\(--codex-muted\);[^}]*white-space: nowrap;/)
+    expect(css).toMatch(/\.companion-reset-row--compact \.companion-reset-button em \{ color: var\(--codex-warning\);/)
+    expect(css).toMatch(/\.companion-reset-button:focus-visible \{ outline: 2px solid var\(--codex-focus\);/)
   })
 
   it('keeps every color control in settings and out of the desktop floating card', () => {
@@ -2610,11 +2965,14 @@ describe('full-width compact lower drag area', () => {
     expect(css).toContain('.codex-float-root.water:not(.expanded) .float-compact.water-surface')
     expect(css).toContain('.float-compact.card-surface')
     expect(css).not.toContain('rgba(0, 0, 0, .004)')
-    expect(css).not.toContain('#e4163d')
+    // The appearance editor alone uses the red outline to mark a selected preview part.
+    const redRules = css.match(/[^{}]*\{[^{}]*#e4163d[^{}]*\}/gi) || []
+    expect(redRules.map(rule => rule.split('{')[0].trim())).toEqual([
+      '.appearance-card-quota.companion-reset-row.selected, .appearance-card-quota.companion-reset-row.pointed'
+    ])
     expect(css).toContain(".float-status-section em::before { content: '· '; }")
     expect(css).toContain('width: 18px;')
     expect(css).not.toContain('background: color-mix(in srgb, var(--task-tone, var(--codex-muted)) 12%')
-    expect(app).toContain('index === QUICK_INDEX_LIMIT ? 0 : index')
     expect(app).toContain('class="task-title-line"')
   })
   it('isolates the transparent Float canvas from the shared color scheme', () => {
@@ -2814,4 +3172,115 @@ it('groups real quota readings and separate status-dot buttons in the micro read
   expect(wrapper.classes()).toContain('horizontal')
   expect(wrapper.get('.edge-reading.codex strong').text()).toBe('—')
   expect(wrapper.get('button.unread span').text()).toBe('99+')
+})
+
+it('limits quick jumps to ten visible tasks and opens the tenth with Alt+0', async () => {
+  const source = floatSnapshot('ongoing')
+  const pack = source.taskSnapshot!
+  const active = pack.tasks.find(task => task.key === TASK_ACTIVE)!
+  for (let i = 0; i < 7; i++) {
+    const key = `606060606060606${i}`
+    pack.tasks.push({ ...active, key, displayName: `附加任务 ${i}`, displayOrder: 10 + i, cycleOrder: 10 + i })
+    pack.views.groups.active.push(key)
+    pack.views.cycleKeys.push(key)
+  }
+  pack.views.counts.active = 8
+  const { wrapper, action } = mountFloat(true, source)
+  await wrapper.vm.$nextTick()
+  const rows = wrapper.findAll('.float-task-row')
+  expect(rows).toHaveLength(11)
+  expect(wrapper.findAll('.task-title-line .task-quick-index').map(badge => badge.text()))
+    .toEqual(['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'])
+  expect(rows[9].attributes('aria-label')).toContain('快捷键 Alt+0 打开')
+  expect(rows[10].find('.task-quick-index').exists()).toBe(false)
+  await wrapper.get('.codex-float-root').trigger('keydown', { key: '0', code: 'Digit0', altKey: true })
+  expect(action).toHaveBeenCalledWith('codex.task.open', expect.objectContaining({
+    key: rows[9].attributes('data-focus-key')!.slice(5), source: 'local-shortcut'
+  }))
+})
+
+it('renders the scoped Claude weekly reading first in the actual compact Float', async () => {
+  vi.useFakeTimers({ now: NOW })
+  const source = floatSnapshot()
+  source.companion = {
+    providers: { codex: true, claude: true, cursor: false },
+    claudeEnvironment: { ...emptyClaudeEnvironment(), installed: true, homeReady: true, authenticated: true },
+    claudeQuota: normalizeClaudeQuota({
+      seven_day: { used_percentage: 55, resets_at: new Date(NOW + 86_400_000).toISOString() },
+      seven_day_fable: { used_percentage: 21, resets_at: new Date(NOW + 86_400_000).toISOString() }
+    }, { now: NOW, updatedAt: NOW })
+  }
+  const { wrapper } = mountFloat(false, source)
+  await wrapper.vm.$nextTick()
+  const compact = wrapper.get('.float-compact')
+  expect(compact.attributes('aria-label')).toContain('普通周限额剩余 45%')
+  expect(compact.attributes('aria-label')).toContain('周限额剩余 79%')
+  expect(compact.get('.codex-water-ball__pair').text()).toBe('79/45')
+  expect(compact.get('.codex-water-ball__percent-source').text()).toBe('Claude')
+})
+
+it('shows a pinned task exactly once on Projects and returns it to its project after unpinning', async () => {
+  const source = floatSnapshot('projects')
+  const active = source.taskSnapshot!.tasks.find(item => item.key === TASK_ACTIVE)!
+  active.providerPin = true
+  const localKey = '6060606060606060'
+  source.taskSnapshot!.tasks.push({
+    ...active, key: localKey, projectKey: 'dddddddddddddddddddddddddddddddd', projectName: '额外项目',
+    displayName: '本地置顶', localPin: true, providerPin: false
+  })
+  source.taskSnapshot!.views.groups.active.push(localKey)
+  source.taskSnapshot!.views.counts.active = 2
+  source.taskSnapshot!.views.cycleKeys.push(localKey)
+  let receive!: (snapshot: CodexFloatSnapshotV1) => void
+  const { wrapper } = mountFloat(true, source, {
+    onSnapshot: listener => { receive = listener; return () => undefined }
+  })
+  await wrapper.vm.$nextTick()
+  const rows = () => wrapper.findAll('.float-task-row').map(row => row.attributes('data-focus-key'))
+  const key = `task:${TASK_ACTIVE}`
+  expect(rows().filter(id => id === key)).toHaveLength(1)
+  expect(rows()[0]).toBe(key)
+  expect(rows().filter(id => id === `task:${localKey}`)).toHaveLength(1)
+  expect(wrapper.findAll('.float-project-row').some(row => row.text().includes('额外项目'))).toBe(true)
+  expect(rows().filter(id => id === `task:${TASK_FAILED}`)).toHaveLength(1)
+  const pack = canonicalSnapshot(source.taskState)
+  pack.tasks.find(item => item.key === TASK_ACTIVE)!.providerPin = false
+  receive({ ...source, taskSnapshot: pack })
+  await wrapper.vm.$nextTick()
+  expect(rows().filter(id => id === key)).toHaveLength(1)
+  expect(rows()).not.toContain(`task:${localKey}`)
+  const ordered = wrapper.findAll('[data-focus-key]').map(row => row.attributes('data-focus-key'))
+  expect(ordered.indexOf(`project:${PROJECT_A}`)).toBeGreaterThanOrEqual(0)
+  expect(ordered.indexOf(key)).toBeGreaterThan(ordered.indexOf(`project:${PROJECT_A}`))
+})
+
+it('keeps the nearest Claude reset consistent through the last minute and expiry', async () => {
+  vi.useFakeTimers({ now: NOW - 15 * 60_000 })
+  const current = floatSnapshot('ongoing', quota(false, false))
+  current.companion = {
+    providers: { codex: true, claude: true, cursor: false },
+    claudeEnvironment: { ...emptyClaudeEnvironment(), installed: true, homeReady: true, authenticated: true },
+    claudeQuota: normalizeClaudeQuota({
+      five_hour: { used_percentage: 30, resets_at: new Date(NOW + 3_600_000).toISOString() },
+      seven_day: { used_percentage: 55, resets_at: new Date(NOW + 15 * 60_000).toISOString() }
+    }, { now: NOW, updatedAt: NOW })
+  }
+  const fresh = mountFloat(true, current).wrapper
+  await fresh.vm.$nextTick()
+  const reset = fresh.get('.companion-reset-button')
+  expect(reset.attributes('aria-label')).toBe('Claude重置 30M。cc-0718-1655-30M')
+  // Sample 400ms into the last 15 minutes. Button and hint must agree.
+  vi.setSystemTime(NOW - 30_000 + 400)
+  await vi.advanceTimersByTimeAsync(30_000)
+  expect(reset.attributes('aria-label')).toBe('Claude重置 15M。cc-0718-1655-15M')
+  expect(reset.find('em').exists()).toBe(false)
+  expect(fresh.get('.codex-water-ball__value strong').text()).toBe('45%')
+  expect(fresh.get('.codex-water-ball').attributes('style')).toContain('--water-level: 70%')
+  vi.setSystemTime(NOW + 15 * 60_000 - 30_001)
+  await vi.advanceTimersByTimeAsync(30_000)
+  expect(reset.get('span').text()).toBe('1M')
+  expect(reset.attributes('data-operation-description')).toBe('cc-0718-1655-1M')
+  await vi.advanceTimersByTimeAsync(30_000)
+  expect(reset.get('span').text()).toBe('待刷新')
+  expect(reset.attributes('data-operation-description')).toBe('cc-0718-1655-待刷新\n上次数据')
 })

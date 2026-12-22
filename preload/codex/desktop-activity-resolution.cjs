@@ -69,6 +69,38 @@ function createCodexDesktopActivityResolution(dependencies = {}) {
     }
   }
 
+  function codexNextSideActivity({ parentThreadId, activity, turn, previous, fromRollout, nextSequence, compareTurns }) {
+    const active = activity.status === 'active'
+    const { flags, waitingSince } = codexReduceWaitingEdge({
+      active,
+      flags: activity.activeFlags,
+      previousFlags: previous?.activeFlags,
+      previousWaitingSince: previous?.waitingSince
+    })
+    const observeNew = !previous || previous.status !== activity.status || Boolean(previous.fromRollout) !== fromRollout
+      || turn && (previous.turn?.id !== turn.id || previous.turn?.startedAt !== turn.startedAt)
+      || JSON.stringify(previous.activeFlags) !== JSON.stringify(flags)
+    if (!observeNew) return previous
+    const entry = {
+      parentThreadId, status: activity.status, activeFlags: flags, waitingSince,
+      appServerLiveActive: active, appServerLiveSequence: nextSequence(),
+      ...(fromRollout ? { fromRollout: true } : {}),
+      statusReceivedAt: turn?.statusReceivedAt || Date.now(),
+      turn: turn || previous?.turn || null,
+      lastTurnStartedAt: turn?.startedAt || previous?.lastTurnStartedAt || 0
+    }
+    // Two different live Turns in the same source second need a native order proof.
+    // Keep the original anchor private until the targeted pair read can establish it.
+    if (active && previous?.turn?.id && entry.turn?.id && !fromRollout && !previous.fromRollout) {
+      const order = compareTurns?.(previous.turn, entry.turn)
+      if (order === 'unknown' && previous.turn.status === 'inProgress' && entry.turn.status === 'inProgress'
+        && previous.turn.startedAt > 0 && previous.turn.startedAt === entry.turn.startedAt) {
+        entry.orderAnchor = previous.orderAnchor || previous.turn
+      } else if (order === 'same' && previous.orderAnchor) entry.orderAnchor = previous.orderAnchor
+    }
+    return entry
+  }
+
   function codexDesktopShadowActivity(shadow) {
     if (!shadow?.runtime) return null
     const waitingState = shadow.waitingState || null
@@ -132,6 +164,17 @@ function createCodexDesktopActivityResolution(dependencies = {}) {
     return known?.lastTurnStatus === 'completed'
       && (turn?.turnRef === knownTurnRef
         || turn?.startedAt > 0 && turn.startedAt <= timestampMs(known.lastTurnStartedAt))
+  }
+
+  // Only a complete owner snapshot of this exact canonical Turn can
+  // correct an independently reconstructed, undated failure.
+  function codexOwnerRunningEvidence(shadow, fields) {
+    if (!shadow?.canonicalLatestComplete || !shadow.ownerClientId || shadow.ownerDisconnectedAt
+      || !(shadow.canonicalRunSequence > 0) || shadow.canonicalRunSequence !== fields.activeEvidenceSequence
+      || !fields.turnRef || shadow.currentCanonicalTurn?.turnRef !== fields.turnRef
+      || shadow.currentCanonicalTurn.status !== 'inProgress'
+      || fields.turnStartedAtSource !== 'desktop-canonical') return null
+    return { canonicalRunSequence: shadow.canonicalRunSequence }
   }
 
   function codexDesktopCanonicalRunningWitness(shadow, known, progressObserved, knownTurnRef) {
@@ -727,7 +770,9 @@ function createCodexDesktopActivityResolution(dependencies = {}) {
   return {
     revision: CODEX_DESKTOP_ACTIVITY_RESOLUTION_REVISION,
     codexReduceWaitingEdge,
+    codexNextSideActivity,
     codexDesktopShadowActivity,
+    codexOwnerRunningEvidence,
     codexDesktopCanonicalRunningWitness,
     codexDesktopSnapshotRunningWitness,
     codexDesktopHasResolvedCanonicalRun,

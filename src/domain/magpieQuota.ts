@@ -585,7 +585,7 @@ export function buildMagpieQuotaExpandCards(
 
 /** Compact reading for the single quota row; full details remain in the hint. */
 export function magpieResetCompactText(resetAt: number | null | undefined, now: number): string {
-  if (typeof resetAt !== 'number' || !Number.isFinite(resetAt) || resetAt <= 0) return '重置时间未提供'
+  if (typeof resetAt !== 'number' || !Number.isFinite(resetAt) || resetAt <= 0) return '—'
   if (now >= resetAt) return '待刷新'
   const minutes = Math.max(1, Math.ceil((resetAt - now) / 60_000))
   if (minutes < 60) return `${minutes}分`

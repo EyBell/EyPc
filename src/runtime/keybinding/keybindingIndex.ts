@@ -32,17 +32,6 @@ export interface KeybindingIndexV7 {
   rows(): readonly ShortcutCommandRow[]
 }
 
-function shouldConsumeAtModalBarrier(shortcutId: string, context: KeybindingContext): boolean {
-  if (!context.textInputFocused) return true
-  const normalized = normalizeShortcutId(shortcutId)
-  if (normalized === 'Escape' || normalized === 'Shift+Escape') return true
-  // Focused fields and FocusScope retain native editing/navigation. The resolver
-  // still terminates at the barrier, so these keys cannot reach a lower feature.
-  if (/^[A-Z0-9]$/i.test(normalized)) return false
-  if (['Backspace', 'Delete', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown', 'Space', 'Enter', 'Tab', 'Shift+Tab'].includes(normalized)) return false
-  return true
-}
-
 function append(
   index: Map<string, KeybindingDefinition[]>,
   key: string,
@@ -103,7 +92,8 @@ export function createKeybindingIndexV7(
       const binding = resolveIndexed(shortcutId, context, surfaceId)
       return Object.freeze({
         binding,
-        consumed: Boolean(binding) || Boolean(stack.blockingLayer && shouldConsumeAtModalBarrier(shortcutId, context)),
+        // A modal stops lookup in lower EyPc layers, not native keyboard input.
+        consumed: Boolean(binding),
         blockedBy: stack.blockingLayer
       })
     },

@@ -3,13 +3,13 @@
 Worker 复用 EyPc 的 V7 Kernel，通过 `eypc.companion.snapshot` 向桌面 UI 提供当前 Worker 代次、任务包号、拓扑版本和有界匿名根任务。来源缺失时返回 `unavailable`，快照标为不完整。当前登记仍只有这一单页动作。已验证本机临时签名与正常 Core 调用。Shell 的 Main／Float 和隔离偏好冷启已用签名合成任务验收。真实 Codex 同实例来源、精确打开与旧宿主偏好交接待验。
 
 ```sh
-node --test platform/ezagent-v4/companion.test.cjs
+node --test platform/ezagent-v4/companion.test.cjs platform/ezagent-v4/worker.test.cjs
 node platform/ezagent-v4/stage.mjs ABSOLUTE_NEW_PACKAGE_DIRECTORY [--platform macos|windows|linux-wayland]
 ```
 
-打包复用本仓锁定的 Vite 7.3.5 与 esbuild 0.27.7，并以 EyPc 仓库根目录为构建基准。`--platform` 选择 `macos`、`windows` 或 `linux-wayland`，省略时为 `macos`。三平台生成同一 Worker 与登记字节，默认 Mac 与显式 Mac 清单一致。Unix 使用文件描述符 3 和 4，Windows 连接本进程的本机命名管道。Worker 打包目标为 Node 22。
+打包复用本仓 Vite 锁定的 esbuild，并以 EyPc 仓库根目录为构建基准。`--platform` 选择清单中的目标平台，省略时沿用 `macos`。同一源码和依赖锁生成相同的 Worker 与动作登记字节。Unix 适配使用文件描述符 3/4，Windows 适配连接平台为本进程分配的本机命名管道。两者共用帧编码、动作和回执。
 
-目标目录由打包脚本新建，内含 Worker、登记描述符和绑定资产摘要的清单。候选清单的占位签名须替换为经明确授权的实际签名，平台的受信启动者再登记公钥、清单摘要和 Node 解释器摘要。试用核对使用发布宿主 `a5784db6` 的测试签名，已覆盖 Node 24 arm64、Node 22.23.5 arm64 与 x86_64（Rosetta），不代替生产签名。Windows 原生目标机仍待验。 [L-平台独立试用启动](../../../EzAgentPlatform/.Worktrees/codex/260830-plugin-registry/Docs/Plugins/plugin-registration-v4.md#eypc-local-pilot-launch)
+目标目录由打包脚本新建，内含 Worker、登记描述符和绑定资产摘要的清单。Worker 以 Node 22 为打包目标。受信启动者为目标解释器和登记签名，交付时记录软件包和 Node 摘要。签名扩展接纳 `22.23.5` 起的 Node 22 或 Node 24，文件名随平台为 `node` 或 `node.exe`。 [L-扩展装载](../../../EzAgentPlatform/.Worktrees/codex/260830-plugin-registry/Docs/Plugins/plugin-registration-v4.md#eypc-signed-extension-launch)
 
 后续以 [L-EyPc 首轮实施计划](../../../EzAgentPlatform/vibe/specs/2611/261127/1913-eypc-host-migration/plan.md#implementation-and-acceptance) 为准。
 
@@ -23,3 +23,12 @@ node platform/ezagent-v4/float-presentation.cjs TWO_FIELD_JSON
 ```
 
 输入对象只能包含 `displayStyle` 与 `position`。缺省样式和未保存位置输出 `null`，不会写成 `water` 或默认贴边。显式 `water`、`card`、`edge` 会原样保留。`position.version` 存在且不是 2 时返回 `version_rejected`，不按旧坐标解释。坐标残缺、屏幕不足以还原，或数值绝对值超过 100000 时返回 `position_unrecoverable`，不把该位置丢成 `null`。多出的字段、无法读取的文件返回 `input_rejected`。
+
+
+## 分页快照
+
+`eypc.companion.snapshot` 仍只接受 `{}`，最多返回 256 条，超过则 `complete` 为 false。新增 UI-only 低风险动作 `eypc.companion.snapshot.page`，输出仍是 `ez.eypc.snapshot-output.v4`。输入 `ez.eypc.snapshot-page-input.v4` 只能是 `{}` 或精确的 `{workerGeneration,packageRevision,topologyRevision,offset}`。Shell 按 256 递增 offset；短页结束，恰好整页再取一次空尾页。各页的代次、包号、拓扑、来源状态和 `complete` 与首页一致。这里的 `complete` 只表示源已证实完整，不表示本页收齐。Worker 只冻结一份已匿名快照，最多 10000 条根；冻结区间按单调时钟计 5 秒，不混入新包。身份不符、过期或偏移错误会拒绝。超过 10000 条直接失败，不截断后假装完整。来源不可用时 `sourceStatus` 为 `unavailable`，`canOpen` 仍为 false。
+
+## 来源交接与关闭
+
+Worker 沿单次调用向平台请求匿名快照、选中任务的打开派发及原操作查询。派发允许返回 `dispatched`，真实可见只接受同目标的后续查询回执。等待时收到本次取消、关停或输入端关闭即退出。错误目标回执回报待核，错误协议帧拒绝并结束进程。缺失的来源继续返回不可用状态。 [L-交接与装载回执](../../../EzAgentPlatform/.Worktrees/codex/260830-plugin-registry/vibe/specs/260830/1857-plugin-registry/spec.md#floating-launcher-routing-receipt)

@@ -893,6 +893,8 @@ export interface CodexTaskCard {
   canonicalFreshness?: 'fresh' | 'verifying'
   /** Sole semantic state projected from the process-owned task Kernel. */
   companionPhase?: 'running' | 'waiting-input' | 'waiting-approval' | 'completed' | 'stopped' | 'unknown'
+  /** Set only when the public root is strictly pending, Codex, and running. */
+  pendingReply?: boolean
   codexStatus?: import('./companionTaskPackage').CodexGroupStatus
   /** Set while a hand-set phase is standing in for an `unknown` one. */
   manualPhase?: CodexManualPhaseValue | ''

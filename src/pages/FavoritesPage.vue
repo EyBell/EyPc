@@ -6,6 +6,7 @@ import FavoriteTree from '../components/FavoriteTree.vue'
 import { favoritePathIdentityKey, inferFavoriteNameFromPath } from '../domain/favorites'
 import { normalizeFavoriteRunnerConfig, resolveFavoriteRunner } from '../domain/favoriteLaunch'
 import type { FavoriteDraft, FavoritePickReviewItem } from '../runtime/appRuntime'
+import { canUseShortcutFallback, consumeLocalShortcut, shortcutFromEvent } from '../runtime/keyboardEvent'
 import type { FavoritesRuntimeSliceV7 } from '../runtime/feature/featureRuntimeSlices'
 import type { FavoriteKind, FavoriteNode } from '../domain/types'
 import { quickJumpCommandTargetV7, quickJumpMenuTargetV7, useQuickJumpTargetV7 } from '../ui/quickJumpRegistry'
@@ -242,12 +243,10 @@ function updateReview(index: number, value: Partial<FavoritePickReviewItem>) {
 function trapFocus(event: KeyboardEvent) {
   const layer = event.currentTarget as HTMLElement | null
   const focusable = layer ? Array.from(layer.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')).filter((item) => !item.hasAttribute('hidden')) : []
-  if (!focusable.length) return
-  event.stopPropagation()
+  if (!focusable.length || !consumeLocalShortcut(event, 'Tab', 'Shift+Tab')) return
   const current = document.activeElement as HTMLElement | null
   const index = focusable.indexOf(current || focusable[0])
   const next = event.shiftKey ? (index <= 0 ? focusable.length - 1 : index - 1) : (index < 0 || index >= focusable.length - 1 ? 0 : index + 1)
-  event.preventDefault()
   focusable[next]?.focus()
 }
 
@@ -377,15 +376,16 @@ function addMenuButtons(): HTMLButtonElement[] {
 }
 
 function handleAddMenuKeydown(event: KeyboardEvent) {
+  const shortcut = shortcutFromEvent(event)
   const buttons = addMenuButtons()
   if (!buttons.length) return
   const current = buttons.indexOf(document.activeElement as HTMLButtonElement)
   let next = current
-  if (event.key === 'ArrowDown') next = (current + 1 + buttons.length) % buttons.length
-  else if (event.key === 'ArrowUp') next = (current - 1 + buttons.length) % buttons.length
-  else if (event.key === 'Home') next = 0
-  else if (event.key === 'End') next = buttons.length - 1
-  else if (event.key === 'Escape' || event.key === 'Tab') {
+  if (shortcut === 'ArrowDown') next = (current + 1 + buttons.length) % buttons.length
+  else if (shortcut === 'ArrowUp') next = (current - 1 + buttons.length) % buttons.length
+  else if (shortcut === 'Home') next = 0
+  else if (shortcut === 'End') next = buttons.length - 1
+  else if (shortcut === 'Escape' || shortcut === 'Tab' || shortcut === 'Shift+Tab') {
     event.preventDefault()
     emit('dispatch', 'favorites.addMenu.close')
     nextTick(() => document.querySelector<HTMLElement>('.favorite-add-button')?.focus())
@@ -534,8 +534,8 @@ watch(() => props.snapshot.favoritePickReview?.activeIndex, () => {
                 aria-label="重命名收藏"
                 @click.stop
                 @input="updateDraft({ name: ($event.target as HTMLInputElement).value })"
-                @keydown.enter.prevent.stop="emit('dispatch', 'favorites.draft.save')"
-                @keydown.escape.prevent.stop="emit('dispatch', 'favorites.draft.cancel')"
+                @keydown.enter="consumeLocalShortcut($event, 'Enter') && emit('dispatch', 'favorites.draft.save')"
+                @keydown.escape="canUseShortcutFallback($event) && consumeLocalShortcut($event, 'Escape') && emit('dispatch', 'favorites.draft.cancel')"
               />
               <span v-else class="favorite-name">{{ item.name }}</span>
               <span class="favorite-path">{{ item.path || '虚拟分组' }}</span>

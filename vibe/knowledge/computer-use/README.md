@@ -11,3 +11,4 @@
 - [2026-11-23 快捷键目标窗口取证](sessions/2026-11-23-shortcut-target-visibility.md)记录 Codex 主内容区可见性的取证能力。
 - [2026-11-24 置顶图钉现场核验](sessions/2026-11-24-native-pin-live.md)记录新版 Float 可见往返、Main 显示和 Codex 落点的取证范围。
 - [2026-11-25 V7 重载后双窗可见核验](sessions/2026-11-25-v7-reload-visibility.md)记录 Main 和 Float 的展示入口。
+- [2026-11-28 V7 热更新双窗可见核验](sessions/2026-11-28-v7-hot-update-visibility.md)记录本次同包回执的展示入口。

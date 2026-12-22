@@ -58,11 +58,12 @@ import {
 } from './domain/codexAppearance'
 import { buildCodexCompactPresentation, codexBadgeText, codexWeeklyReading } from './domain/codexPresentation'
 import { CLAUDE_QUOTA_WINDOW_LABELS } from './domain/generated/claudeQuotaVocabulary'
-import { emptyCompanionTaskPackage, projectCompanionTaskSnapshot } from './domain/companionTaskPackage'
+import { companionTaskShowsPendingReply, emptyCompanionTaskPackage, projectCompanionTaskSnapshot } from './domain/companionTaskPackage'
 import { moveQuickJumpActive, resolveQuickJumpQuery } from './domain/quickJump'
 import { createQuickJumpRegistryV7, defaultQuickJumpTargetVisibleV7, type QuickJumpDomTargetV7 } from './ui/quickJumpRegistry'
 import { dispatchKeyboardContextMenuV7 } from './ui/contextMenuKeyboard'
-import { shortcutFromEvent } from './domain/shortcuts'
+import { isComposingKey } from './domain/shortcuts'
+import { blockHandledShortcutEvent, isEditableTarget, shortcutFromEvent } from './runtime/keyboardEvent'
 import { codexModelReasonLabel, resolveCodexNewThreadModel, resolveManualCodexModel } from './domain/codexNewThread'
 import { projectFloatKeybindings } from './runtime/keybinding/companionKeybindings'
 import { DEFAULT_KEYBINDINGS, evaluateWhenExpression, LAYER_PRIORITY, resolveKeybindingContextV7, type KeybindingContext, type KeybindingLayerId } from './runtime/keybinding/keybindingRuntime'
@@ -81,7 +82,7 @@ import type {
 import { normalizeCodexQuota, orderCodexAttentionTasks, orderCodexTasksForDisplay } from './domain/codex'
 import { companionPinAppLabel, companionPinNativeLabel, companionTaskProvider, COMPANION_PROVIDER_IDS, COMPANION_PROVIDER_LABELS, DEFAULT_COMPANION_ENABLEMENT, isCompanionProviderEnabled, type CompanionProviderId } from './domain/companionProvider'
 import { COMMAND_MODIFIER_LABEL, hasCommandModifier } from './ui/commandModifier'
-import type { CodexFloatResizeCorner, CodexFloatWindowState } from './float-env'
+import type { CodexFloatResizeCorner, CodexFloatTaskTab, CodexFloatWindowState } from './float-env'
 import type { CodexFloatSnapshotV1, CodexTaskActionReceipt } from './runtime/codexController'
 import type { RuntimeIdentityHandshakeV1 } from './platform/eypcPlatform'
 
@@ -100,7 +101,7 @@ type QuickIndexEntry = { row: QuickIndexRow; slot: number; shortcutId: string }
 type PanelState = { mode: 'detail' | 'drawer'; item: FocusItem; returnActionId: string } | null
 type AliasEditor = { kind: 'task' | 'project'; key: string; value: string; originalName: string } | null
 type DrawerAction = { id: string; label: string; danger?: boolean; disabled?: boolean; disabledReason?: string; run: () => void }
-type UiConversationTab = 'dynamic' | 'completed' | 'hidden' | 'projects'
+type UiConversationTab = CodexFloatTaskTab
 type CompanionProjectFilter = 'all' | CompanionProviderId
 type ComposerProjectPickerOption = {
   key: string
@@ -874,8 +875,8 @@ function setProjectProviderFilter(filter: CompanionProjectFilter) {
 }
 
 function onProjectFilterKeydown(event: KeyboardEvent, index: number) {
-  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
-  event.preventDefault()
+  if (hasKeyboardLayer() || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(shortcutFromEvent(event))) return
+  blockHandledShortcutEvent(event)
   const nextIndex = event.key === 'Home'
     ? 0
     : event.key === 'End'
@@ -1369,14 +1370,14 @@ async function openBlankFromComposer() {
   } else state.error = result?.message || 'Codex 空白页打开失败'
 }
 
-function onComposerKeydown(event: KeyboardEvent) {
-  if (event.isComposing) return
-  if (composer.value?.projectPickerOpen) {
-    if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
-      event.preventDefault()
-      const options = composer.value?.projectPickerOptions || []
+function onComposerKeydown(event: KeyboardEvent, shortcut: string, target: HTMLElement) {
+  if (!composer.value || composer.value.submitting) return
+  if (composer.value.projectPickerOpen) {
+    if (shortcut === 'ArrowUp' || shortcut === 'ArrowDown') {
+      const options = composer.value.projectPickerOptions
       if (!options.length) return
-      const direction = event.key === 'ArrowUp' ? -1 : 1
+      blockHandledShortcutEvent(event)
+      const direction = shortcut === 'ArrowUp' ? -1 : 1
       const next = nextProjectPickerIndex(composer.value.projectPickerIndex, direction, options)
       composer.value.projectPickerIndex = next
       void nextTick(() => {
@@ -1386,45 +1387,32 @@ function onComposerKeydown(event: KeyboardEvent) {
       })
       return
     }
-    if (event.key === 'Enter') {
-      event.preventDefault()
+    if (shortcut === 'Enter') {
+      blockHandledShortcutEvent(event)
       selectComposerProject(composer.value.projectPickerIndex)
       return
     }
-    if (event.key === 'Escape') {
-      event.preventDefault()
+    if (shortcut === 'F' && !isEditableTarget(target)) {
+      blockHandledShortcutEvent(event)
       closeProjectPicker()
       return
     }
-    if (event.key.toLowerCase() === 'f') {
-      event.preventDefault()
-      closeProjectPicker()
-      return
-    }
-  }
-
-  if (event.key === 'f' || event.key === 'F') {
-    event.preventDefault()
+  } else if (shortcut === 'F' && !isEditableTarget(target)) {
+    blockHandledShortcutEvent(event)
     openComposerProjectPicker()
     return
-  }
-  if (event.key === 'Escape') {
-    event.preventDefault()
-    cancelComposer()
-    return
-  }
-  if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
-    event.preventDefault()
+  } else if (shortcut === 'Ctrl+Enter') {
+    blockHandledShortcutEvent(event)
     void submitComposer('send-and-open')
     return
   }
-  if (event.key !== 'Tab') return
+  if (shortcut !== 'Tab' && shortcut !== 'Shift+Tab') return
   const focusable = Array.from(composerDialog.value?.querySelectorAll<HTMLElement>('button:not(:disabled), textarea:not(:disabled), select:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])') || [])
     .filter((element) => element.isConnected && window.getComputedStyle(element).display !== 'none' && window.getComputedStyle(element).visibility !== 'hidden')
   if (!focusable.length) return
   const current = focusable.indexOf(document.activeElement as HTMLElement)
   const next = event.shiftKey ? (current <= 0 ? focusable.length - 1 : current - 1) : (current < 0 || current === focusable.length - 1 ? 0 : current + 1)
-  event.preventDefault()
+  blockHandledShortcutEvent(event)
   focusable[next].focus({ preventScroll: true })
 }
 
@@ -2421,12 +2409,10 @@ function moveDrawer(direction: -1 | 1) {
 
 function previewBlocked() {
   const active = document.activeElement as HTMLElement | null
-  if (composer.value || pendingConfirm.value || panel.value || quickJump.value.open || aliasEditor.value) return true
-  const editing = active?.closest('input, textarea, select, [contenteditable="true"]')
-  if (!editing) return false
+  if (hasKeyboardLayer() || active?.closest('.float-resize-handle')) return true
   // 筛选模式下搜索框恒有焦点。若继续把"任意输入有焦点"当作阻断条件，Shift 预览就永远出不来。
   // 只放行会话搜索框；composer、别名编辑器和其它输入继续阻断。
-  return !(editing instanceof HTMLElement && editing.dataset.inputRole === 'codex-search')
+  return isEditableTarget(active) && active !== searchInput.value
 }
 
 function shiftPreviewTask() {
@@ -2575,35 +2561,24 @@ function activateQuickJumpTarget() {
   target.element.click()
 }
 
-function handleQuickJumpKey(event: KeyboardEvent) {
-  if (!quickJump.value.open) return false
-  const shortcut = shortcutFromEvent(event)
-  if (shortcut === 'Escape') {
-    if (quickJump.value.query) {
-      const result = resolveQuickJumpQuery(quickJump.value.sourceTargets, '')
-      quickJump.value = { ...quickJump.value, query: result.query, targets: result.targets, activeTargetId: result.activeTargetId }
-      syncQuickJumpActive(true)
-    } else {
-      closeQuickJump(true)
-    }
-  }
-  else if (shortcut === 'Enter') activateQuickJumpTarget()
-  else if (shortcut === 'ArrowDown' || shortcut === 'Ctrl+J') {
-    quickJump.value.activeTargetId = moveQuickJumpActive(quickJump.value.targets, quickJump.value.activeTargetId, 1)
-    syncQuickJumpActive(true)
-  } else if (shortcut === 'ArrowUp' || shortcut === 'Ctrl+K') {
-    quickJump.value.activeTargetId = moveQuickJumpActive(quickJump.value.targets, quickJump.value.activeTargetId, -1)
+function handleQuickJumpKey(shortcut: string) {
+  if (shortcut === 'Enter') {
+    if (!quickJump.value.activeTargetId) return false
+    activateQuickJumpTarget()
+  } else if (['ArrowDown', 'Ctrl+J', 'ArrowUp', 'Ctrl+K'].includes(shortcut)) {
+    if (!quickJump.value.targets.length) return false
+    const direction = shortcut === 'ArrowDown' || shortcut === 'Ctrl+J' ? 1 : -1
+    quickJump.value.activeTargetId = moveQuickJumpActive(quickJump.value.targets, quickJump.value.activeTargetId, direction)
     syncQuickJumpActive(true)
   } else {
-    const nextQuery = shortcut === 'Backspace'
+    const nextQuery = shortcut === 'Backspace' && quickJump.value.query
       ? quickJump.value.query.slice(0, -1)
       : /^[A-Z]$/.test(shortcut) ? `${quickJump.value.query}${shortcut.toLocaleLowerCase()}` : null
-    if (nextQuery !== null) {
-      const result = resolveQuickJumpQuery(quickJump.value.sourceTargets, nextQuery)
-      quickJump.value = { ...quickJump.value, query: result.query, targets: result.targets, activeTargetId: result.activeTargetId }
-      syncQuickJumpActive(true)
-      if (result.exactTargetId) activateQuickJumpTarget()
-    }
+    if (nextQuery === null) return false
+    const result = resolveQuickJumpQuery(quickJump.value.sourceTargets, nextQuery)
+    quickJump.value = { ...quickJump.value, query: result.query, targets: result.targets, activeTargetId: result.activeTargetId }
+    syncQuickJumpActive(true)
+    if (result.exactTargetId) activateQuickJumpTarget()
   }
   return true
 }
@@ -2669,10 +2644,14 @@ function buildQuickIndex(searching: boolean): QuickIndexEntry[] {
 }
 
 function quickIndexForTarget(target: HTMLElement | null) {
-  if (editableTarget(target)) return target === searchInput.value ? searchQuickIndex.value : []
+  if (isEditableTarget(target)) return target === searchInput.value ? searchQuickIndex.value : []
   return target?.closest('button')
     ? listQuickIndex.value.filter((entry) => entry.shortcutId !== 'Enter' && entry.shortcutId !== 'Space')
     : listQuickIndex.value
+}
+
+function hasKeyboardLayer() {
+  return Boolean(drag || resize || composer.value || pendingConfirm.value || panel.value || quickJump.value.open || aliasEditor.value)
 }
 
 function cancelTopLayer() {
@@ -2681,7 +2660,8 @@ function cancelTopLayer() {
     return
   }
   if (composer.value) {
-    cancelComposer()
+    if (composer.value.projectPickerOpen) closeProjectPicker()
+    else cancelComposer()
     return
   }
   if (quickJump.value.open) {
@@ -2735,7 +2715,7 @@ function returnToPreviousFocus() {
 
 function handleShiftPreviewArrow(event: KeyboardEvent) {
   if (!shiftHeld.value || !event.shiftKey || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) return false
-  if (event.ctrlKey || event.metaKey || event.altKey || (previewBlocked() && !shiftPreview.value) || shiftPreviewSuppressed.value) return false
+  if (event.ctrlKey || event.metaKey || event.altKey || previewBlocked() || shiftPreviewSuppressed.value || !focusItems.value.length) return false
   event.preventDefault()
   event.stopPropagation()
   const target = moveFocus(event.key === 'ArrowUp' ? -1 : 1)
@@ -2761,41 +2741,33 @@ function searchNavigationAllowed(target: HTMLElement, command: string) {
  * 归一成一个真实元素，让下游的 closest / blur 判定不必各自防御。
  */
 function resolveKeyEventTarget(event: KeyboardEvent): HTMLElement {
-  if (event.target instanceof HTMLElement) return event.target
+  if (event.target instanceof HTMLElement && event.target !== document.body) return event.target
   if (document.activeElement instanceof HTMLElement) return document.activeElement
   return document.body
 }
 
 function onRootKeydown(event: KeyboardEvent) {
-  if (event.isComposing) return
   const shortcut = shortcutFromEvent(event)
+  if (!shortcut || drag || resize || pendingConfirm.value || quickJump.value.open || aliasEditor.value) return
   const target = resolveKeyEventTarget(event)
-
-  if (shortcut === 'Shift+Escape') {
-    event.preventDefault()
-    event.stopPropagation()
-    returnToPreviousFocus()
+  // An inactive layer must not resolve a missed key, even when focus is still
+  // on a row or the host sends the key directly to window.
+  if (composer.value) {
+    if (composerDialog.value?.contains(target)) onComposerKeydown(event, shortcut, target)
     return
   }
-
-  if (
-    shortcut === 'Escape'
-    && (panel.value || aliasEditor.value || composer.value || pendingConfirm.value || quickJump.value.open || shiftPreview.value || selectedKeys.value.size || Boolean(searchText.value))
-  ) {
-    event.preventDefault()
-    event.stopPropagation()
-    cancelTopLayer()
+  if (panel.value) {
+    if (panelLayer.value?.contains(target) || target === rootElement.value || target === document.body) {
+      onPanelLayerKeydown(event, shortcut, target)
+    }
     return
   }
-
-  if (handleShiftPreviewArrow(event)) return
-  if (handleQuickJumpKey(event)) {
-    event.preventDefault()
-    event.stopPropagation()
+  if (target.closest('.float-resize-handle')) {
+    if (floatState.value.resizeCorner) onResizeHandleKeydown(event, shortcut, floatState.value.resizeCorner)
     return
   }
   if ((shortcut === 'Space' || shortcut === 'Enter') && target.closest('button')) return
-  const editing = Boolean(editableTarget(target))
+  const editing = isEditableTarget(target)
   const indexed = quickIndexForTarget(target).find((entry) => entry.shortcutId === shortcut)
   if (indexed) {
     event.preventDefault()
@@ -2804,46 +2776,37 @@ function onRootKeydown(event: KeyboardEvent) {
     return
   }
   const binding = resolveFloatBinding(shortcut, floatKeybindingContext(target, editing))
-  const command = binding?.actionId || ''
+  if (!binding || (binding.executionOwner !== 'float-local' && binding.executionOwner !== 'runtime-action')) return
+  const command = binding.actionId
   if (editing && !searchNavigationAllowed(target, command)) {
+    if (target !== searchInput.value) return
     if (command === 'codex.layer.cancel') {
-      event.preventDefault()
-      if (aliasEditor.value) cancelAlias()
-      else if (target === searchInput.value && searchText.value) searchText.value = ''
+      blockHandledShortcutEvent(event)
+      if (searchText.value) searchText.value = ''
       else target.blur()
     } else if (command === 'codex.search.focus') {
-      event.preventDefault()
-      searchInput.value?.focus()
+      blockHandledShortcutEvent(event)
+      target.focus()
     }
     return
   }
-  if (!command) return
-  event.preventDefault()
-  event.stopPropagation()
-  if (event.repeat && (command === 'codex.task.openFocused' || /^codex\.action\.run\.[1-5]$/.test(command))) return
-  const executionOwner = binding?.executionOwner
-  if (executionOwner !== 'float-local') {
-    if (executionOwner === 'runtime-action') {
-      action(command, command === 'codex.float.toggle' ? { source: 'in-app-shortcut' } : { source: 'float-shortcut' })
-      if (command === 'codex.tab.prev' || command === 'codex.tab.next') focusSelectedComposerTab()
-    } else {
-      liveMessage.value = `命令 ${command} 不属于 Float 执行域`
-    }
+  if (event.repeat && (command === 'codex.task.openFocused' || /^codex\.action\.run\.[1-5]$/.test(command))) {
+    blockHandledShortcutEvent(event)
     return
   }
   const item = focusedItem.value
-  if (command === 'codex.float.activate') {
+  if (binding.executionOwner === 'runtime-action') {
+    action(command, command === 'codex.float.toggle' ? { source: 'in-app-shortcut' } : { source: 'float-shortcut' })
+    if (command === 'codex.tab.prev' || command === 'codex.tab.next') focusSelectedComposerTab()
+  } else if (command === 'codex.float.activate') {
     requestExpansion(true)
     focusCurrent()
   }
-  else if (command === 'quickJump.openForward' || command === 'codex.quickJump.openForward') openQuickJump(false)
-  else if (command === 'quickJump.openBackward') openQuickJump(true)
-  else if (command === 'codex.quickJump.openTasks') openQuickJump(false, 'tasks')
-  else if (command === 'codex.list.up' && panel.value?.mode === 'drawer') moveDrawer(-1)
-  else if (command === 'codex.list.down' && panel.value?.mode === 'drawer') moveDrawer(1)
-  else if (command === 'codex.task.openFocused' && panel.value?.mode === 'drawer') executeDrawerAction(drawerActiveIndex.value, undefined, 'keyboard')
-  else if (command === 'codex.list.up') moveFocus(-1)
-  else if (command === 'codex.list.down') moveFocus(1)
+  else if (['quickJump.openForward', 'codex.quickJump.openForward', 'quickJump.openBackward', 'codex.quickJump.openTasks'].includes(command)) {
+    if (!openQuickJump(command === 'quickJump.openBackward', command === 'codex.quickJump.openTasks' ? 'tasks' : 'all')) return
+  }
+  else if (command === 'codex.list.up' && focusItems.value.length) moveFocus(-1)
+  else if (command === 'codex.list.down' && focusItems.value.length) moveFocus(1)
   else if (command === 'codex.selection.toggle' && item?.kind === 'task') {
     if (toggleTaskSelection(item.task)) moveAfterCurrent()
   }
@@ -2852,20 +2815,19 @@ function onRootKeydown(event: KeyboardEvent) {
   }
   else if (command === 'codex.task.openFocused' && item?.kind === 'task') openFocusedTask(item.task)
   else if (command === 'codex.task.openFocused' && item?.kind === 'project') toggleProject(item.project)
-  else if (command === 'codex.detail.open') openPanel('detail')
-  else if (command === 'codex.drawer.open') openPanel('drawer', panel.value?.mode === 'detail')
+  else if (command === 'codex.detail.open' && item && !drawerIsBatch.value) openPanel('detail')
+  else if (command === 'codex.drawer.open' && drawerItem.value) openPanel('drawer')
   else if (command === 'codex.task.archiveFocused') requestTaskArchive()
   else if (command === 'codex.alias.edit' && item) editAlias(item)
   else if (command === 'codex.pin.toggleFocused' && item) togglePin(item)
   else if (command === 'codex.pin.moveUp' && item) movePin(item, -1)
   else if (command === 'codex.pin.moveDown' && item) movePin(item, 1)
-  else if (command === 'codex.search.focus') searchInput.value?.focus()
+  else if (command === 'codex.search.focus' && searchInput.value) searchInput.value.focus()
   else if (command === 'codex.thread.createFocused') openComposer()
   else if (command === 'codex.quick.activate') enterQuickMode()
-  else if (command.startsWith('codex.drawer.select.')) executeDrawerAction(Number(command.split('.').at(-1)) - 1, undefined, 'keyboard')
-  else if (command === 'codex.layer.cancel') {
-    cancelTopLayer()
-  }
+  else if (command === 'codex.layer.cancel' && expanded.value) cancelTopLayer()
+  else return
+  blockHandledShortcutEvent(event)
 }
 
 function eventInsideRoot(event: Event) {
@@ -2873,59 +2835,51 @@ function eventInsideRoot(event: Event) {
   return target instanceof Node && Boolean(rootElement.value?.contains(target))
 }
 
-/** 返回 true 表示事件已被 window 层完全消费，不再继续派发。 */
-function handleWindowLevelKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape' && resize) {
-    event.preventDefault()
-    event.stopImmediatePropagation()
-    clearResizeState()
-    window.eypcFloat?.resizeCancel()
-    return true
-  }
-  if (event.key === 'Escape' && drag) {
-    event.preventDefault(); event.stopImmediatePropagation()
-    drag = null; window.eypcFloat?.cancelInteraction?.(); return true
-  }
-  if (shortcutFromEvent(event) === 'Shift+Escape') {
-    event.preventDefault()
-    event.stopPropagation()
-    event.stopImmediatePropagation()
-    returnToPreviousFocus()
-    return true
-  }
-  if (
-    event.key === 'Escape'
-    && (panel.value || aliasEditor.value || composer.value || pendingConfirm.value || quickJump.value.open || shiftPreview.value || selectedKeys.value.size || Boolean(searchText.value) || quickMode.value)
-  ) {
-    event.preventDefault()
-    event.stopPropagation()
-    event.stopImmediatePropagation()
-    cancelTopLayer()
-    return true
-  }
+function onWindowKeydown(event: KeyboardEvent) {
+  if (event.defaultPrevented || isComposingKey(event)) return
+  const inside = eventInsideRoot(event)
+  if (!inside && event.target instanceof Element && event.target !== document.body) return
+  const target = resolveKeyEventTarget(event)
+  const resizing = target.closest('.float-resize-handle')
   if (event.key === 'Shift') {
+    if (resizing || hasKeyboardLayer()) return
     shiftHeld.value = true
     if (event.ctrlKey || event.metaKey || event.altKey) shiftPreviewSuppressed.value = true
     updateShiftPreview()
-    return true
+    return
   }
-  if (!shiftHeld.value || !event.shiftKey) return false
-  if (event.ctrlKey || event.metaKey || event.altKey) {
+  if (shiftHeld.value && event.shiftKey && (event.ctrlKey || event.metaKey || event.altKey)) {
     shiftPreviewSuppressed.value = true
     closeShiftPreview()
-    return false
   }
-  return handleShiftPreviewArrow(event)
-}
-
-function onWindowKeydown(event: KeyboardEvent) {
-  if (event.isComposing) return
-  if (dispatchKeyboardContextMenuV7(event, rootElement.value || document)) return
-  if (handleWindowLevelKeydown(event)) return
-  // 宿主刚显示子窗口、DOM 焦点仍停在 document.body 时，事件不会冒泡到根元素，
-  // 根派发器整个不会执行。这里补一次派发，让"焦点没落进列表"不再等于"快捷键全部失灵"。
-  // 只在事件确实落在根之外时补派发，避免和根/子层的 @keydown.stop 隔离打架。
-  if (!eventInsideRoot(event)) onRootKeydown(event)
+  const shortcut = shortcutFromEvent(event)
+  if (!shortcut) return
+  if (shortcut === 'Shift+Escape') {
+    blockHandledShortcutEvent(event)
+    returnToPreviousFocus()
+    return
+  }
+  if (shortcut === 'Escape' && (hasKeyboardLayer() || shiftPreview.value || selectedKeys.value.size || searchText.value || quickMode.value)) {
+    blockHandledShortcutEvent(event)
+    if (resize) {
+      clearResizeState()
+      window.eypcFloat?.resizeCancel()
+    } else if (drag) {
+      drag = null
+      window.eypcFloat?.cancelInteraction?.()
+    } else cancelTopLayer()
+    return
+  }
+  if (quickJump.value.open) {
+    if (handleQuickJumpKey(shortcut)) blockHandledShortcutEvent(event)
+    return
+  }
+  if (!hasKeyboardLayer() && !resizing) {
+    if (dispatchKeyboardContextMenuV7(event, rootElement.value || document)) return
+    if (handleShiftPreviewArrow(event)) return
+  }
+  // The host can dispatch directly to window before a row receives focus.
+  if (!inside) onRootKeydown(event)
 }
 
 function onWindowKeyup(event: KeyboardEvent) {
@@ -2935,26 +2889,23 @@ function onWindowKeyup(event: KeyboardEvent) {
   closeShiftPreview()
 }
 
-function onPanelLayerKeydown(event: KeyboardEvent) {
-  if (event.isComposing) return
-  if (event.key === 'Escape') {
-    event.preventDefault()
-    event.stopPropagation()
-    cancelTopLayer()
-    return
-  }
-  const target = event.target as HTMLElement
-  const command = resolveFloatBinding(shortcutFromEvent(event), floatKeybindingContext(target, false))?.actionId
-  if (!command) return
-  if (command === 'codex.detail.open') openPanel('detail')
+function onPanelLayerKeydown(event: KeyboardEvent, shortcut: string, target: HTMLElement) {
+  if (isEditableTarget(target)) return
+  const binding = resolveFloatBinding(shortcut, floatKeybindingContext(target, false))
+  if (binding?.executionOwner !== 'float-local') return
+  const command = binding.actionId
+  if (command === 'codex.layer.cancel') cancelTopLayer()
+  else if (command === 'codex.detail.open' && !drawerIsBatch.value) openPanel('detail')
   else if (command === 'codex.drawer.open') openPanel('drawer', panel.value?.mode === 'detail')
   else if (command === 'codex.list.up' && panel.value?.mode === 'drawer') moveDrawer(-1)
   else if (command === 'codex.list.down' && panel.value?.mode === 'drawer') moveDrawer(1)
-  else if (command === 'codex.task.openFocused' && panel.value?.mode === 'drawer') executeDrawerAction(drawerActiveIndex.value)
-  else if (command.startsWith('codex.drawer.select.') && panel.value?.mode === 'drawer') executeDrawerAction(Number(command.split('.').at(-1)) - 1)
-  else return
-  event.preventDefault()
-  event.stopPropagation()
+  else if (panel.value?.mode === 'drawer' && (command === 'codex.task.openFocused' || command.startsWith('codex.drawer.select.'))) {
+    if (shortcut === 'Enter' && target.closest('button')) return
+    const index = command === 'codex.task.openFocused' ? drawerActiveIndex.value : Number(command.split('.').at(-1)) - 1
+    if (!drawerActions.value[index] || drawerActions.value[index].disabled) return
+    if (!event.repeat) executeDrawerAction(index, undefined, 'keyboard')
+  } else return
+  blockHandledShortcutEvent(event)
 }
 
 function taskCanRestore(task: CodexTaskCard) {
@@ -2980,6 +2931,8 @@ function onWindowBlur() {
 
 function onWindowResize() {
   queueFloatPresentationReady()
+  scheduleVisibleTasks()
+  scheduleBadgePresentation()
   scheduleBatchPlacement()
   if (shiftPreview.value) updateShiftPreview()
   if (quickJump.value.open) closeQuickJump(true)
@@ -3001,9 +2954,13 @@ function settleFloatPresentation() {
   const state = floatState.value
   const size = state.viewportSize
   const preparing = state.transition?.phase === 'expanding' || state.transition?.phase === 'collapsing'
+  const latestTaskRevision = Math.max(state.latestTaskRevision || 0, acceptedTaskRevision.value)
+  const taskReady = !latestTaskRevision || (snapshot.value?.taskSnapshot?.packageRevision === latestTaskRevision
+    && renderedTaskRevision.value === latestTaskRevision)
   const ready = Boolean(snapshot.value && state.presentationId && state.windowGeneration && snapshot.value.style === state.style
-    && size && window.innerWidth === size.width && window.innerHeight === size.height)
-  presentationPending.value = !ready || (preparing && !edgeStyle.value)
+    && size && window.innerWidth === size.width && window.innerHeight === size.height
+    && (!state.expanded || taskReady))
+  presentationPending.value = !ready || (preparing && !edgeStyle.value && !state.parked)
 }
 
 function queueFloatPresentationReady() {
@@ -3012,7 +2969,8 @@ function queueFloatPresentationReady() {
   const id = state.presentationId
   const generation = state.windowGeneration
   const preparing = state.transition?.phase === 'expanding' || state.transition?.phase === 'collapsing'
-  const key = !presentationPending.value && !preparing && id && generation ? `${generation}:${id}` : ''
+  const revision = state.expanded ? renderedTaskRevision.value : 0
+  const key = !presentationPending.value && !preparing && id && generation ? `${generation}:${id}:${revision}` : ''
   if (key && presentationScheduledKey === key) return
   if (presentationReadyFrame !== null) cancelAnimationFrame(presentationReadyFrame)
   presentationReadyFrame = null
@@ -3025,13 +2983,70 @@ function queueFloatPresentationReady() {
       presentationReadyFrame = null
       presentationScheduledKey = ''
       settleFloatPresentation()
-      if (presentationPending.value || floatState.value.presentationId !== id || floatState.value.windowGeneration !== generation) return
-      if (window.eypcFloat?.presentationReady?.(id, generation)) presentationReadyKey = key
+      if (presentationPending.value || floatState.value.presentationId !== id || floatState.value.windowGeneration !== generation
+        || (floatState.value.expanded && renderedTaskRevision.value !== revision)) return
+      const sent = floatState.value.expanded
+        ? window.eypcFloat?.presentationReady?.(id, generation, revision)
+        : window.eypcFloat?.presentationReady?.(id, generation)
+      if (sent) presentationReadyKey = key
     })
   })
 }
 
-watch([snapshot, floatState, presentationPending], queueFloatPresentationReady, { flush: 'post' })
+function queueFloatTransitionReady() {
+  const state = floatState.value
+  const transition = state.transition
+  const preparing = transition?.phase === 'expanding' || transition?.phase === 'collapsing'
+  if (!transition || !preparing) {
+    transitionReadyKey = ''
+    if (transitionReadyFrame !== null) cancelAnimationFrame(transitionReadyFrame)
+    transitionReadyFrame = null
+    return
+  }
+  const latestRevision = Math.max(state.latestTaskRevision || 0, acceptedTaskRevision.value)
+  const revision = renderedTaskRevision.value
+  const size = state.viewportSize
+  const ready = transition.phase !== 'expanding' || Boolean(state.presentationId && state.windowGeneration === transition.windowGeneration
+    && snapshot.value && snapshot.value.style === state.style && size
+    && window.innerWidth === size.width && window.innerHeight === size.height
+    && (!latestRevision || snapshot.value.taskSnapshot?.packageRevision === latestRevision && revision === latestRevision))
+  if (!ready) {
+    transitionReadyKey = ''
+    if (transitionReadyFrame !== null) cancelAnimationFrame(transitionReadyFrame)
+    transitionReadyFrame = null
+    return
+  }
+  const key = `${transition.windowGeneration}:${transition.id}:${transition.phase}:${state.presentationId || 0}:${revision}`
+  if (transitionReadyKey === key) return
+  transitionReadyKey = key
+  if (transitionReadyFrame !== null) cancelAnimationFrame(transitionReadyFrame)
+  void nextTick(() => {
+    if (transitionReadyKey !== key) return
+    transitionReadyFrame = requestAnimationFrame(() => {
+      if (transitionReadyKey !== key) return
+      transitionReadyFrame = requestAnimationFrame(() => {
+        transitionReadyFrame = null
+        if (transitionReadyKey !== key) return
+        if (transition.phase === 'expanding') {
+          const latest = Math.max(floatState.value.latestTaskRevision || 0, acceptedTaskRevision.value)
+          const root = rootElement.value
+          if (!root?.querySelector('.float-expanded-card')
+            || (latest && (renderedTaskRevision.value !== latest
+              || Number(root.dataset.companionRevision) !== latest))) {
+            transitionReadyKey = ''
+            return
+          }
+          window.eypcFloat?.transitionReady?.(transition.id, transition.windowGeneration, revision)
+        } else window.eypcFloat?.transitionReady?.(transition.id, transition.windowGeneration)
+      })
+    })
+  })
+}
+
+watch([snapshot, floatState, presentationPending, renderedTaskRevision], () => {
+  queueFloatPresentationReady()
+  queueFloatTransitionReady()
+}, { flush: 'post' })
 
 function onPointerDown(event: PointerEvent) {
   const target = event.target as HTMLElement
@@ -3140,10 +3155,6 @@ function onMouseLeave() {
   if (!preparing) scheduleCollapse()
 }
 
-function editableTarget(target: EventTarget | null) {
-  return target instanceof HTMLElement ? target.closest<HTMLElement>('input, textarea, select, [contenteditable="true"]') : null
-}
-
 function onFocusIn(event: FocusEvent) {
   keyboardFocus.value = event.target instanceof HTMLElement ? event.target : null
   focusWithin = true
@@ -3198,17 +3209,13 @@ function onResizePointerCancel(event: PointerEvent) {
   window.eypcFloat?.resizeCancel()
 }
 
-function onResizeHandleKeydown(event: KeyboardEvent, corner: CodexFloatResizeCorner) {
-  if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Escape'].includes(event.key)) return
-  event.preventDefault()
-  if (event.key === 'Escape') {
-    clearResizeState()
-    return void window.eypcFloat?.resizeCancel()
-  }
+function onResizeHandleKeydown(event: KeyboardEvent, shortcut: string, corner: CodexFloatResizeCorner) {
+  if (!/^(?:Shift\+)?Arrow(?:Left|Right|Up|Down)$/.test(shortcut)) return
   const step = event.shiftKey ? 32 : 8
   const dx = event.key === 'ArrowLeft' ? -step : event.key === 'ArrowRight' ? step : 0
   const dy = event.key === 'ArrowUp' ? -step : event.key === 'ArrowDown' ? step : 0
   if (!window.eypcFloat?.resizeStart(0, 0, corner)) return
+  blockHandledShortcutEvent(event)
   window.eypcFloat.resizeMove(dx, dy)
   window.eypcFloat.resizeEnd()
 }
@@ -3318,6 +3325,10 @@ watch(() => snapshot.value?.taskActionReceipts, (receipts) => {
     pendingTaskActions.delete(receipt.operationId)
   }
 })
+
+function taskPendingReplyHint(task: CodexTaskCard) {
+  return task.pendingReply === true ? '，待回复' : ''
+}
 
 function taskStateLabel(task: CodexTaskCard) {
   const label = task.companionPhase === 'waiting-input'
@@ -3431,12 +3442,155 @@ watch(() => {
 let visibleTaskReceipt = ''
 let visibleTaskFrame = 0
 let visibleTaskScroller: HTMLElement | null = null
+let visibleTaskScrollTimer: ReturnType<typeof setTimeout> | null = null
+let firstFrameAttemptedKey = ''
+let frameReceipt = ''
+let badgeReceipt = ''
+let badgeFrame = 0
+type FloatBadgeKind = 'active' | 'input' | 'unread'
+type FloatPresentationOutcome = 'visible' | 'mismatch' | 'unconfirmed' | 'hidden'
+const FLOAT_BADGE_KINDS: FloatBadgeKind[] = ['active', 'input', 'unread']
+const floatTasksByKey = computed(() => new Map((snapshot.value?.taskSnapshot?.tasks || []).map((task) => [task.key, task])))
+const floatDynamicTaskKeys = computed(() => {
+  const groups = snapshot.value?.taskSnapshot?.views.groups
+  return groups ? [groups.pinned, groups.input, groups.active, groups.unknown || [], groups.stopped, groups.unread, groups.completed].flat() : []
+})
+const floatTabTaskKeys = computed(() => {
+  const taskPackage = snapshot.value?.taskSnapshot
+  if (!taskPackage) return null
+  if (selectedUiTab.value === 'dynamic') return floatDynamicTaskKeys.value
+  if (selectedUiTab.value === 'completed') return taskPackage.tasks
+    .filter((task) => !task.hidden && !task.paused && task.phase === 'completed').map((task) => task.key)
+  if (selectedUiTab.value === 'hidden') return taskPackage.tasks
+    .filter((task) => task.hidden || task.paused).map((task) => task.key)
+  return null
+})
+
+function elementPresentation(element: Element): 'visible' | 'partial' | 'hidden' {
+  const rect = element.getBoundingClientRect()
+  if (!element.isConnected || rect.width <= 0 || rect.height <= 0) return 'hidden'
+  let left = 0
+  let top = 0
+  let right = window.innerWidth
+  let bottom = window.innerHeight
+  let current: Element | null = element
+  while (current) {
+    const style = window.getComputedStyle(current)
+    if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse'
+      || Number.parseFloat(style.opacity) === 0) return 'hidden'
+    if (current !== element && /(auto|scroll|hidden|clip)/.test(`${style.overflowX} ${style.overflowY}`)) {
+      const boundary = current.getBoundingClientRect()
+      if (/(auto|scroll|hidden|clip)/.test(style.overflowX)) {
+        left = Math.max(left, boundary.left)
+        right = Math.min(right, boundary.right)
+      }
+      if (/(auto|scroll|hidden|clip)/.test(style.overflowY)) {
+        top = Math.max(top, boundary.top)
+        bottom = Math.min(bottom, boundary.bottom)
+      }
+    }
+    current = current.parentElement
+  }
+  if (rect.right <= left || rect.left >= right || rect.bottom <= top || rect.top >= bottom) return 'hidden'
+  return rect.left >= left - 0.5 && rect.right <= right + 0.5 && rect.top >= top - 0.5 && rect.bottom <= bottom + 0.5
+    ? 'visible' : 'partial'
+}
+
+function elementUnobscured(element: Element, hitTarget: Element = element) {
+  const rect = element.getBoundingClientRect()
+  const left = Math.max(0, rect.left)
+  const top = Math.max(0, rect.top)
+  const right = Math.min(window.innerWidth, rect.right)
+  const bottom = Math.min(window.innerHeight, rect.bottom)
+  if (right <= left || bottom <= top) return false
+  for (const overlay of document.querySelectorAll<HTMLElement>('.operation-tooltip, .float-selection-mode-bar, .float-batch-toolbar, .float-side-panel, .float-shift-preview, .archive-confirm-copy')) {
+    if (element.contains(overlay) || overlay.contains(element)) continue
+    const bounds = overlay.getBoundingClientRect()
+    if (bounds.right > left && bounds.left < right && bounds.bottom > top && bounds.top < bottom
+      && elementPresentation(overlay) !== 'hidden') return false
+  }
+  const insetX = Math.min(8, (right - left) / 4)
+  const insetY = Math.min(4, (bottom - top) / 4)
+  return [
+    [left + insetX, top + insetY],
+    [right - insetX, top + insetY],
+    [(left + right) / 2, (top + bottom) / 2],
+    [left + insetX, bottom - insetY],
+    [right - insetX, bottom - insetY]
+  ].every(([x, y]) => {
+    const hit = document.elementFromPoint(x, y)
+    return Boolean(hit && (hit === hitTarget || hitTarget.contains(hit)))
+  })
+}
+
+function floatWindowHidden() {
+  return document.visibilityState === 'hidden' || floatState.value.nativeVisible === false || floatState.value.nativeOpacity === 0
+}
+
+function floatWindowUnconfirmed() {
+  return floatState.value.nativeVisible !== true || floatState.value.nativeOpacity == null
+}
+
+function sampleBadgePresentation() {
+  const taskPackage = snapshot.value?.taskSnapshot
+  const revision = taskPackage?.packageRevision || 0
+  const generation = floatState.value.windowGeneration
+  if (!taskPackage || !revision || !generation || expanded.value || runtimeReloadRequired.value) return
+  const layout = edgeStyle.value ? 'rail' : settings.value?.style === 'card' ? 'card' : 'ball'
+  const counts: Record<FloatBadgeKind, number | null> = { active: null, input: null, unread: null }
+  const surface = rootElement.value?.querySelector<HTMLElement>(layout === 'rail' ? '.companion-edge-rail' : '.float-compact-shell')
+  let outcome: FloatPresentationOutcome = 'unconfirmed'
+  if (floatWindowHidden() || !compact.value.showTasks) outcome = 'hidden'
+  else if (surface && elementPresentation(surface) === 'visible') {
+    outcome = floatWindowUnconfirmed() ? 'unconfirmed' : 'visible'
+    for (const kind of FLOAT_BADGE_KINDS) {
+      const counters = surface.querySelectorAll<HTMLElement>(layout === 'rail' ? `.edge-counters button.${kind}` : `.float-counter.${kind}`)
+      if (counters.length === 0) {
+        counts[kind] = 0
+        continue
+      }
+      const counter = counters[0]
+      if (counters.length !== 1 || elementPresentation(counter) !== 'visible' || !elementUnobscured(counter)
+        || counter.scrollWidth > counter.clientWidth || counter.scrollHeight > counter.clientHeight) {
+        outcome = 'unconfirmed'
+        continue
+      }
+      const text = counter.textContent?.trim() || ''
+      if (!/^\d+$/.test(text) || !Number.isSafeInteger(Number(text))) {
+        outcome = 'unconfirmed'
+        continue
+      }
+      counts[kind] = Number(text)
+    }
+    if (outcome === 'visible' && FLOAT_BADGE_KINDS.some((kind) => counts[kind] !== taskPackage.views.counts[kind])) outcome = 'mismatch'
+  } else if (surface && elementPresentation(surface) === 'hidden') outcome = 'hidden'
+  const receipt = JSON.stringify([generation, revision, layout, outcome, counts])
+  if (receipt === badgeReceipt) return
+  if (window.eypcFloat?.ackTaskSnapshot?.('badges', revision, {
+    sampledAt: Date.now(), outcome, counts, layout
+  })) badgeReceipt = receipt
+}
+
+function scheduleBadgePresentation() {
+  cancelAnimationFrame(badgeFrame)
+  if (expanded.value) {
+    badgeReceipt = ''
+    return
+  }
+  if (floatWindowHidden()) {
+    sampleBadgePresentation()
+    return
+  }
+  badgeFrame = requestAnimationFrame(sampleBadgePresentation)
+}
+
 function sampleVisiblePin(row: HTMLElement, viewport: { left: number; top: number; right: number; bottom: number }) {
   const button = row.querySelector<HTMLButtonElement>('button.action-pin')
   const glyph = button?.querySelector<HTMLElement>('.action-pin-glyph')
   const rect = glyph?.getBoundingClientRect()
   if (!button || !glyph || !rect || rect.width <= 0 || rect.height <= 0 || rect.bottom <= viewport.top
-    || rect.top >= viewport.bottom || rect.right <= viewport.left || rect.left >= viewport.right) return {}
+    || rect.top >= viewport.bottom || rect.right <= viewport.left || rect.left >= viewport.right
+    || elementPresentation(glyph) !== 'visible') return {}
   const raw = button.dataset.pinSource || ''
   const pinSource: 'local' | 'native' | 'none' = raw === 'local' ? 'local' : raw === 'native' ? 'native' : 'none'
   return { pinSource, pinned: glyph.classList.contains('is-pinned') }
@@ -3446,56 +3600,166 @@ function sampleVisibleContinue(row: HTMLElement, viewport: { left: number; top: 
   if (!button) return { continueTask: false }
   const bounds = button.getBoundingClientRect()
   if (bounds.width <= 0 || bounds.height <= 0 || bounds.bottom <= viewport.top
-    || bounds.top >= viewport.bottom || bounds.right <= viewport.left || bounds.left >= viewport.right) return {}
+    || bounds.top >= viewport.bottom || bounds.right <= viewport.left || bounds.left >= viewport.right
+    || elementPresentation(button) !== 'visible') return {}
   return { continueTask: !button.disabled && button.getAttribute('aria-disabled') !== 'true' }
 }
 function visibleViewportTaskRows() {
-  if (!expanded.value || runtimeReloadRequired.value || floatState.value.nativeVisible === false) return null
+  if (!expanded.value || runtimeReloadRequired.value || floatWindowHidden() || floatWindowUnconfirmed()) return null
   if (floatState.value.transition?.phase === 'expanding' || floatState.value.transition?.phase === 'collapsing') return null
   const scroller = taskScroll.value
-  if (!scroller?.isConnected || document.visibilityState === 'hidden') return null
+  if (!scroller?.isConnected || elementPresentation(scroller) === 'hidden') return null
   const bounds = scroller.getBoundingClientRect()
   if (bounds.width <= 0 || bounds.height <= 0) return null
   const viewport = { left: Math.max(0, bounds.left), top: Math.max(0, bounds.top), right: Math.min(window.innerWidth, bounds.right), bottom: Math.min(window.innerHeight, bounds.bottom) }
   if (viewport.right <= viewport.left || viewport.bottom <= viewport.top) return null
-  return [...scroller.querySelectorAll<HTMLElement>('.float-task-row')].flatMap((row) => {
+  const rows: Array<{
+    key: string
+    phase: string
+    semanticRevision: number | null
+    group: string | undefined
+    pinSource?: 'local' | 'native' | 'none'
+    pinned?: boolean
+    continueTask?: boolean
+    pendingReply?: boolean
+  }> = []
+  for (const row of scroller.querySelectorAll<HTMLElement>('.float-task-row')) {
     const key = row.dataset.focusKey?.startsWith('task:') ? row.dataset.focusKey.slice(5) : ''
     const semanticRevision = Number(row.dataset.semanticRevision)
     const rect = row.getBoundingClientRect()
     const shown = key && rect.width > 0 && rect.height > 0
       && rect.bottom > viewport.top && rect.top < viewport.bottom
       && rect.right > viewport.left && rect.left < viewport.right
-    return shown ? [{
+    const content = row.querySelector<HTMLElement>('.task-copy')
+    const status = row.querySelector('.task-state-icon')
+    const statusButton = row.querySelector('.task-state-button')
+    if (!shown || elementPresentation(row) === 'hidden' || !content || !status || !statusButton
+      || elementPresentation(content) !== 'visible' || !elementUnobscured(content)
+      || elementPresentation(status) !== 'visible' || !elementUnobscured(status, statusButton)) continue
+    const marker = row.querySelector<HTMLElement>('.task-pending-reply')
+    const pendingReply = !marker ? false
+      : elementPresentation(marker) === 'visible' && elementUnobscured(marker) ? true : undefined
+    rows.push({
       key,
       phase: row.dataset.companionPhase || '',
       semanticRevision: Number.isInteger(semanticRevision) ? semanticRevision : null,
       group: row.dataset.companionGroup,
+      pendingReply,
       ...sampleVisiblePin(row, viewport),
       ...sampleVisibleContinue(row, viewport)
-    }] : []
-  }).slice(0, 40)
+    })
+    if (rows.length >= 40) break
+  }
+  return rows
 }
-function acknowledgeVisibleTasks() {
-  const revision = renderedTaskRevision.value
-  const rows = visibleViewportTaskRows()
-  if (!revision || !rows?.length) return
-  const receipt = `${floatState.value.windowGeneration || 0}:${revision}:${rows.map((row) => `${row.key}:${row.phase}:${row.semanticRevision}:${row.group}:${row.pinSource}:${row.pinned}:${row.continueTask}`).join('|')}`
+
+function acknowledgeVisibleTasks(revision: number, expansionId: number, firstFrame: boolean, sampledAt: number, rows: NonNullable<ReturnType<typeof visibleViewportTaskRows>>) {
+  if (!rows.length) return
+  const tab = selectedUiTab.value
+  const receipt = `${floatState.value.windowGeneration || 0}:${expansionId}:${revision}:${firstFrame}:${tab}:${rows.map((row) => `${row.key}:${row.phase}:${row.semanticRevision}:${row.group}:${row.pinSource}:${row.pinned}:${row.continueTask}:${row.pendingReply}`).join('|')}`
   if (receipt === visibleTaskReceipt) return
-  if (window.eypcFloat?.ackTaskSnapshot?.('visible', revision, { keys: rows.map((row) => row.key), rows })) visibleTaskReceipt = receipt
+  if (window.eypcFloat?.ackTaskSnapshot?.('visible', revision, { keys: rows.map((row) => row.key), rows, sampledAt, expansionId, firstFrame, tab })) visibleTaskReceipt = receipt
 }
+
+function sampleFloatFrame(firstFrame: boolean) {
+  const taskPackage = snapshot.value?.taskSnapshot
+  const revision = taskPackage?.packageRevision || 0
+  const expansionId = floatState.value.expansionId || 0
+  const generation = floatState.value.windowGeneration || 0
+  const phase = floatState.value.transition?.phase
+  if (!taskPackage || !expanded.value || !revision || !expansionId || !generation || runtimeReloadRequired.value || presentationPending.value
+    || phase === 'expanding' || phase === 'collapsing') return false
+  const panelElement = rootElement.value?.querySelector<HTMLElement>('.float-expanded-card')
+  const scroller = taskScroll.value
+  const sampledAt = Date.now()
+  const renderedRevision = Number(rootElement.value?.dataset.companionRevision || 0)
+  const tab = selectedUiTab.value
+  let outcome: FloatPresentationOutcome = 'unconfirmed'
+  let completeRoster = false
+  let rows: NonNullable<ReturnType<typeof visibleViewportTaskRows>> = []
+  let visibleRows: NonNullable<ReturnType<typeof visibleViewportTaskRows>> = []
+  if (floatWindowHidden()) outcome = 'hidden'
+  else if (panelElement && elementPresentation(panelElement) !== 'hidden' && !floatWindowUnconfirmed()
+    && scroller && elementPresentation(scroller) !== 'hidden') {
+    visibleRows = visibleViewportTaskRows() || []
+    const domRows = [...scroller.querySelectorAll<HTMLElement>('.float-task-row')]
+    rows = visibleRows
+    const expectedKeys = floatTabTaskKeys.value
+    const expandedGroups = !Object.keys(collapsedStatusGroups.value).some((key) => COLLAPSIBLE_DYNAMIC_STATUS_GROUPS.has(key))
+    const fullListInView = expectedKeys !== null && !searchText.value.trim() && (tab !== 'dynamic' || expandedGroups)
+      && !panel.value && !composer.value && !quickJump.value.open && !shiftPreview.value && !selectedKeys.value.size
+      && elementPresentation(scroller) === 'visible' && elementUnobscured(scroller)
+      && scroller.scrollHeight <= scroller.clientHeight + 1 && domRows.length <= 40
+      && rows.length === domRows.length
+    const rowKeys = new Set(rows.map((row) => row.key))
+    const allExpectedRowsPresent = expectedKeys !== null && expectedKeys.length === rows.length
+      && expectedKeys.every((key) => rowKeys.has(key))
+    completeRoster = fullListInView
+    const incorrectRow = rows.some((row) => {
+      const task = floatTasksByKey.value.get(row.key)
+      return !task || row.semanticRevision !== task.semanticRevision || row.phase !== task.phase
+        || row.pendingReply !== undefined && row.pendingReply !== companionTaskShowsPendingReply(task)
+        || (tab === 'dynamic' ? !row.group || row.group !== task.dynamicGroup : Boolean(row.group))
+        || (tab === 'completed' && (task.hidden || task.paused || task.phase !== 'completed'))
+        || (tab === 'hidden' && !task.hidden && !task.paused)
+        || (tab === 'projects' && (task.hidden || task.paused))
+    })
+    outcome = renderedRevision !== revision || incorrectRow || fullListInView && !allExpectedRowsPresent
+      ? 'mismatch' : rows.length || completeRoster ? 'visible' : 'unconfirmed'
+    if (firstFrame && outcome === 'visible') outcome = 'unconfirmed'
+  }
+  const sampledRows = rows.map((row) => ({
+    key: row.key, semanticRevision: row.semanticRevision, phase: row.phase, group: row.group || ''
+  }))
+  const receipt = JSON.stringify([generation, expansionId, revision, firstFrame, tab, outcome, renderedRevision, completeRoster, sampledRows])
+  if (receipt === frameReceipt) {
+    acknowledgeVisibleTasks(revision, expansionId, firstFrame, sampledAt, visibleRows)
+    return true
+  }
+  if (!window.eypcFloat?.ackTaskSnapshot?.('frame', revision, {
+    sampledAt, outcome, expansionId, firstFrame, tab, completeRoster, renderedRevision, rows: sampledRows
+  })) return false
+  frameReceipt = receipt
+  acknowledgeVisibleTasks(revision, expansionId, firstFrame, sampledAt, visibleRows)
+  return true
+}
+
 function scheduleVisibleTasks() {
   cancelAnimationFrame(visibleTaskFrame)
   const phase = floatState.value.transition?.phase
-  if (!expanded.value || floatState.value.nativeVisible === false
-    || phase === 'expanding' || phase === 'collapsing' || document.visibilityState === 'hidden') {
+  if (!expanded.value || phase === 'expanding' || phase === 'collapsing' || floatWindowHidden()) {
     visibleTaskReceipt = ''
     return
   }
+  const expansionId = floatState.value.expansionId || 0
+  const expansionKey = `${floatState.value.windowGeneration || 0}:${expansionId}`
+  if (expansionId && firstFrameAttemptedKey !== expansionKey && !presentationPending.value) {
+    void nextTick(() => {
+      if (`${floatState.value.windowGeneration || 0}:${floatState.value.expansionId || 0}` === expansionKey
+        && firstFrameAttemptedKey !== expansionKey && sampleFloatFrame(true)) firstFrameAttemptedKey = expansionKey
+    })
+  }
   visibleTaskFrame = requestAnimationFrame(() => {
-    visibleTaskFrame = requestAnimationFrame(acknowledgeVisibleTasks)
+    visibleTaskFrame = requestAnimationFrame(() => {
+      if (floatState.value.expansionId === expansionId) sampleFloatFrame(false)
+    })
   })
 }
-watch([expanded, renderedTaskRevision, renderRows, () => floatState.value.nativeVisible, () => floatState.value.windowGeneration, () => floatState.value.transition?.phase], scheduleVisibleTasks, { flush: 'post' })
+watch([expanded, renderedTaskRevision, renderRows, presentationPending, () => floatState.value.nativeVisible,
+  () => floatState.value.nativeOpacity, () => floatState.value.windowGeneration, () => floatState.value.expansionId,
+  () => floatState.value.transition?.phase], scheduleVisibleTasks, { flush: 'post' })
+watch([expanded, renderedTaskRevision, compactCounts, presentationPending, () => floatState.value.style,
+  () => floatState.value.nativeVisible, () => floatState.value.nativeOpacity, () => floatState.value.windowGeneration,
+  () => floatState.value.transition?.phase], scheduleBadgePresentation, { flush: 'post' })
+
+function onVisibleTaskScroll() {
+  if (visibleTaskScrollTimer) clearTimeout(visibleTaskScrollTimer)
+  visibleTaskScrollTimer = setTimeout(() => {
+    visibleTaskScrollTimer = null
+    scheduleVisibleTasks()
+  }, 100)
+}
+
 watch(taskScroll, (element) => {
   taskScrollResizeObserver?.disconnect()
   taskScrollResizeObserver = null
@@ -3504,9 +3768,9 @@ watch(taskScroll, (element) => {
     taskScrollResizeObserver.observe(element)
   }
   scheduleBatchPlacement()
-  visibleTaskScroller?.removeEventListener('scroll', scheduleVisibleTasks)
+  visibleTaskScroller?.removeEventListener('scroll', onVisibleTaskScroll)
   visibleTaskScroller = element
-  element?.addEventListener('scroll', scheduleVisibleTasks, { passive: true })
+  element?.addEventListener('scroll', onVisibleTaskScroll, { passive: true })
 })
 
 onMounted(() => {
@@ -3614,21 +3878,7 @@ onMounted(() => {
     settleFloatPresentation()
     if (!value.parked || value.expanded || edgeStyle.value) parkedPointerOver = null
     if (preparing && transition) {
-      const key = `${transition.windowGeneration}:${transition.id}:${transition.phase}`
-      if (transitionReadyKey !== key) {
-        transitionReadyKey = key
-        if (transitionReadyFrame !== null) cancelAnimationFrame(transitionReadyFrame)
-        void nextTick(() => {
-          if (transitionReadyKey !== key) return
-          transitionReadyFrame = requestAnimationFrame(() => {
-            if (transitionReadyKey !== key) return
-            transitionReadyFrame = requestAnimationFrame(() => {
-              transitionReadyFrame = null
-              if (transitionReadyKey === key) window.eypcFloat?.transitionReady?.(transition.id, transition.windowGeneration)
-            })
-          })
-        })
-      }
+      queueFloatTransitionReady()
     } else {
       transitionReadyKey = ''
       if (wasPreparing && value.expanded && !hoverInside) scheduleCollapse()
@@ -3660,18 +3910,22 @@ onMounted(() => {
     if (needed) window.eypcFloat?.requestRecreate?.('identity-mismatch')
   }, { immediate: true })
   window.addEventListener('keydown', onWindowKeydown, true)
-  window.addEventListener('keyup', onWindowKeyup, true)
+  window.addEventListener('keyup', onWindowKeyup, { capture: true, passive: true })
   window.addEventListener('pointermove', onWindowPointerMove)
   window.addEventListener('pointerup', onWindowPointerUp)
   window.addEventListener('pointercancel', onWindowPointerCancel)
   window.addEventListener('blur', onWindowBlur)
   window.addEventListener('resize', onWindowResize)
   window.addEventListener('mousemove', syncParkedPointer, true)
+  document.addEventListener('visibilitychange', scheduleVisibleTasks)
+  document.addEventListener('visibilitychange', scheduleBadgePresentation)
 })
 
 onUnmounted(() => {
   cancelAnimationFrame(visibleTaskFrame)
-  visibleTaskScroller?.removeEventListener('scroll', scheduleVisibleTasks)
+  cancelAnimationFrame(badgeFrame)
+  if (visibleTaskScrollTimer) clearTimeout(visibleTaskScrollTimer)
+  visibleTaskScroller?.removeEventListener('scroll', onVisibleTaskScroll)
   visibleTaskScroller = null
   if (taskActionFeedbackTimer) clearTimeout(taskActionFeedbackTimer)
   for (const pending of pendingTaskActions.values()) {
@@ -3706,6 +3960,8 @@ onUnmounted(() => {
   window.removeEventListener('blur', onWindowBlur)
   window.removeEventListener('resize', onWindowResize)
   window.removeEventListener('mousemove', syncParkedPointer, true)
+  document.removeEventListener('visibilitychange', scheduleVisibleTasks)
+  document.removeEventListener('visibilitychange', scheduleBadgePresentation)
   stopSnapshot?.()
   stopState?.()
   stopActivate?.()
@@ -3809,7 +4065,7 @@ onUnmounted(() => {
       <button v-if="compactCounts.unread" type="button" class="float-counter companion-counter-geometry unread" :aria-label="compactCounterHint('unread')" @pointerenter.stop="queueCompactCounterHint($event, 'unread')" @pointermove.stop @pointerleave.stop="clearCompactCounterHint" @focus="queueCompactCounterHint($event, 'unread')" @blur="clearCompactCounterHint" @click.stop="openCompactStatus('unread')">{{ codexBadgeText(compactCounts.unread) }}</button>
     </FloatSurface>
 
-    <FloatSurface v-if="expanded || (floatState.parked && !edgeStyle)" v-show="expanded || floatState.parked" kind="expanded" :class="{ 'is-preloaded': floatState.parked && !expanded && !edgeStyle }" :inert="floatState.parked && !expanded && !edgeStyle ? true : undefined" :aria-hidden="floatState.parked && !expanded && !edgeStyle ? 'true' : undefined" :style="edgeStyle ? edgePanelStyle : floatState.parked ? rectStyle(floatState.panel) : undefined" aria-label="Codex Companion" @pointerenter="onMouseEnter" @pointerleave="onMouseLeave">
+    <FloatSurface v-if="expanded || (floatState.parked && !edgeStyle) || floatState.transition?.phase === 'expanding'" v-show="expanded || floatState.parked || floatState.transition?.phase === 'expanding'" kind="expanded" :class="{ 'is-preloaded': !expanded }" :inert="!expanded ? true : undefined" :aria-hidden="!expanded ? 'true' : undefined" :style="edgeStyle ? edgePanelStyle : floatState.parked ? rectStyle(floatState.panel) : undefined" aria-label="Codex Companion" @pointerenter="onMouseEnter" @pointerleave="onMouseLeave">
       <header class="float-tab-bar">
         <div class="float-task-tabs" role="tablist" aria-label="会话分组">
           <button
@@ -3986,7 +4242,7 @@ onUnmounted(() => {
               :class="[`phase-${row.task.companionPhase || 'unknown'}`, `unread-${row.task.unreadState || 'unknown'}`, `provider-${row.marker.provider}`, { nested: row.nested, selected: selectedKeys.has(row.task.key), hidden: row.task.isHidden, highlighted: focusedKey === row.key, archiving: taskArchiving(row.task) }]"
               role="option"
               :aria-selected="selectedKeys.has(row.task.key)"
-              :aria-label="`${taskDisplayLabel(row.task)}，${row.marker.tooltip}，${row.task.projectName}，${taskStateLabel(row.task)}${quickIndexHint(row.key)}`"
+              :aria-label="`${taskDisplayLabel(row.task)}，${row.marker.tooltip}，${row.task.projectName}，${taskStateLabel(row.task)}${taskPendingReplyHint(row.task)}${quickIndexHint(row.key)}`"
               :data-pin-source="row.task.pinSource"
               :tabindex="focusedKey === row.key ? 0 : -1"
               :data-focus-key="row.key"
@@ -4032,6 +4288,7 @@ onUnmounted(() => {
                       :aria-label="`打开会话 ${taskDisplayLabel(row.task)}`"
                       @click.stop="activateTaskTitle(row.task, $event)"
                     >{{ taskDisplayLabel(row.task) }}</button>
+                    <span v-if="row.task.pendingReply === true" class="task-pending-reply">待回复</span>
                   </div>
                   <div
                     class="task-meta-line"
@@ -4167,7 +4424,6 @@ onUnmounted(() => {
         class="float-side-panel"
         :class="panel.mode"
         :aria-label="panel.mode === 'detail' ? '当前项详情' : '批量与完整操作'"
-        @keydown.stop="onPanelLayerKeydown"
       >
         <header>
           <strong>{{ panel.mode === 'detail' ? '详情' : drawerIsBatch ? `多选操作 · ${selectedTasks.length} 项` : '单项完整操作' }}</strong>
@@ -4250,7 +4506,6 @@ onUnmounted(() => {
           aria-modal="true"
           aria-labelledby="codex-composer-title"
           aria-describedby="codex-composer-model-reason"
-          @keydown.stop="onComposerKeydown"
         >
           <header>
             <span class="composer-project-info">
@@ -4367,7 +4622,6 @@ onUnmounted(() => {
         @pointermove.stop="onResizePointerMove"
         @pointerup.stop="onResizePointerUp"
         @pointercancel.stop="onResizePointerCancel"
-        @keydown.stop="onResizeHandleKeydown($event, floatState.resizeCorner)"
       />
     </FloatSurface>
 

@@ -11,6 +11,63 @@
       "outputSchemaId": "ez.eypc.snapshot-output.v4",
       "capabilityId": "eypc.companion",
       "risk": "low",
+      "exposure": {
+        "ui": true,
+        "cli": false,
+        "mcp": false,
+        "workflow": false,
+        "plugin": false
+      },
+      "requiresApproval": false,
+      "requiresUserGesture": false,
+      "dataScopes": [],
+      "timeoutMs": 5000
+    },
+    {
+      "schema": "ez.action.v4",
+      "id": "eypc.companion.snapshot.page",
+      "title": "EyPc Companion snapshot page",
+      "description": "Read one page of the frozen anonymous Codex projection. complete reports only verified source completeness.",
+      "inputSchemaId": "ez.eypc.snapshot-page-input.v4",
+      "outputSchemaId": "ez.eypc.snapshot-output.v4",
+      "capabilityId": "eypc.companion",
+      "risk": "low",
+      "exposure": {
+        "ui": true,
+        "cli": false,
+        "mcp": false,
+        "workflow": false,
+        "plugin": false
+      },
+      "requiresApproval": false,
+      "requiresUserGesture": false,
+      "dataScopes": [],
+      "timeoutMs": 5000
+    },
+    {
+      "schema": "ez.action.v4",
+      "id": "eypc.companion.open",
+      "title": "Open the selected EyPc task",
+      "description": "Ask the trusted source to open the confirmed anonymous task reference.",
+      "inputSchemaId": "ez.eypc.open-target.v4",
+      "outputSchemaId": "ez.eypc.open-receipt.v4",
+      "capabilityId": "eypc.companion.navigation",
+      "risk": "medium",
+      "exposure": { "ui": true, "cli": false, "mcp": false, "workflow": false, "plugin": false },
+      "requiresApproval": true,
+      "requiresUserGesture": true,
+      "dataScopes": [],
+      "timeoutMs": 5000
+    },
+    {
+      "schema": "ez.action.v4",
+      "id": "eypc.companion.open-status",
+      "title": "Read the selected EyPc task's open status",
+      "description": "Read the original operation's source receipt without dispatching another open.",
+      "inputSchemaId": "ez.eypc.open-target.v4",
+      "outputSchemaId": "ez.eypc.open-receipt.v4",
+      "capabilityId": "eypc.companion",
+      "risk": "low",
       "exposure": { "ui": true, "cli": false, "mcp": false, "workflow": false, "plugin": false },
       "requiresApproval": false,
       "requiresUserGesture": false,
@@ -24,7 +81,21 @@
       "id": "eypc.companion",
       "title": "EyPc Companion",
       "risk": "low",
-      "operations": ["read"],
+      "operations": [
+        "read"
+      ],
+      "permissions": [],
+      "platforms": [
+        "macos"
+      ],
+      "unavailableBehavior": "fail_closed"
+    },
+    {
+      "schema": "ez.capability.v4",
+      "id": "eypc.companion.navigation",
+      "title": "EyPc Companion confirmed navigation",
+      "risk": "medium",
+      "operations": ["control"],
       "permissions": [],
       "platforms": ["macos"],
       "unavailableBehavior": "fail_closed"
@@ -48,29 +119,165 @@
         "$id": "urn:ezagent:contract:ez.eypc.snapshot-output.v4",
         "type": "object",
         "additionalProperties": false,
-        "required": ["workerGeneration", "packageRevision", "topologyRevision", "sourceStatus", "complete", "tasks"],
+        "required": [
+          "workerGeneration",
+          "packageRevision",
+          "topologyRevision",
+          "sourceStatus",
+          "complete",
+          "tasks"
+        ],
         "properties": {
-          "workerGeneration": { "type": "string", "format": "uuid" },
-          "packageRevision": { "type": "integer", "minimum": 0 },
-          "topologyRevision": { "type": "integer", "minimum": 0 },
-          "sourceStatus": { "enum": ["ready", "degraded", "unavailable"] },
-          "complete": { "type": "boolean" },
+          "workerGeneration": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "sourceGeneration": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "packageRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "topologyRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sourceStatus": {
+            "enum": [
+              "ready",
+              "degraded",
+              "unavailable"
+            ]
+          },
+          "complete": {
+            "type": "boolean"
+          },
           "tasks": {
             "type": "array",
             "maxItems": 256,
             "items": {
               "type": "object",
               "additionalProperties": false,
-              "required": ["taskRef", "phase", "unread", "semanticRevision", "canOpen"],
+              "required": [
+                "taskRef",
+                "phase",
+                "unread",
+                "semanticRevision",
+                "canOpen"
+              ],
               "properties": {
-                "taskRef": { "type": "string", "pattern": "^h:[0-9a-f]{32}$" },
-                "phase": { "enum": ["running", "waiting-input", "waiting-approval", "completed", "stopped", "unknown"] },
-                "unread": { "type": ["boolean", "null"] },
-                "semanticRevision": { "type": "integer", "minimum": 0 },
-                "canOpen": { "const": false }
+                "taskRef": {
+                  "type": "string",
+                  "pattern": "^h:[0-9a-f]{32}$"
+                },
+                "phase": {
+                  "enum": [
+                    "running",
+                    "waiting-input",
+                    "waiting-approval",
+                    "completed",
+                    "stopped",
+                    "unknown"
+                  ]
+                },
+                "unread": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "semanticRevision": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "canOpen": {
+                  "type": "boolean"
+                }
               }
             }
           }
+        }
+      }
+    },
+    {
+      "id": "ez.eypc.snapshot-page-input.v4",
+      "definition": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "urn:ezagent:contract:ez.eypc.snapshot-page-input.v4",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "workerGeneration": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "packageRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "topologyRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "multipleOf": 256
+          }
+        },
+        "oneOf": [
+          {
+            "maxProperties": 0
+          },
+          {
+            "required": [
+              "workerGeneration",
+              "packageRevision",
+              "topologyRevision",
+              "offset"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "ez.eypc.open-target.v4",
+      "definition": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "urn:ezagent:contract:ez.eypc.open-target.v4",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["operationId", "workerGeneration", "sourceGeneration", "packageRevision", "topologyRevision", "taskRef", "semanticRevision"],
+        "properties": {
+          "operationId": { "type": "string", "format": "uuid" },
+          "workerGeneration": { "type": "string", "format": "uuid" },
+          "sourceGeneration": { "type": "string", "format": "uuid" },
+          "packageRevision": { "type": "integer", "minimum": 0 },
+          "topologyRevision": { "type": "integer", "minimum": 0 },
+          "taskRef": { "type": "string", "pattern": "^h:[0-9a-f]{32}$" },
+          "semanticRevision": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    {
+      "id": "ez.eypc.open-receipt.v4",
+      "definition": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "urn:ezagent:contract:ez.eypc.open-receipt.v4",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["operationId", "workerGeneration", "sourceGeneration", "packageRevision", "topologyRevision", "taskRef", "semanticRevision", "outcome"],
+        "properties": {
+          "operationId": { "type": "string", "format": "uuid" },
+          "workerGeneration": { "type": "string", "format": "uuid" },
+          "sourceGeneration": { "type": "string", "format": "uuid" },
+          "packageRevision": { "type": "integer", "minimum": 0 },
+          "topologyRevision": { "type": "integer", "minimum": 0 },
+          "taskRef": { "type": "string", "pattern": "^h:[0-9a-f]{32}$" },
+          "semanticRevision": { "type": "integer", "minimum": 0 },
+          "outcome": { "enum": ["dispatched", "visible", "rejected", "unknown"] }
         }
       }
     }

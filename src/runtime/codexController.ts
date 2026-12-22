@@ -1086,7 +1086,7 @@ export function createCodexController(options: CodexControllerOptions) {
       } catch {
         void inspectRegistration()
       }
-    } else if (!initial) {
+    } else if (!initial || isFeatureEnabled()) {
       void inspectRegistration()
     }
     // Host/Kernel own task state. Keep app presence and quota independent,
@@ -1356,7 +1356,7 @@ export function createCodexController(options: CodexControllerOptions) {
       } catch {
         void inspectRegistration()
       }
-    } else if (!initial) {
+    } else if (!initial || isFeatureEnabled()) {
       void inspectRegistration()
     }
     // Host/Kernel own task inventory; do not refresh it from the Renderer.
@@ -1397,26 +1397,6 @@ export function createCodexController(options: CodexControllerOptions) {
     const changed = previous !== JSON.stringify(claudeEnvironment)
     if (changed) claudeControllerRevision += 1
     return changed
-  }
-
-  /** Settings-page telemetry only. Host/Kernel still own task inventory. */
-  function refreshCompanionRegistrationTelemetry() {
-    if (disposed || !isFeatureEnabled()) return
-    if (claudeEnabled()) {
-      void refreshClaudeEnvironment().then((changed) => {
-        if (!disposed && changed) options.notify()
-      }).catch(() => undefined)
-    }
-    if (cursorEnabled()) {
-      void refreshCursorRegistration().then((changed) => {
-        if (!disposed && changed) options.notify()
-      }).catch(() => undefined)
-    }
-    if (orcaEnabled()) {
-      void refreshOrcaInspect().then((changed) => {
-        if (!disposed && changed) options.notify()
-      }).catch(() => undefined)
-    }
   }
 
   function refreshClaudeInventory(now = Date.now()): Promise<boolean> {
@@ -2778,7 +2758,7 @@ export function createCodexController(options: CodexControllerOptions) {
       || value.topologySchemaRevision !== COMPANION_TASK_TOPOLOGY_REVISION
       || value.commandRevision !== COMPANION_TASK_COMMAND_REVISION) return false
     if (value.packageRevision <= latestKernelPackageRevision) return false
-    companionKernel?.acknowledge({ consumer: 'main-received', revision: value.packageRevision })
+    companionKernel?.acknowledge({ consumer: 'main-received', revision: value.packageRevision, sampledAt: Date.now() })
     latestKernelPackageRevision = value.packageRevision
     const knownKeys = new Set(sourceTaskState.conversations.all.map((task) => task.key))
     const previousKeys = new Set(taskSnapshot.tasks.map((task) => task.key))
@@ -4069,11 +4049,12 @@ export function createCodexController(options: CodexControllerOptions) {
       subscribeClaudeQuotaLifecycle()
       if (isFeatureEnabled()) void inspectEnvironment()
       syncActivation(true)
+      // Each provider owns its registration check. A parallel check here
+      // can both duplicate work and publish a pre-install result last.
       syncClaudeEnablement(true)
       syncCursorEnablement(true)
       syncOrcaEnablement()
       options.platform.float.setCrossDesktopPin?.(codexState().settings.floatCrossDesktopPin)
-      refreshCompanionRegistrationTelemetry()
     },
     dispose() {
       disposed = true

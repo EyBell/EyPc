@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { companionResetText, resolveCompanionQuota } from '../../src/domain/companionQuota'
 import {
   buildMagpieQuotaExpandCards,
   buildMagpieQuotaResetLines,
@@ -58,7 +59,7 @@ describe('magpie quota grid', () => {
     expect(grid.layout).toBe('one')
     expect(grid.rows).toHaveLength(1)
     expect(grid.rows[0]).toMatchObject({ id: 'bottom', slots: ['cursor-other'] })
-    expect(grid.cells[0]).toMatchObject({ key: 'cursor-other', label: 'A', text: '20' })
+    expect(grid.cells[0]).toMatchObject({ key: 'cursor-other', label: 'A', kind: 'percent', percent: 19.5, text: '19.5%' })
   })
 
   it('accepts custom cursor grid labels', () => {
@@ -72,15 +73,16 @@ describe('magpie quota grid', () => {
     expect(grid.rows[1].cells[1]).toMatchObject({ label: 'X' })
   })
 
-  it('omits token when codex weekly remaining is still available and keeps bottom row intact', () => {
+  it('uses the top-left slot for positive Codex weekly quota ahead of a balance', () => {
     const grid = resolveCompactQuotaGridPresentation([
       { provider: 'codex', windows: [{ name: '7 days', remaining: 42 }], balance: '100 credits' },
       ...SAMPLE.slice(1)
     ], { enabled: true, status: 'ok', updatedAt: 1 })
     expect(grid.layout).toBe('rows')
-    expect(grid.rows[0].slots).toEqual(['grok'])
+    expect(grid.rows[0].slots).toEqual(['token', 'grok'])
     expect(grid.rows[1].slots).toEqual(['cursor-models', 'cursor-other'])
-    expect(grid.cells.some((cell) => cell.key === 'token')).toBe(false)
+    expect(grid.cells[0]).toMatchObject({ key: 'token', label: 'Codex', kind: 'percent', percent: 42, text: '42%' })
+    expect(grid.cells.some((cell) => cell.kind === 'token')).toBe(false)
   })
 
   it('omits token when weekly is exhausted without a positive balance', () => {
@@ -144,15 +146,25 @@ describe('magpie quota grid', () => {
     expect(magpieResetCompactText(now + 3_600_000, now)).toBe('1时')
     expect(magpieResetCompactText(now + 5 * 86_400_000, now)).toBe('5天')
     expect(magpieResetCompactText(null, now)).toBe('—')
-    expect(magpieResetCompactText(now - 1, now)).toBe('已重置')
+    expect(magpieResetCompactText(Number.NaN, now)).toBe('—')
+    expect(magpieResetCountdownText(null, now)).toBe('重置时间未提供')
+    expect(magpieResetCompactText(now - 1, now)).toBe('待刷新')
+    expect(companionResetText(null, now)).toBe('—')
+    expect(companionResetText(now, now)).toBe('待刷新')
+    expect(companionResetText(now + 120_000, now)).toBe('2M')
   })
 
-  it('merges cursor into one reset line', () => {
-    const lines = buildMagpieQuotaResetLines(SAMPLE)
-    expect(lines.map((line) => line.label)).toEqual(['Codex', 'Grok', 'Cursor'])
-    expect(lines[2].resetAt).toBeGreaterThan(0)
-    const text = formatMagpieQuotaResetInline(lines, Date.parse('2026-10-27T00:00:00Z'))
-    expect(text).toContain('Codex')
+  it('merges Cursor once and never borrows the exhausted weekly reset for Token', () => {
+    const now = Date.parse('2026-10-27T00:00:00Z')
+    const lines = buildMagpieQuotaResetLines(SAMPLE, { now })
+    expect(lines.map((line) => line.label)).toEqual(['Magpie Token', 'Grok', 'Cursor'])
+    expect(lines[0]).toMatchObject({ valueText: '6.9W', resetAt: null })
+    expect(lines[2].resetAt).toBe(Date.parse('2026-11-17T05:52:21Z'))
+    const { resets } = resolveCompanionQuota({ magpieProviders: SAMPLE, now })
+    expect(resets.map((group) => group.category)).toEqual(['grok', 'cursor'])
+    expect(resets[1]).toMatchObject({ summary: '21D', detailText: 'gk-1117-1352-509H' })
+    const text = formatMagpieQuotaResetInline(lines, now)
+    expect(text).toContain('Magpie Token 6.9W')
     expect(text).toContain('Grok')
     expect(text).toContain('Cursor')
     expect(text.split('Cursor').length).toBe(2)
@@ -196,68 +208,101 @@ describe('remote magpie quota', () => {
     { provider: 'remote-magpie/deepseek', balance: '¥32.96', windows: [] }
   ]
 
-  it('uses remote rows for the grid, expanded cards and reset lines', () => {
-    const grid = resolveCompactQuotaGridPresentation(mixed, enabled)
+  it('ranks a fresh local week above remote Token and switches after the local reset', () => {
+    const fresh = { ...enabled, now: Date.parse('2026-10-31T23:59:59Z') }
+    expect(resolveCompactQuotaGridPresentation(mixed, fresh).cells[0]).toMatchObject({
+      kind: 'percent', percent: 80, text: '80%', stale: false
+    })
+    const atReset = { ...enabled, now: Date.parse('2026-11-01T00:00:00Z') }
+    const grid = resolveCompactQuotaGridPresentation(mixed, atReset)
     expect(grid.cells.map((cell) => [cell.key, cell.text])).toEqual([
       ['token', '1.2W'],
-      ['grok', '85'],
-      ['cursor-models', '70']
+      ['grok', '85%'],
+      ['cursor-models', '70.2%']
     ])
-    const cards = buildMagpieQuotaExpandCards(mixed)
+    const cards = buildMagpieQuotaExpandCards(mixed, atReset)
     expect(cards.map((card) => card.key)).toEqual([
       'magpie-codex-weekly',
       'magpie-grok-weekly',
       'magpie-cursor-models',
       'magpie-cursor-other'
     ])
-    expect(cards[0]).toMatchObject({ valueText: '1.2W', resetAt: Date.parse('2026-11-04T00:00:00Z') })
+    expect(cards[0]).toMatchObject({ valueText: '1.2W', percent: null, resetAt: null })
+    expect(cards[2]).toMatchObject({ valueText: '70.2%', percent: 70.157 })
+    expect(cards[3]).toMatchObject({ valueText: '0%', percent: 0 })
     expect(cards[1].resetAt).toBe(Date.parse('2026-11-09T00:00:00Z'))
-    const lines = buildMagpieQuotaResetLines(mixed)
+    const lines = buildMagpieQuotaResetLines(mixed, atReset)
     expect(lines.map((line) => line.resetAt)).toEqual([
-      Date.parse('2026-11-04T00:00:00Z'),
+      null,
       Date.parse('2026-11-09T00:00:00Z'),
       Date.parse('2026-11-17T05:52:21Z')
     ])
+    expect(lines.map((line) => line.stale)).toEqual([false, false, false])
+    const { resets } = resolveCompanionQuota({ magpieProviders: mixed, now: atReset.now })
+    expect(resets.map((group) => group.category)).toEqual(['grok', 'cursor'])
+    expect(resets[1].detailText).toBe('gk-1117-1352-389H\nbo-—-—')
   })
 
-  it('hides token while another paid codex account still has weekly quota', () => {
+  it('averages real zero with the other paid account before choosing a balance', () => {
     const providers = [
       { provider: 'remote-magpie/codex', plan: 'promax', windows: [{ name: '7 days', remaining: 0, resetsAt: '2026-11-04T00:00:00Z' }], balance: '12000 credits' },
       { provider: 'remote-magpie/codex', plan: 'plus', windows: [{ name: '7 days', remaining: 40, resetsAt: '2026-11-08T00:00:00Z' }] }
     ]
-    const grid = resolveCompactQuotaGridPresentation(providers, enabled)
-    expect(grid.cells.some((cell) => cell.key === 'token')).toBe(false)
-    expect(buildMagpieQuotaExpandCards(providers)[0]).toMatchObject({
-      valueText: '40',
-      resetAt: Date.parse('2026-11-08T00:00:00Z')
+    const options = { ...enabled, now: Date.parse('2026-11-03T00:00:00Z') }
+    const grid = resolveCompactQuotaGridPresentation(providers, options)
+    expect(grid.cells).toEqual([expect.objectContaining({ key: 'token', kind: 'percent', percent: 20, text: '20%' })])
+    expect(buildMagpieQuotaExpandCards(providers, options)[0]).toMatchObject({
+      valueText: '20%', percent: 20, resetAt: Date.parse('2026-11-04T00:00:00Z')
     })
   })
 
-  it('rotates among paid codex accounts by last, promax, remaining, then list order', () => {
+  it('averages all paid weeks regardless of last, promax, amount or list order', () => {
     const withLast = [
       { provider: 'remote-magpie/codex', plan: 'plus', windows: [{ name: '7 days', remaining: 90 }] },
       { provider: 'remote-magpie/codex', plan: 'promax', windows: [{ name: '7 days', remaining: 10 }] },
       { provider: 'remote-magpie/codex', plan: 'plus', last: true, windows: [{ name: '7 days', remaining: 15 }] }
     ]
-    expect(buildMagpieQuotaExpandCards(withLast)[0].valueText).toBe('15')
+    expect(buildMagpieQuotaExpandCards(withLast)[0]).toMatchObject({ percent: 115 / 3, valueText: '38.3%' })
 
     const promaxFirst = [
       { provider: 'remote-magpie/codex', plan: 'plus', windows: [{ name: '7 days', remaining: 90 }] },
       { provider: 'remote-magpie/codex', plan: ' ProMax ', windows: [{ name: '7 days', remaining: 10 }] }
     ]
-    expect(buildMagpieQuotaExpandCards(promaxFirst)[0].valueText).toBe('10')
+    expect(buildMagpieQuotaExpandCards(promaxFirst)[0].valueText).toBe('50%')
 
     const higherRemaining = [
       { provider: 'remote-magpie/codex', plan: 'plus', windows: [{ name: '7 days', remaining: 20 }] },
       { provider: 'remote-magpie/codex', plan: 'team', windows: [{ name: '7 days', remaining: 80 }] }
     ]
-    expect(buildMagpieQuotaExpandCards(higherRemaining)[0].valueText).toBe('80')
+    expect(buildMagpieQuotaExpandCards(higherRemaining)[0].valueText).toBe('50%')
 
     const earlierRow = [
       { provider: 'remote-magpie/codex', plan: 'plus', windows: [{ name: '7 days', remaining: 40, resetsAt: '2026-11-05T00:00:00Z' }] },
       { provider: 'remote-magpie/codex', plan: 'team', windows: [{ name: '7 days', remaining: 40, resetsAt: '2026-11-06T00:00:00Z' }] }
     ]
     expect(buildMagpieQuotaResetLines(earlierRow)[0].resetAt).toBe(Date.parse('2026-11-05T00:00:00Z'))
+    expect(buildMagpieQuotaResetLines([...earlierRow].reverse())[0].resetAt).toBe(Date.parse('2026-11-05T00:00:00Z'))
+  })
+
+  it('counts zero, excludes free and missing weeks, and ranks fresh Token above an expired mean', () => {
+    const providers = [
+      { provider: 'codex', windows: [{ name: '7 days', remaining: 0, resetsAt: '2026-11-04T00:00:00Z' }], balance: '344.98 credits' },
+      { provider: 'codex', windows: [{ name: '7 days', remaining: 85 }] },
+      { provider: 'codex', plan: 'free', windows: [{ name: '7 days', remaining: 100 }] },
+      { provider: 'codex', windows: [] }
+    ]
+    const reset = Date.parse('2026-11-04T00:00:00Z')
+    const before = resolveCompanionQuota({ magpieProviders: providers, now: reset - 1 })
+    expect(before.selection.codex).toMatchObject({
+      kind: 'percent', percent: 42.5, valueText: '42.5%', partial: true, stale: false,
+      accountCount: 2, candidateCount: 3, resetAt: reset
+    })
+    const expired = resolveCompanionQuota({ magpieProviders: providers, now: reset })
+    expect(expired.selection.codex).toMatchObject({ kind: 'token', valueText: '345.0', stale: false, resetAt: null })
+    const withoutBalance = [{ ...providers[0], balance: undefined }, ...providers.slice(1)]
+    const retained = resolveCompanionQuota({ magpieProviders: withoutBalance, now: reset })
+    expect(retained.selection.codex).toMatchObject({ kind: 'percent', percent: 42.5, stale: true, partial: true })
+    expect(retained.resets[0]).toMatchObject({ summary: '待刷新', stale: true, partial: true })
   })
 
   it('uses the promax balance before a last-marked balance after every weekly window is exhausted', () => {
@@ -291,7 +336,7 @@ describe('remote magpie quota', () => {
     expect(grokGrid.cells).toEqual([expect.objectContaining({ key: 'token', text: '1.2W' })])
     expect(buildMagpieQuotaExpandCards(grokOnly).map((card) => [card.key, card.valueText])).toEqual([
       ['magpie-codex-weekly', '1.2W'],
-      ['magpie-grok-weekly', '0']
+      ['magpie-grok-weekly', '0%']
     ])
 
     const cursorRows = [
@@ -311,7 +356,7 @@ describe('remote magpie quota', () => {
       }
     ]
     expect(resolveCompactQuotaGridPresentation(cursorRows, enabled).cells).toEqual([
-      expect.objectContaining({ key: 'cursor-other', text: '12' })
+      expect.objectContaining({ key: 'cursor-other', percent: 12.4, text: '12.4%' })
     ])
   })
 
@@ -339,6 +384,17 @@ function remoteLimitCard(
 }
 
 describe('magpie remote key limits', () => {
+  beforeEach(() => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-11-10T00:00:00Z'))
+    return () => clock.mockRestore()
+  })
+
+  it('keeps the original percentage but marks it stale exactly at reset', () => {
+    const card = remoteLimitCard()
+    vi.mocked(Date.now).mockReturnValue(Date.parse('2026-11-11T00:00:00Z'))
+    expect(resolveMagpieRemoteLimit([card], enabled)).toMatchObject({ remainingPercent: 67.49, stale: true })
+  })
+
   it('keeps the explicit unrounded remaining value ahead of the amount calculation', () => {
     expect(resolveMagpieRemoteLimit([remoteLimitCard()], enabled)).toEqual({
       remainingPercent: 67.49,
@@ -625,9 +681,11 @@ describe('magpie agent quota availability', () => {
     expect(hasMagpieAgentQuota(providers)).toBe(true)
   })
 
-  it('recognizes positive Codex weekly quota despite having no Codex percentage cell', () => {
+  it('recognizes positive Codex weekly quota in the shared top-left slot', () => {
     const providers = [{ provider: 'codex', windows: [{ name: '7 days', remaining: 80 }] }]
-    expect(resolveCompactQuotaGridPresentation(providers, enabled).cells).toEqual([])
+    expect(resolveCompactQuotaGridPresentation(providers, enabled).cells).toEqual([
+      expect.objectContaining({ key: 'token', kind: 'percent', text: '80%', percent: 80 })
+    ])
     expect(hasMagpieAgentQuota(providers)).toBe(true)
   })
 
@@ -649,12 +707,21 @@ describe('magpie agent quota availability', () => {
   )
 
   it.each([
+    { provider: 'cursor', windows: [{ name: 'Total', remaining: 100 }] },
+    { provider: 'remote-magpie/cursor', windows: [{ name: 'Grok Bot', remaining: 100 }, { name: 'Free usage', remaining: 100 }] }
+  ])('counts additional Cursor windows before hiding them from the grid: %j', (provider) => {
+    expect(hasMagpieAgentQuota([provider])).toBe(true)
+    expect(resolveCompactQuotaGridPresentation([provider], enabled).cells).toEqual([])
+    expect(buildMagpieQuotaExpandCards([provider])).toEqual([])
+  })
+
+  it.each([
     { provider: 'codex', windows: [{ name: '30 days', remaining: 100 }] },
     { provider: 'remote-magpie/codex', windows: [{ name: '5 hours', remaining: 100 }] },
     { provider: 'grok', windows: [{ name: '1 day', remaining: 100 }] },
     { provider: 'remote-magpie/grok', balance: '12000 credits', windows: [] },
-    { provider: 'cursor', windows: [{ name: 'Total', remaining: 100 }] },
-    { provider: 'remote-magpie/cursor', windows: [{ name: 'Grok Bot', remaining: 100 }, { name: 'Free usage', remaining: 100 }] },
+    { provider: 'cursor', windows: [{ name: 'Total', remaining: 100, unlimited: true }] },
+    { provider: 'remote-magpie/cursor', windows: [{ name: 'Grok Bot', remaining: 100, text: true }] },
     { provider: 'remote-magpie/deepseek', balance: '12000 credits', windows: [{ name: '7 days', remaining: 100 }] },
     { provider: 'codex', balance: 'unavailable', windows: [] },
     remoteLimitCard()

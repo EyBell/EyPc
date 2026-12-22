@@ -1473,7 +1473,14 @@ it('scores distinct native transitions at publication in both connection modes',
     return {
       transition,
       event: { ...event, package: { ...event.package, packageRevision: ordinal + 1, capturedAt: publishedAt + 600 },
-        inventory: { latest: { segment: 'targeted', members: [member], observedAt: member.statusReceivedAt } } }
+        inventory: {
+          latest: { segment: 'targeted', members: [member], observedAt: member.statusReceivedAt },
+          hotUpdateEvidence: {
+            segment: 'targeted', reason: connectionMode === 'normal' ? 'stream-evidence' : 'rollout-observation',
+            emittedAt: member.statusReceivedAt,
+            members: [{ ...member, connectionSince: origin, nativeEventAt: expectAt, admission: 'admitted', packageRevision: ordinal + 1 }]
+          }
+        } }
     }
   })
   const baseline = transitionSnapshot(1, hostA, origin, [])
@@ -1513,7 +1520,16 @@ it('uses a targeted read for latency only when its admitted Turn reached the mat
   }
   const missing = await score('admitted')
   expect(missing.body.items[0]).toMatchObject({ status: 'pending', reason: 'evidence-unverified' })
-  const verified = await score('admitted', 7)
+  // An admitted read binds the package. The source event must still be independently identified.
+  const readOnly = await score('admitted', 7)
+  expect(readOnly.body.items[0]).toMatchObject({ status: 'pending', reason: 'native-event-unverified' })
+  const verified = await checkTransitions(manifest, [baseline, {
+    ...snapshot, inventory: {
+      latest: { segment: 'targeted', observedAt: expectAt + 200, members: [{ ...member, admission: 'admitted', packageRevision: 7 }] },
+      hotUpdateEvidence: { segment: 'targeted', reason: 'rollout-evidence', emittedAt: expectAt + 100,
+        members: [{ ...member, nativeEventAt: expectAt, connectionSince: origin }] }
+    }
+  }])
   expect(verified.body.items[0]).toMatchObject({ status: 'timely', latencyMs: 250 })
 
   const scoreRollout = (admission: string, packageRevision: number) => checkTransitions(manifest, [baseline, snapshot, {
@@ -1602,7 +1618,9 @@ it('accepts direct hot mode evidence and ignores a reconnect that starts later',
   readback.inventory = { latest: { segment: 'targeted', packageRevision: 7, observedAt: publishedAt, members: [{
     memberRef, turnRef, taskRef: refOf(1), connectionMode: 'normal', connectionSince: expectAt
   }] } }
-  expect((await run([readback])).body.items[0]).toMatchObject({ status: 'timely', reason: 'ok' })
+  expect((await run([readback])).body.items[0]).toMatchObject({ status: 'pending', reason: 'native-event-unverified' })
+  const witnessed = live(4, { segment: 'targeted', reason: 'stream-evidence', emittedAt: publishedAt, members: [member('normal', expectAt)] })
+  expect((await run([witnessed, readback])).body.items[0]).toMatchObject({ status: 'timely', reason: 'ok' })
   const lateRead = transitionSnapshot(6, hostA, publishedAt, [task])
   lateRead.package.packageRevision = 7
   lateRead.inventory = { latest: { segment: 'targeted', packageRevision: 7, observedAt: publishedAt, members: [{
@@ -1628,7 +1646,11 @@ it('treats an unchanged hot target as propagation delay and still flags a real c
   const baseline = transitionSnapshot(1, hostA, origin, [oldTask])
   const propagated = transitionSnapshot(2, hostA, expectAt + 400, [oldTask, other])
   const correct = transitionSnapshot(3, hostA, expectAt + 800, [readyTask, other])
-  correct.inventory = { latest: { segment: 'targeted', observedAt: expectAt + 20, members: [readyMember] } }
+  correct.inventory = {
+    latest: { segment: 'targeted', observedAt: expectAt + 20, members: [readyMember] },
+    hotUpdateEvidence: { segment: 'targeted', reason: 'stream-evidence', emittedAt: expectAt + 20,
+      members: [{ ...readyMember, taskRef: refOf(1), nativeEventAt: expectAt, connectionSince: origin }] }
+  }
   const delayed = await checkTransitions(manifest, [baseline, propagated, correct])
   expect(delayed.body.intermediate).toBe(0)
   expect(delayed.body.reason).not.toBe('intermediate-error')

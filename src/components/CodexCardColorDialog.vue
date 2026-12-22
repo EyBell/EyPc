@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { Check, X } from '@lucide/vue'
 import type { CodexColorSettings } from '../domain/codex'
+import { consumeLocalShortcut } from '../runtime/keyboardEvent'
 import {
   codexThemeCssVars,
   contrastRatio,
@@ -196,16 +197,8 @@ function selectColorCard(id: ColorGroupId, hex: string) {
 }
 
 function handleColorCardKeys(id: ColorGroupId, event: KeyboardEvent) {
-  if (event.key === 'Escape') {
-    event.preventDefault()
-    event.stopPropagation()
-    closeColorCards(true)
-    return
-  }
-  if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return
   const options = Array.from(colorCardPopovers[id]?.querySelectorAll<HTMLButtonElement>('[role="option"]') || [])
-  if (!options.length) return
-  event.preventDefault()
+  if (!options.length || !consumeLocalShortcut(event, 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End')) return
   const current = Math.max(0, options.indexOf(document.activeElement as HTMLButtonElement))
   const columns = 4
   let next = current
@@ -257,6 +250,8 @@ function continueBoardPick(id: ColorGroupId, event: PointerEvent) {
 }
 
 function moveBoard(id: ColorGroupId, event: KeyboardEvent) {
+  if (!consumeLocalShortcut(event, 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End',
+    'Shift+ArrowLeft', 'Shift+ArrowRight', 'Shift+ArrowUp', 'Shift+ArrowDown')) return
   const draft = groupById(id).draft
   const step = event.shiftKey ? 5 : 1
   const next = { ...draft.hsl }
@@ -267,7 +262,6 @@ function moveBoard(id: ColorGroupId, event: KeyboardEvent) {
   else if (event.key === 'Home') next.s = 0
   else if (event.key === 'End') next.s = 100
   else return
-  event.preventDefault()
   applyHsl(id, next)
 }
 
@@ -339,12 +333,11 @@ function trapFocus(event: KeyboardEvent) {
   const focusable = Array.from(dialog.value?.querySelectorAll<HTMLElement>(
     'button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])'
   ) || []).filter((element) => element.isConnected && !element.hasAttribute('hidden'))
-  if (!focusable.length) return
+  if (!focusable.length || !consumeLocalShortcut(event, 'Tab', 'Shift+Tab')) return
   const current = focusable.indexOf(document.activeElement as HTMLElement)
   const next = event.shiftKey
     ? (current <= 0 ? focusable.length - 1 : current - 1)
     : (current < 0 || current === focusable.length - 1 ? 0 : current + 1)
-  event.preventDefault()
   focusable[next].focus({ preventScroll: true })
 }
 
@@ -377,7 +370,7 @@ onBeforeUnmount(() => {
       aria-labelledby="codex-card-color-title"
       aria-describedby="codex-card-color-intro codex-card-color-status"
       @keydown.tab="trapFocus"
-      @keydown.escape.prevent.stop="handleDialogEscape"
+      @keydown.escape="consumeLocalShortcut($event, 'Escape') && handleDialogEscape()"
     >
       <header class="codex-card-color-header">
         <div>

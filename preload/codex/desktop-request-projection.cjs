@@ -542,18 +542,25 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
 
   function codexDesktopRolloutQuestionEvidence(threadId, edges, currentTurnRef, previous = []) {
     if (!threadId || !Array.isArray(edges)) return []
-    const edgeKey = edge => JSON.stringify([edge.turnId, edge.callId, edge.slot, edge.state])
+    const edgeKey = edge => JSON.stringify([edge.turnId, edge.callId, edge.blocking === true, edge.slot, edge.state])
     const prior = new Set(previous.map(edgeKey))
     const evidence = []
     for (const edge of edges) {
       if (prior.has(edgeKey(edge))) continue
       const { turnId, callId, slot, state } = edge
-      if (!Number.isSafeInteger(slot) || slot < 0 || !['opened', 'resolved', 'cancelled'].includes(state)) continue
+      const blocking = edge.blocking === true
+      if ((!blocking && (!Number.isSafeInteger(slot) || slot < 0)) || !['opened', 'resolved', 'cancelled'].includes(state)) continue
       const turnRef = codexDesktopRequestCorrelation({ id: turnId })
       const itemRef = codexDesktopRequestCorrelation({ id: callId })
       if (!turnRef || !itemRef || currentTurnRef && currentTurnRef !== turnRef) continue
+      if (blocking) {
+        evidence.push({ turnRef, requestRef: anonymousInteractionRef('codex-side-input', threadId, turnRef, itemRef),
+          requestEdge: state, blocking: true })
+        continue
+      }
       const correlation = codexDesktopRequestCorrelation({ id: `async:${itemRef}:${slot}` })
-      evidence.push({ turnRef, requestRef: asyncQuestionInstanceRef(threadId, turnRef, correlation), requestEdge: state })
+      evidence.push({ turnRef, requestRef: asyncQuestionInstanceRef(threadId, turnRef, correlation), requestEdge: state,
+        ...(state === 'opened' && edge.executionContinued === true ? { executionContinued: true } : {}) })
     }
     return evidence
   }
@@ -577,7 +584,24 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
     return evidence
   }
 
-  function codexDesktopQuestionEvidence(threadId, shadow, input, turnRef) {
+  function codexDesktopSideQuestionEdges(context, shadow, input) {
+    const { side, parentThreadId, turnFields } = context || {}
+    const turn = side?.latestTurn
+    if (!parentThreadId || side?.parentThreadId !== parentThreadId || !side.verifiedAttachedParent
+      || side.verifiedAttachedParent !== side.nativeAttachedParent || !turn?.id || turn.id !== input?.turnId
+      || !turn.startedAt || !Array.isArray(input.blockingQuestionEdges)) return []
+    const runtime = input.runtime
+    const live = !turn.interruptedAt && !turn.completedAt && (!shadow?.ownerClientId || shadow.ownerDisconnectedAt)
+      && !['completed', 'failed'].includes(turnFields?.lastTurnStatus)
+      && !(turnFields?.lastTurnStatus === 'interrupted' && turnFields.terminalAt)
+      && (turn.status === 'inProgress' || turn.status === 'interrupted' && side.status === 'notLoaded'
+        && runtime?.phase === 'active' && runtime.turnId === turn.id && !runtime.turnOrderUnclear)
+      && !(runtime?.turnId === turn.id && ['completed', 'interrupted', 'failed'].includes(runtime.phase))
+    return input.blockingQuestionEdges.filter(edge => edge.turnId === turn.id && edge.at >= turn.startedAt
+      && edge.blocking === true && (edge.state !== 'opened' || live))
+  }
+
+  function codexDesktopQuestionEvidence(threadId, shadow, input, turnRef, context) {
     const desktopScoped = shadow?.requestScope?.turnRef === turnRef && !shadow.ownerDisconnectedAt
     const rolloutScoped = codexDesktopRequestCorrelation({ id: input?.turnId }) === turnRef
     const desktopCoverage = desktopScoped ? shadow.asyncQuestionCoverage : undefined
@@ -589,10 +613,17 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
       || desktopCoverage === 'partial' || desktopCoverage !== 'complete' && (
       rolloutCovered === false || desktopCoverage === 'unverified' && rolloutCovered !== true)
     const rolloutQuestionEdges = rolloutScoped ? codexDesktopRolloutQuestionEvidence(threadId, input?.asyncQuestionEdges, turnRef) : []
+    if (rolloutScoped && context) rolloutQuestionEdges.push(...codexDesktopRolloutQuestionEvidence(
+      threadId, codexDesktopSideQuestionEdges(context, shadow, input), turnRef))
+    const fields = context?.turnFields
+    const clearBlockingQuestions = fields && (['completed', 'failed'].includes(fields.lastTurnStatus)
+      || fields.lastTurnStatus === 'interrupted' && fields.terminalAt > 0
+      || desktopScoped && shadow.requestSetComplete === true && !!shadow.ownerClientId)
     const desktopQuestionAnswers = desktopScoped ? codexDesktopAsyncQuestionAnswers(threadId, shadow) : []
     return {
       ...(revision ? { requestCoverageIncomplete: incomplete, requestCoverageRevision: revision } : {}),
       ...(rolloutQuestionEdges.length ? { rolloutQuestionEdges } : {}),
+      ...(clearBlockingQuestions ? { clearBlockingQuestions: true } : {}),
       ...(desktopQuestionAnswers.length ? { desktopQuestionAnswers } : {})
     }
   }
@@ -608,6 +639,13 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
     if (previous && previous.turnRef !== turnRef) answers.set(requestRef, { turnRef: previous.turnRef, conflict: true })
     else if (!previous) answers.set(requestRef, { turnRef, conflict: false,
       state: answer.state === 'cancelled' ? 'cancelled' : 'resolved' })
+  }
+
+  // Distinguish a non-blocking Question from synchronous input all the way
+  // to the kernel. Bind it to the same anonymous member/Turn as the activity.
+  function asyncExecution(taskKey, turnRef, continued) {
+    const asyncTurnKey = turnRef && dependencies.causalKey?.('codex', taskKey, turnRef)
+    return asyncTurnKey ? { asyncTurnKey, ...(continued === true ? { executionContinued: true } : {}) } : {}
   }
 
   function projectRolloutQuestions(member, value, requestSet, interactions) {
@@ -633,21 +671,36 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
     if (order === 'newer' || order === 'same') {
       for (const edge of edges) {
         const previous = entries.get(edge.requestRef)
-        if (edge.turnRef !== value.turnRef || previous && (previous.state !== 'opened' || edge.requestEdge === 'opened')) continue
+        if (edge.turnRef !== value.turnRef || previous && previous.state !== 'opened') continue
+        if (previous && edge.requestEdge === 'opened') {
+          if (!edge.blocking && edge.executionContinued && previous.asyncTurnKey && !previous.executionContinued
+            && rolloutTurns.get(edge.requestRef) === edge.turnRef) {
+            entries.set(edge.requestRef, { ...previous, executionContinued: true })
+          }
+          continue
+        }
         const knownTurn = rolloutTurns.get(edge.requestRef)
         if (knownTurn && knownTurn !== edge.turnRef) {
           answers.set(edge.requestRef, { turnRef: knownTurn, conflict: true })
           continue
         }
         if (edge.turnRef) rolloutTurns.set(edge.requestRef, edge.turnRef)
+        if (edge.blocking) (member.blockingQuestions ||= new Set()).add(edge.requestRef)
         entries.set(edge.requestRef, {
           revision: COMPANION_V7_REVISIONS.interaction, provider: 'codex',
           taskKey: value.taskKey, branchRef: value.branchRef, interactionRef: edge.requestRef,
           kind: 'user-input', state: edge.requestEdge, sequence: nextLiveEvidenceSequence(), turnEpoch: value.turnEpoch,
+          ...(!edge.blocking && edge.requestEdge === 'opened'
+            ? asyncExecution(value.taskKey, edge.turnRef, edge.executionContinued) : {}),
           authority: 'provider-snapshot', exact: true
         })
       }
       for (const [key, entry] of entries) {
+        if (value.clearBlockingQuestions && member.blockingQuestions?.has(key)
+          && rolloutTurns.get(key) === value.turnRef && entry.state === 'opened') {
+          entries.set(key, { ...entry, state: 'cancelled', sequence: nextLiveEvidenceSequence() })
+          continue
+        }
         const answer = answers.get(key)
         const rolloutTurn = rolloutTurns.get(key)
         if (!answer || answer.conflict || entry.state !== 'opened' || !rolloutTurn) continue
@@ -671,12 +724,17 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
       }
       const revision = requestSet?.requestSetRevision || Math.max(member.nativeRevision, entry.sequence)
       if (!native) interactions.push({ ...entry, requestSetRevision: revision })
-      else if (entry.state !== 'opened') interactions[index] = { ...entry,
+      else if (entry.state === 'opened' && entry.executionContinued && entry.asyncTurnKey === native.asyncTurnKey) {
+        interactions[index] = { ...native, executionContinued: true }
+      } else if (entry.state !== 'opened') interactions[index] = { ...entry,
         sequence: Math.max(entry.sequence, native.sequence), requestSetRevision: revision }
     }
     for (const [key, entry] of entries) {
       if (entries.size <= 256) break
-      if (entry.state !== 'opened') entries.delete(key)
+      if (entry.state !== 'opened') {
+        entries.delete(key)
+        member.blockingQuestions?.delete(key)
+      }
     }
   }
 
@@ -1544,7 +1602,9 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
         if (!terminal) {
           const flag = codexDesktopRequestFlag(request)
           if (!flag || !waitingEvidenceVisible(shadow.waitingState, flag, request.observedSequence)) continue
-          visibleRequestFlags.add(flag)
+          // An asynchronous prompt cannot account for a separate blocking
+          // waitingOnUserInput signal reported by the native runtime.
+          if (request.asyncQuestion !== true) visibleRequestFlags.add(flag)
         }
         const sequence = terminal
           ? Number(request.resolutionSequence) || Number(request.observedSequence) || 0
@@ -1558,6 +1618,8 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
           interactionRef,
           kind,
           state: terminal ? request.interactionState : 'opened',
+          ...(!terminal && request.asyncQuestion === true && kind === 'user-input' && request.identityExact === true
+            ? asyncExecution(taskKey, request.nativeTurnRef, request.executionContinued) : {}),
           sequence,
           turnEpoch: Number(request.turnEpoch) || turnEpoch,
           requestSetRevision,
@@ -1626,6 +1688,7 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
     codexDesktopClearOwnerRefreshes,
     codexDesktopProjectFallbackInteractions,
     codexDesktopRolloutQuestionEvidence,
+    codexDesktopSideQuestionEdges,
     codexDesktopAsyncQuestionAnswers,
     codexDesktopQuestionEvidence,
     codexDesktopClearFallbackInteractions,

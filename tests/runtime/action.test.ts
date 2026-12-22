@@ -1559,7 +1559,7 @@ describe('app runtime', () => {
     expect(runtime.snapshot().state.codex.settings.floatEnabled).toBe(true)
     expect(activate).toHaveBeenCalledWith({ command: 'new-thread' })
     expect(runtime.handleShortcut('Ctrl+T', { textInputFocused: true, activeInputRole: 'codex-composer' })).toMatchObject({
-      consumed: true,
+      consumed: false,
       blockedBy: 'codex-composer'
     })
 
@@ -4342,15 +4342,15 @@ describe('app runtime', () => {
     expect(getShowCount()).toBe(1)
     expect(runtime.snapshot().favoriteSlotManagerOpen).toBe(true)
     runtime.updateKeybinding({ commandId: 'favorites.slot.manager.close', shortcutIds: ['Alt+Escape'] })
-    expect(runtime.handleShortcut('Escape', false)).toMatchObject({ consumed: true, blockedBy: 'favorites-slot-manager' })
+    expect(runtime.handleShortcut('Escape', false)).toMatchObject({ consumed: false, blockedBy: 'favorites-slot-manager' })
     expect(runtime.snapshot().favoriteSlotManagerOpen).toBe(true)
     expect(runtime.handleShortcut('Alt+Escape', false)).toBe('favorites.slot.manager.close')
     expect(runtime.snapshot().favoriteSlotManagerOpen).toBe(false)
 
     runtime.dispatch('favorites.slot.manager.open', { favoriteId: 'script' })
     runtime.updateKeybinding({ commandId: 'favorites.slot.manager.close', enabled: false })
-    expect(runtime.handleShortcut('Alt+Escape', false)).toMatchObject({ consumed: true, blockedBy: 'favorites-slot-manager' })
-    expect(runtime.handleShortcut('Ctrl+N', false)).toMatchObject({ consumed: true, blockedBy: 'favorites-slot-manager' })
+    expect(runtime.handleShortcut('Alt+Escape', false)).toMatchObject({ consumed: false, blockedBy: 'favorites-slot-manager' })
+    expect(runtime.handleShortcut('Ctrl+N', false)).toMatchObject({ consumed: false, blockedBy: 'favorites-slot-manager' })
     expect(runtime.snapshot().favoriteSlotManagerOpen).toBe(true)
     expect(runtime.snapshot().favoriteDraft).toBeNull()
     runtime.dispatch('favorites.slot.manager.close')
@@ -4447,8 +4447,8 @@ describe('app runtime', () => {
       consumed: true,
       blockedBy: 'favorites-run-prompt'
     })
-    expect(runtime.handleShortcut('Ctrl+N', false)).toMatchObject({ consumed: true, blockedBy: 'favorites-run-prompt' })
-    expect(runtime.handleShortcut('F2', { textInputFocused: true, activeInputRole: 'other' })).toMatchObject({ consumed: true, blockedBy: 'favorites-run-prompt' })
+    expect(runtime.handleShortcut('Ctrl+N', false)).toMatchObject({ consumed: false, blockedBy: 'favorites-run-prompt' })
+    expect(runtime.handleShortcut('F2', { textInputFocused: true, activeInputRole: 'other' })).toMatchObject({ consumed: false, blockedBy: 'favorites-run-prompt' })
     expect(runtime.handleShortcut('Delete', { textInputFocused: true, activeInputRole: 'other' })).toMatchObject({ consumed: false, blockedBy: 'favorites-run-prompt' })
     expect(runtime.snapshot().favoriteDraft).toBeNull()
     expect(runRequests).toHaveLength(0)
@@ -4468,7 +4468,7 @@ describe('app runtime', () => {
     expect(runtime.snapshot().favoriteRunPrompt?.fields.find((field) => field.name === '标签')?.value).toBe('v1 空格')
     runtime.updateKeybinding({ commandId: 'favorites.run.prompt.cancel', shortcutIds: ['Alt+Escape'] })
     expect(runtime.handleShortcut('Escape', { textInputFocused: true, activeInputRole: 'other' })).toMatchObject({
-      consumed: true,
+      consumed: false,
       blockedBy: 'favorites-run-prompt'
     })
     expect(runtime.snapshot().favoriteRunPrompt).not.toBeNull()

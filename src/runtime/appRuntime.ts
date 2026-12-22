@@ -9420,7 +9420,9 @@ export function createAppRuntime(initialState: AppState, options: AppRuntimeOpti
     })
     return result.handled
       ? binding.actionId
-      : blockedShortcutResult(true, resolution.blockedBy)
+      // A form may reject invalid values after handling Submit. A failed
+      // action guard, in contrast, never entered the handler.
+      : blockedShortcutResult(result.actionId === binding.actionId, resolution.blockedBy)
   }
 
   /**
@@ -9438,7 +9440,8 @@ export function createAppRuntime(initialState: AppState, options: AppRuntimeOpti
     }
     if (actionId.startsWith('tab.select.')) {
       const tab = actionId.replace('tab.select.', '') as AppTabId
-      if (['ports', 'mqtt', 'favorites', 'windows', 'codex', 'settings'].includes(tab) && isTabEnabled(tab)) setTab(tab)
+      if (!['ports', 'mqtt', 'favorites', 'windows', 'codex', 'settings'].includes(tab) || !isTabEnabled(tab)) return null
+      setTab(tab)
       return actionId
     }
     if (actionId === 'list.up' || actionId === 'windows.list.up') {

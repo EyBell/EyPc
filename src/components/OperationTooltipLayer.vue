@@ -326,9 +326,9 @@ function onWindowBlur() {
   hideTooltip()
 }
 
-function onKeydown(event: KeyboardEvent) {
+function onKeydown(shortcut: string) {
   pointerFocus = false
-  if (event.key === 'Escape' || event.key === 'Enter' || event.key === ' ') hideTooltip()
+  if (shortcut === 'Escape' || shortcut === 'Enter' || shortcut === 'Space') hideTooltip()
 }
 
 function showManual(target: Element | null, text: string, options: {
@@ -433,7 +433,6 @@ onMounted(() => {
     document.addEventListener('pointerleave', onPointerLeave)
     document.addEventListener('focusin', onFocusIn)
     document.addEventListener('focusout', onFocusOut)
-    window.addEventListener('keydown', onKeydown, true)
   }
   window.addEventListener('resize', onViewportChange)
   window.addEventListener('scroll', onViewportChange, true)
@@ -453,7 +452,6 @@ onUnmounted(() => {
   document.removeEventListener('pointerleave', onPointerLeave)
   document.removeEventListener('focusin', onFocusIn)
   document.removeEventListener('focusout', onFocusOut)
-  window.removeEventListener('keydown', onKeydown, true)
   window.removeEventListener('resize', onViewportChange)
   window.removeEventListener('scroll', onViewportChange, true)
   window.removeEventListener('blur', onWindowBlur)

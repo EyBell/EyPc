@@ -1,6 +1,11 @@
+// @vitest-environment happy-dom
+import { mount } from '@vue/test-utils'
+import { createInitialState } from '../../src/domain/state'
+import SettingsPage from '../../src/pages/SettingsPage.vue'
+import OperationTooltipLayer from '../../src/components/OperationTooltipLayer.vue'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 describe('settings layout', () => {
   it('uses scoped settings sub tabs and passes app settings for maintenance display', () => {
@@ -15,7 +20,7 @@ describe('settings layout', () => {
     expect(settingsPage).toContain("emit('dispatch', 'tool.preview.hover.update'")
   })
 
-  it('keeps shortcuts in a single-column compact worktable without the old right inspector', () => {
+  it('keeps shortcuts in a single-column compact worktable without the old right inspector', async () => {
     const settingsPage = readFileSync(resolve(process.cwd(), 'src/pages/SettingsPage.vue'), 'utf8')
     const css = readFileSync(resolve(process.cwd(), 'src/styles/app.css'), 'utf8')
 
@@ -27,12 +32,13 @@ describe('settings layout', () => {
     expect(settingsPage).toContain('scopeDisplay(row)')
     expect(settingsPage).toContain('stateDisplay(row)')
     expect(settingsPage).toContain('{{ row.commandId }}')
-    expect(settingsPage).toContain('shortcut-command-tooltip')
+    expect(settingsPage).not.toContain('shortcut-command-tooltip')
     expect(settingsPage).toContain('shortcutCommandTooltipTitle(row)')
     expect(settingsPage).toContain('settings-shortcut-search-wrap')
     expect(settingsPage).toContain('settings-search-shortcut-hint')
     expect(settingsPage).toContain('shortcutModifierHinting')
-    expect(settingsPage).toContain('@mousemove="updateCommandTooltipPosition"')
+    expect(settingsPage).not.toContain('updateCommandTooltipPosition')
+    expect(settingsPage.match(/:data-operation-tooltip="shortcutCommandTooltipTitle\(row\)"/g)).toHaveLength(2)
     expect(settingsPage).toContain('commandTooltipLines(row).slice(1)')
     expect(settingsPage).not.toContain('`group: ${row.group}`')
     expect(settingsPage).not.toContain("title=\"录制快捷键\"")
@@ -46,23 +52,75 @@ describe('settings layout', () => {
     expect(css).toMatch(/\.shortcut-settings-layout \{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/s)
     expect(css).toMatch(/\.shortcut-compact-row \{[^}]*grid-template-columns:/s)
     expect(css).toContain('.command-tooltip-trigger')
-    expect(css).toContain('.shortcut-command-tooltip')
-    expect(css).toContain('.command-cell:hover .shortcut-command-tooltip')
+    expect(css).not.toContain('.shortcut-command-tooltip')
     expect(css).toMatch(/\.command-cell \{[^}]*align-self:\s*stretch;/s)
     expect(css).toContain('.settings-search-shortcut-hint')
     expect(css).toContain('.settings-shortcut-search-wrap.hinting .settings-search-shortcut-hint')
     expect(css).toMatch(/\.settings-search-shortcut-hint \{[^}]*opacity:\s*0;[^}]*visibility:\s*hidden;/s)
-    expect(css).toMatch(/\.shortcut-command-tooltip \{[^}]*position:\s*fixed;[^}]*left:\s*var\(--shortcut-tooltip-x, 0px\);[^}]*top:\s*var\(--shortcut-tooltip-y, 0px\);/s)
-    expect(css).toMatch(/\.shortcut-command-tooltip \{[^}]*transform:\s*translateY\(-100%\);/s)
-    expect(css).toMatch(/\.shortcut-command-tooltip \{[^}]*transition-delay:\s*0ms;/s)
-    expect(css).toMatch(/\.command-cell:hover \.shortcut-command-tooltip \{[^}]*transition-delay:\s*var\(--mouse-tooltip-delay\);/s)
-    expect(css).toContain('width: max-content;')
+    const sharedCss = readFileSync(resolve(process.cwd(), 'src/styles/tooltip.css'), 'utf8')
+    expect(sharedCss).toMatch(/\.operation-tooltip \{[^}]*position: fixed;[^}]*width: max-content;/)
     expect(css).not.toContain('shortcut-command-drawer')
     expect(css).not.toContain('.shortcut-compact-row.selected .shortcut-command-tooltip')
     expect(css).not.toContain('.shortcut-compact-row:focus-within .shortcut-command-tooltip')
     expect(css).toContain('.maintenance-command-table')
     expect(css).toContain('.maintenance-preview-strip')
     expect(css).not.toContain('.shortcut-inspector')
+
+    vi.useFakeTimers()
+    const host = document.createElement('main')
+    host.className = 'app-shell'
+    document.body.appendChild(host)
+    const { settings } = createInitialState(100)
+    const page = mount(SettingsPage, { attachTo: host, props: {
+      settings, overrides: [], shortcutProfiles: settings.shortcutProfiles, featureConfigs: settings.featureConfigs,
+      mqttStorageStatus: { mode: 'browser-localStorage', sqliteAvailable: false, migratedLegacyArchive: false },
+      runtimeDiagnostics: {
+        revision: 'eypc-runtime-diagnostics-v3', status: 'ok', updatedAt: 1, sessionId: 'test', processId: 1,
+        settings: { enabled: true, level: 'info', userConfigured: true, defaultsRevision: 3 }, directory: '', activeFile: '',
+        totals: { events: 0, filtered: 0, debug: 0, info: 0, error: 0, slow: 0, writeFailures: 0 },
+        storage: { fileCount: 0, totalBytes: 0, maxFileBytes: 100, maxTotalBytes: 1000, retentionDays: 14 }, recent: []
+      }
+    } })
+    const layer = mount(OperationTooltipLayer, { attachTo: host })
+    const hit = vi.spyOn(document, 'elementFromPoint')
+    try {
+      for (const maintenance of [false, true]) {
+        if (maintenance) await page.setProps({ initialMaintenanceSection: 'commands' })
+        const command = maintenance ? 'ports.detail.close' : 'codex.float.activate'
+        const label = maintenance ? '关闭端口详情抽屉' : '进入 Codex 卡片'
+        const description = maintenance ? '' : '展开卡片并聚焦会话列表'
+        const cell = page.get(`[data-command-id="${command}"] .command-cell`)
+        const trigger = cell.get('.command-tooltip-trigger')
+        expect(trigger.text()).toBe(command)
+        expect(cell.attributes('data-operation-tooltip')).toBe(label)
+        expect(cell.attributes('data-operation-description')).toBe(description)
+        expect(cell.attributes('aria-label')).toBe(maintenance ? label : `${label}\n${description}`)
+        hit.mockReturnValue(trigger.element)
+        const bounds = vi.spyOn(cell.element, 'getBoundingClientRect')
+          .mockReturnValue(new DOMRect(50, maintenance ? 0 : 100, 100, 20))
+        window.dispatchEvent(new PointerEvent('pointermove', { clientX: 80, clientY: maintenance ? 5 : 110 }))
+        await vi.advanceTimersByTimeAsync(99)
+        expect(document.querySelector('[role="tooltip"]')).toBeNull()
+        await vi.advanceTimersByTimeAsync(1)
+        const tooltip = document.querySelector<HTMLElement>('[role="tooltip"]')!
+        expect(tooltip.querySelector('.operation-tooltip-label')?.textContent).toBe(label)
+        expect(tooltip.querySelector('.operation-tooltip-detail')?.textContent || '').toBe(description)
+        expect(tooltip.classList.contains(maintenance ? 'operation-tooltip--below' : 'operation-tooltip--above')).toBe(true)
+        expect(tooltip.style.top).toBe(maintenance ? '27px' : '93px')
+        expect(cell.attributes('aria-describedby')).toBe(tooltip.id)
+        document.dispatchEvent(new PointerEvent('pointerleave'))
+        await layer.vm.$nextTick()
+        expect(document.querySelector('[role="tooltip"]')).toBeNull()
+        expect(cell.attributes('aria-describedby')).toBeUndefined()
+        bounds.mockRestore()
+      }
+    } finally {
+      hit.mockRestore()
+      layer.unmount()
+      page.unmount()
+      host.remove()
+      vi.useRealTimers()
+    }
   })
 
   it('uses EzClipboard-style shortcut record management with draft save controls', () => {

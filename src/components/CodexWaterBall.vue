@@ -69,6 +69,11 @@ const liquidLevel = computed(() => hasLiquidOverride.value ? props.liquidPercent
 const hasPercentOverride = computed(() => typeof props.percentOverride === 'number' && Number.isFinite(props.percentOverride))
 const displayPercent = computed(() => hasPercentOverride.value ? props.percentOverride as number : props.primary?.bucket.remainingPercent ?? null)
 const centreText = computed(() => displayPercent.value === null ? props.stateLabel : formatCompanionPercent(displayPercent.value))
+
+function pairReading(percent: number) {
+  return formatCompanionPercent(percent).replace(/%$/, '')
+}
+
 // A pair only renders when both halves are real readings; a lone scoped value
 // would be an unlabelled number over an unrelated liquid level.
 const dualReading = computed(() => hasPercentOverride.value
@@ -175,7 +180,7 @@ const style = computed(() => ({
       <template v-else>
         <span v-if="primary?.family === 'spark' && !hasLiquidOverride" class="codex-water-ball__spark" aria-hidden="true">S</span>
         <strong v-if="dualReading" class="codex-water-ball__pair">
-          <span>{{ formatCompanionPercent(dualReading.scoped) }}</span><i aria-hidden="true">/</i><span>{{ formatCompanionPercent(dualReading.primary) }}</span>
+          <span>{{ pairReading(dualReading.scoped) }}</span><i aria-hidden="true">/</i><span>{{ pairReading(dualReading.primary) }}</span>
         </strong>
         <strong v-else>{{ centreText }}</strong>
         <em v-if="hasPercentOverride && percentProviderLabel" class="codex-water-ball__percent-source">{{ percentProviderLabel }}</em>

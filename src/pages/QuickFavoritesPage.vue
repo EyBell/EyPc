@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { consumeLocalShortcut } from '../runtime/keyboardEvent'
 import { nextTick, watch } from 'vue'
 import { AlertTriangle, Copy, File, Files, Folder, LocateFixed, MoreHorizontal, Play, SquareArrowOutUpRight, X } from '@lucide/vue'
 import SearchSuggestBox from '../components/SearchSuggestBox.vue'
@@ -92,14 +93,12 @@ function trapPanelFocus(event: KeyboardEvent) {
   const focusable = panel
     ? Array.from(panel.querySelectorAll<HTMLElement>('button:not([disabled]), [tabindex]:not([tabindex="-1"])'))
     : []
-  if (!focusable.length) return
-  event.stopPropagation()
+  if (!focusable.length || !consumeLocalShortcut(event, 'Tab', 'Shift+Tab')) return
   const current = document.activeElement as HTMLElement | null
   const index = focusable.indexOf(current || focusable[0])
   const next = event.shiftKey
     ? (index <= 0 ? focusable.length - 1 : index - 1)
     : (index < 0 || index >= focusable.length - 1 ? 0 : index + 1)
-  event.preventDefault()
   focusable[next]?.focus()
 }
 

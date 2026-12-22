@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 694" width="1180" height="694" role="img" aria-labelledby="title desc">
+  <title id="title">EyPc 任务同步增补方案的批次依赖</title>
+  <desc id="desc">先核实加载版本。补齐计时和窗口证据后，分别验收同步速度、角标与展开、主子状态。历史、Orca、原生接入核查可从同一版本基线并行起步。最后按同版结果联合验收。</desc>
+  <rect width="1180" height="694" fill="#f6f9fd" rx="18"/>
+  <g font-family="PingFang SC,Hiragino Sans GB,Heiti SC,Arial,sans-serif">
+    <text x="32" y="48" font-weight="600" font-size="28" fill="#142e4c">EyPc 任务状态同步 · 批次依赖</text>
+    <text x="1148" y="47" text-anchor="end" font-size="16" fill="#47607b">同一轮开始计时  /  后台与可见角标共用 1 秒</text>
+    <path d="M32 72H1148" stroke="#d0deee"/>
+    <rect x="519" y="92" width="385" height="258" rx="16" fill="#e6effc"/>
+    <rect x="519" y="372" width="385" height="258" rx="16" fill="#e1f1ef"/>
+  <path d="M253 355H272V221H294M272 355V501H536" fill="none" stroke="#8094ab" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M495 221H511V138H536M511 221H536M511 221V304H536" fill="none" stroke="#8094ab" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M511 501V418H536M511 501V584H536" fill="none" stroke="#8094ab" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M885 138H920V584H885M885 221H920M885 304H920M885 418H920M885 501H920M920 355H941" fill="none" stroke="#8094ab" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M530 133l9 5-9 5Z" fill="#627a94"/>
+  <path d="M530 216l9 5-9 5Z" fill="#627a94"/>
+  <path d="M530 299l9 5-9 5Z" fill="#627a94"/>
+  <path d="M530 413l9 5-9 5Z" fill="#627a94"/>
+  <path d="M530 496l9 5-9 5Z" fill="#627a94"/>
+  <path d="M530 579l9 5-9 5Z" fill="#627a94"/>
+  <path d="M286 216l9 5-9 5Z" fill="#627a94"/>
+  <path d="M934 350l9 5-9 5Z" fill="#627a94"/>
+  <g transform="translate(28 312)" id="batch-1">
+    <rect width="225" height="86" rx="12" fill="#ffffff" stroke="#c4d2e5" stroke-width="1.5"/>
+    <rect x="14" y="25" width="36" height="36" rx="10" fill="#314761"/>
+    <text x="32" y="49" fill="white" font-size="17" font-weight="700" text-anchor="middle">01</text>
+    <text x="64" y="40" fill="#142e4c" font-size="20" font-weight="600">实载基线</text>
+    <text x="64" y="64" fill="#425b73" font-size="15">版本、宿主与样本</text>
+  </g>
+  <g transform="translate(296 178)" id="batch-2">
+    <rect width="199" height="86" rx="12" fill="#ffffff" stroke="#b8d0e8" stroke-width="1.5"/>
+    <rect x="14" y="25" width="36" height="36" rx="10" fill="#285cab"/>
+    <text x="32" y="49" fill="white" font-size="17" font-weight="700" text-anchor="middle">02</text>
+    <text x="64" y="40" fill="#142e4c" font-size="20" font-weight="600">补齐证据</text>
+    <text x="64" y="64" fill="#425b73" font-size="15">从执行到可见</text>
+  </g>
+  <g transform="translate(539 104)" id="batch-3">
+    <rect width="346" height="68" rx="12" fill="#ffffff" stroke="#b8d0e8" stroke-width="1.5"/>
+    <rect x="14" y="16" width="36" height="36" rx="10" fill="#285cab"/>
+    <text x="32" y="40" fill="white" font-size="17" font-weight="700" text-anchor="middle">03</text>
+    <text x="64" y="31" fill="#142e4c" font-size="20" font-weight="600">新建与续跑</text>
+    <text x="64" y="55" fill="#425b73" font-size="15">定位发现、排队、回读耗时</text>
+  </g>
+  <g transform="translate(539 187)" id="batch-4">
+    <rect width="346" height="68" rx="12" fill="#ffffff" stroke="#b8d0e8" stroke-width="1.5"/>
+    <rect x="14" y="16" width="36" height="36" rx="10" fill="#285cab"/>
+    <text x="32" y="40" fill="white" font-size="17" font-weight="700" text-anchor="middle">04</text>
+    <text x="64" y="31" fill="#142e4c" font-size="20" font-weight="600">折叠与展开</text>
+    <text x="64" y="55" fill="#425b73" font-size="15">核对角标和首帧可见行</text>
+  </g>
+  <g transform="translate(539 270)" id="batch-5">
+    <rect width="346" height="68" rx="12" fill="#ffffff" stroke="#b8d0e8" stroke-width="1.5"/>
+    <rect x="14" y="16" width="36" height="36" rx="10" fill="#285cab"/>
+    <text x="32" y="40" fill="white" font-size="17" font-weight="700" text-anchor="middle">05</text>
+    <text x="64" y="31" fill="#142e4c" font-size="20" font-weight="600">主子任务</text>
+    <text x="64" y="55" fill="#425b73" font-size="15">当前成员、待答与真实终态</text>
+  </g>
+  <g transform="translate(539 384)" id="batch-6">
+    <rect width="346" height="68" rx="12" fill="#e0f3ef" stroke="#91cdc3" stroke-width="1.5"/>
+    <rect x="14" y="16" width="36" height="36" rx="10" fill="#08786c"/>
+    <text x="32" y="40" fill="white" font-size="17" font-weight="700" text-anchor="middle">06</text>
+    <text x="64" y="31" fill="#142e4c" font-size="20" font-weight="600">历史记录</text>
+    <text x="64" y="55" fill="#425b73" font-size="15">两条换父、三条中断</text>
+  </g>
+  <g transform="translate(539 467)" id="batch-7">
+    <rect width="346" height="68" rx="12" fill="#e0f3ef" stroke="#91cdc3" stroke-width="1.5"/>
+    <rect x="14" y="16" width="36" height="36" rx="10" fill="#08786c"/>
+    <text x="32" y="40" fill="white" font-size="17" font-weight="700" text-anchor="middle">07</text>
+    <text x="64" y="31" fill="#142e4c" font-size="20" font-weight="600">Orca 快捷已读</text>
+    <text x="64" y="55" fill="#425b73" font-size="15">精确跳转、同轮清读</text>
+  </g>
+  <g transform="translate(539 550)" id="batch-8">
+    <rect width="346" height="68" rx="12" fill="#e0f3ef" stroke="#91cdc3" stroke-width="1.5"/>
+    <rect x="14" y="16" width="36" height="36" rx="10" fill="#08786c"/>
+    <text x="32" y="40" fill="white" font-size="17" font-weight="700" text-anchor="middle">08</text>
+    <text x="64" y="31" fill="#142e4c" font-size="20" font-weight="600">原生订阅核查</text>
+    <text x="64" y="55" fill="#425b73" font-size="15">同实例入口、事件开闭与断线</text>
+  </g>
+  <g transform="translate(944 312)" id="batch-9">
+    <rect width="209" height="86" rx="12" fill="#ffffff" stroke="#ebce91" stroke-width="1.5"/>
+    <rect x="14" y="25" width="36" height="36" rx="10" fill="#986320"/>
+    <text x="32" y="49" fill="white" font-size="17" font-weight="700" text-anchor="middle">09</text>
+    <text x="64" y="40" fill="#142e4c" font-size="20" font-weight="600">联合验收</text>
+    <text x="64" y="64" fill="#425b73" font-size="15">同版检查与防复发</text>
+  </g>
+    <text x="389" y="477" font-size="16" font-weight="600" fill="#12685e" text-anchor="middle">可并行核查</text>
+    <text x="389" y="533" font-size="14" fill="#425b73" text-anchor="middle">展示验收复用第 2 批</text>
+    <text x="32" y="670" font-size="16" fill="#425b73">第 8 批若缺少同实例入口，其余批次可分别验收。整体验收保留原生订阅待核项。</text>
+  </g>
+</svg>

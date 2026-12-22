@@ -52,17 +52,44 @@ describe('operation tooltip layer', () => {
     expect(missing).toEqual([])
   })
 
-  it('keeps one main-app tooltip owner while preserving the Float boundary', () => {
-    const app = readFileSync(resolve(process.cwd(), 'src/App.vue'), 'utf8')
-    const floatApp = readFileSync(resolve(process.cwd(), 'src/FloatApp.vue'), 'utf8')
-    const appCss = readFileSync(resolve(process.cwd(), 'src/styles/app.css'), 'utf8')
-    const floatCss = readFileSync(resolve(process.cwd(), 'src/styles/float.css'), 'utf8')
+  it('mounts one shared tooltip per window and keeps Float under explicit control', async () => {
+    const read = (file: string) => readFileSync(resolve(process.cwd(), 'src', file), 'utf8')
+    for (const name of ['App', 'FloatApp', 'ActionApp']) {
+      expect(read(`${name}.vue`).match(/<OperationTooltipLayer\b/g)).toHaveLength(1)
+    }
+    for (const entry of ['main', 'float-main', 'action-main']) {
+      expect(read(`${entry}.ts`)).toContain("import './styles/tooltip.css'")
+    }
+    expect(read('FloatApp.vue')).toMatch(/<OperationTooltipLayer\b[^>]*:automatic="false"[^>]*scope-selector="\.codex-float-root"/)
+    expect(read('ActionApp.vue')).toContain('scope-selector=".action-runner"')
+    for (const css of ['app', 'float']) expect(read(`styles/${css}.css`)).not.toContain('.codex-tip::after')
+    const css = read('styles/tooltip.css')
+    expect(css).toMatch(/\.operation-tooltip \{[^}]*position: fixed;[^}]*pointer-events: none;/)
+    expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\)[\s\S]*\.operation-tooltip \{[\s\S]*animation: none;/)
+    expect(css).toMatch(/\.operation-tooltip--float,\s*\.operation-tooltip--compact \{[^}]*background: #111827;/)
 
-    expect(app.match(/<OperationTooltipLayer\b/g)).toHaveLength(1)
-    expect(floatApp).not.toContain('OperationTooltipLayer')
-    expect(appCss).toContain('.app-shell .codex-tip.codex-tip::after')
-    expect(appCss).toMatch(/@media \(prefers-reduced-motion: reduce\)[\s\S]*\.operation-tooltip \{[\s\S]*animation: none;/)
-    expect(floatCss).toContain('.codex-tip::after')
+    vi.useFakeTimers()
+    const root = document.createElement('main')
+    root.className = 'codex-float-root'
+    root.innerHTML = '<button title="浮窗动作">继续</button>'
+    document.body.appendChild(root)
+    const button = root.querySelector('button')!
+    const hit = vi.spyOn(document, 'elementFromPoint').mockReturnValue(button)
+    const layer = mount(OperationTooltipLayer, {
+      attachTo: root, props: { automatic: false, scopeSelector: '.codex-float-root' }
+    })
+    try {
+      expect(button.hasAttribute('title')).toBe(false)
+      expect(document.getElementById('operation')?.title).toBe('刷新列表')
+      button.dispatchEvent(new FocusEvent('focusin', { bubbles: true }))
+      window.dispatchEvent(new PointerEvent('pointermove', { clientX: 12, clientY: 10 }))
+      await vi.advanceTimersByTimeAsync(201)
+      expect(document.querySelector('[role="tooltip"]')).toBeNull()
+      expect(button.hasAttribute('aria-describedby')).toBe(false)
+    } finally {
+      hit.mockRestore()
+      layer.unmount()
+    }
   })
 
   it('replaces native titles and exposes one accessible tooltip on focus', async () => {

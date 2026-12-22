@@ -17,12 +17,16 @@ const DETAILS_ARRAY_LIMIT = 40
 const DETAILS_STRING_LIMIT = 4096
 const DEFAULT_MAX_QUEUE_EVENTS = 512
 const DEFAULT_MAX_QUEUE_BYTES = 2 * 1024 * 1024
+const AGGREGATE_EVENT = 'same-state-no-op'
+const AGGREGATE_LIMIT = 100
 
 const PACKAGE_EVIDENCE_EVENTS = new Set([
   'process-start',
   'runtime-identity-handshake',
   'cold-preflight-v7',
   'codex-inventory-scope',
+  'codex-inventory-guard',
+  'codex-inventory-index',
   'codex-inventory-read',
   'provider-cache-publication',
   'host-commit',
@@ -41,7 +45,7 @@ const PRESENTATION_DETAIL_KEYS = new Set([
 ])
 
 function diagnosticWritePriority(event) {
-  if (event.level === 'error' || PACKAGE_EVIDENCE_EVENTS.has(event.event) && event.outcome !== 'no-op'
+  if (event.level === 'error' || event.event === 'resource-usage' || PACKAGE_EVIDENCE_EVENTS.has(event.event) && event.outcome !== 'no-op'
     || event.event.startsWith('codex-open-') && Number.isInteger(event.details?.pair)) return 2
   return event.event === 'float-task-presented'
     || event.event === 'codex-task-sync' && ['cold-rollout', 'package-published'].includes(event.details?.stage) ? 1 : 0
@@ -145,7 +149,9 @@ function createRuntimeDiagnostics(dependencies = {}) {
   const sessionId = `${startedAt.toString(36)}-${processId.toString(36)}-${Math.floor(random() * 0xffffff).toString(36)}`
   const recent = []
   const totals = { events: 0, filtered: 0, debug: 0, info: 0, error: 0, slow: 0, writeFailures: 0 }
-  const writeTiming = { drainCount: 0, syncWrites: 0, drainMs: 0, maxDrainMs: 0 }
+  const writeTiming = { drainCount: 0, syncWrites: 0, drainMs: 0, maxDrainMs: 0, physicalWrites: 0, bytesWritten: 0, discarded: 0, merged: 0 }
+  // EYPC_RESOURCE_LOG=0 keeps one append per event and does not coalesce. Timing counters are read-only.
+  const originalResourceLog = globalThis.process?.env?.EYPC_RESOURCE_LOG === '0'
   let settings = normalizeSettings(dependencies.settings)
   let activePath = ''
   let activeBytes = 0
@@ -247,7 +253,7 @@ function createRuntimeDiagnostics(dependencies = {}) {
     totals.error = 0
     totals.slow = 0
     totals.writeFailures = failedFiles
-    Object.assign(writeTiming, { drainCount: 0, syncWrites: 0, drainMs: 0, maxDrainMs: 0 })
+    Object.assign(writeTiming, { drainCount: 0, syncWrites: 0, drainMs: 0, maxDrainMs: 0, physicalWrites: 0, bytesWritten: 0, discarded: 0, merged: 0 })
     lastEventAt = 0
     return {
       outcome: failedFiles === 0 ? (removedFiles ? 'cleared' : 'empty') : removedFiles ? 'partial' : 'failed',
@@ -266,21 +272,68 @@ function createRuntimeDiagnostics(dependencies = {}) {
     return true
   }
 
-  function writeNow(event, line, bytes) {
+  function writeNow(event, line, bytes, eventCount = 1, mergedCount = 0) {
     if (!activePath || activeBytes + bytes > maxFileBytes) {
-      if (!nextFile()) return false
+      if (!nextFile()) {
+        writeTiming.discarded += eventCount
+        return false
+      }
     }
     try {
       fs.appendFileSync(activePath, line, { encoding: 'utf8', mode: 0o600 })
       activeBytes += bytes
       storage.totalBytes += bytes
       storage.fileCount = Math.max(1, storage.fileCount)
+      writeTiming.physicalWrites += 1
+      writeTiming.bytesWritten += bytes
+      writeTiming.merged += mergedCount
       if (activeBytes === bytes || storage.totalBytes > maxTotalBytes || now() - lastCleanupAt >= CLEANUP_INTERVAL_MS) cleanup()
       return true
     } catch {
       totals.writeFailures += 1
+      writeTiming.discarded += eventCount
       return false
     }
+  }
+
+  function writeQueued(queue) {
+    let ok = true
+    let parts = []
+    let bytes = 0
+    let events = 0
+    let merged = 0
+    const commit = () => {
+      if (!bytes) return
+      const payload = parts.join('')
+      const size = bytes
+      const count = events
+      const mergedCount = merged
+      parts = []
+      bytes = 0
+      events = 0
+      merged = 0
+      if (!writeNow(null, payload, size, count, mergedCount)) ok = false
+    }
+    for (const item of queue) {
+      const count = item.represented || 1
+      const extra = count > 1 ? count : 0
+      const remaining = activePath ? maxFileBytes - activeBytes : maxFileBytes
+      // Isolate startup/version evidence from a later failed append, and
+      // bound the amount any one synchronous append can monopolize.
+      if (bytes && (bytes + item.bytes > Math.min(remaining, 128 * 1024) || item.event.event === 'process-start')) commit()
+      const room = activePath ? maxFileBytes - activeBytes : maxFileBytes
+      if (item.bytes > room) {
+        if (!writeNow(item.event, item.line, item.bytes, count, extra)) ok = false
+        continue
+      }
+      parts.push(item.line)
+      bytes += item.bytes
+      events += count
+      merged += extra
+      if (item.event.event === 'process-start') commit()
+    }
+    commit()
+    return ok
   }
 
   function drainWrites() {
@@ -293,11 +346,15 @@ function createRuntimeDiagnostics(dependencies = {}) {
     const started = performance.now()
     const freezeSpan = freezeTrace.begin('main.drain-writes', { count: queue.length, bytes })
     try {
-      let ok = true
-      for (const item of queue) {
-        if (!writeNow(item.event, item.line, item.bytes)) ok = false
+      if (originalResourceLog) {
+        let ok = true
+        for (const item of queue) {
+          const count = item.represented || 1
+          if (!writeNow(item.event, item.line, item.bytes, count, count > 1 ? count : 0)) ok = false
+        }
+        return ok
       }
-      return ok
+      return writeQueued(queue)
     } finally {
       const elapsed = performance.now() - started
       writeTiming.drainCount += 1
@@ -317,7 +374,62 @@ function createRuntimeDiagnostics(dependencies = {}) {
     else Promise.resolve().then(run)
   }
 
+  function aggregateKey(event) {
+    if (originalResourceLog || event.level !== 'debug' || event.event !== AGGREGATE_EVENT || event.outcome !== 'ignored') return ''
+    if (diagnosticWritePriority(event) !== 0) return ''
+    if (event.taskRef || event.operationId || event.traceId || event.code || event.errorCode || event.details) return ''
+    return `${event.scope}\0${event.cache || ''}`
+  }
+
+  function sameAggregate(origin, latest) {
+    const ignored = new Set(['at', 'iso', 'seq', 'merged'])
+    const keys = new Set([...Object.keys(origin), ...Object.keys(latest)])
+    for (const key of keys) {
+      if (!ignored.has(key) && origin[key] !== latest[key]) return false
+    }
+    return true
+  }
+
+  function aggregatedEvent(origin, latest, represented) {
+    if (represented <= 1) return origin
+    return {
+      ...origin,
+      at: latest.at,
+      iso: latest.iso,
+      seq: latest.seq,
+      ...(Number.isFinite(latest.count) ? { count: latest.count } : {}),
+      ...(Number.isFinite(latest.packageRevision) ? { packageRevision: latest.packageRevision } : {}),
+      ...(typeof latest.cache === 'string' ? { cache: latest.cache } : {}),
+      merged: represented
+    }
+  }
+
+  function noteDiscard(itemOrCount) {
+    const count = typeof itemOrCount === 'number' ? itemOrCount : itemOrCount.represented || 1
+    totals.writeFailures += 1
+    writeTiming.discarded += count
+  }
+
+  function rememberAggregate(item, latest, represented) {
+    const event = aggregatedEvent(item.origin, latest, represented)
+    const line = `${JSON.stringify(event)}\n`
+    const bytes = Buffer.byteLength(line)
+    const nextPending = pendingBytes - item.bytes + bytes
+    if (nextPending > maxQueueBytes) return false
+    pendingBytes = nextPending
+    item.represented = represented
+    item.last = latest
+    item.event = event
+    item.line = line
+    item.bytes = bytes
+    return true
+  }
+
   function enqueueWrite(event) {
+    const key = aggregateKey(event)
+    const tail = pendingWrites[pendingWrites.length - 1]
+    if (key && tail && tail.aggregateKey === key && tail.represented < AGGREGATE_LIMIT && sameAggregate(tail.origin, event)
+      && rememberAggregate(tail, event, tail.represented + 1)) return true
     const line = `${JSON.stringify(event)}\n`
     const bytes = Buffer.byteLength(line)
     const priority = diagnosticWritePriority(event)
@@ -327,12 +439,22 @@ function createRuntimeDiagnostics(dependencies = {}) {
         replace = pendingWrites.findIndex(item => item.priority === 0)
         if (replace < 0 && priority === 2) replace = pendingWrites.findLastIndex(item => item.priority === 1)
       }
-      totals.writeFailures += 1
-      if (replace < 0) return false
+      if (replace < 0) {
+        noteDiscard(1)
+        return false
+      }
+      noteDiscard(pendingWrites[replace])
       pendingBytes -= pendingWrites[replace].bytes
       pendingWrites.splice(replace, 1)
     }
-    pendingWrites.push({ event, line, bytes, priority })
+    const item = { event, line, bytes, priority }
+    if (key) {
+      item.aggregateKey = key
+      item.origin = event
+      item.last = event
+      item.represented = 1
+    }
+    pendingWrites.push(item)
     pendingBytes += bytes
     scheduleDrain()
     return true
@@ -485,6 +607,7 @@ function createRuntimeDiagnostics(dependencies = {}) {
   }
   return { revision: DIAGNOSTICS_REVISION, record, configure, getSettings: () => ({ ...settings }), getWriteTiming: () => ({ ...writeTiming }), snapshot, cleanup, clear, ensureDirectory, flush }
 }
+
 
 module.exports = {
   DIAGNOSTICS_REVISION,

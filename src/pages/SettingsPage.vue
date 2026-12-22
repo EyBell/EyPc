@@ -19,9 +19,9 @@ import {
 } from '../runtime/keybinding/keybindingRuntime'
 import type { KeybindingContext, KeybindingLayerId, ShortcutCommandRow } from '../runtime/keybinding/keybindingRuntime'
 import { createKeybindingIndexV7 } from '../runtime/keybinding/keybindingIndex'
-import { blockHandledShortcutEvent, isEditableTarget } from '../runtime/keyboardEvent'
-import { formatShortcutLabel, formatShortcutList, normalizeShortcutId, shortcutFromEvent as shortcutFromKeyboardEvent } from '../domain/shortcuts'
-import { COMMAND_MODIFIER_LABEL, hasCommandModifier } from '../ui/commandModifier'
+import { blockHandledShortcutEvent, consumeLocalShortcut, isEditableTarget } from '../runtime/keyboardEvent'
+import { formatShortcutLabel, formatShortcutList, isCompleteShortcutId, isComposingKey, normalizeShortcutId, shortcutFromEvent as shortcutFromKeyboardEvent } from '../domain/shortcuts'
+import { COMMAND_MODIFIER_LABEL } from '../ui/commandModifier'
 
 type SettingsTabId = 'shortcuts' | 'maintenance'
 type ShortcutScopeId = 'all' | ShortcutProfileId
@@ -516,25 +516,24 @@ function focusShortcutSearch() {
   })
 }
 
-function isConfirmSaveShortcut(event: KeyboardEvent) {
-  if (!hasCommandModifier(event)) return false
-  return event.key.toLowerCase() === 's' || event.key === 'Enter'
+function isConfirmSaveShortcut(shortcut: string) {
+  return shortcut === 'Ctrl+S' || shortcut === 'Ctrl+Enter'
 }
 
 function handleSettingsKeydown(event: KeyboardEvent) {
-  if (event.defaultPrevented || event.isComposing || recordingRow.value || whenRow.value) return
   const onShortcuts = settingsTabId.value === 'shortcuts'
-  const commandModifier = hasCommandModifier(event)
-  if (onShortcuts && commandModifier) shortcutModifierHinting.value = true
-  if (!visibleCommandRows.value) return
-  if (contextPanel.value && shortcutFromKeyboardEvent(event) === 'Escape') {
+  shortcutModifierHinting.value = onShortcuts && !event.altKey && !event.shiftKey
+    && ((event.key === 'Meta' && !event.ctrlKey) || (event.key === 'Control' && !event.metaKey))
+  const shortcut = shortcutFromKeyboardEvent(event)
+  if (!shortcut || !visibleCommandRows.value) return
+  if (contextPanel.value && shortcut === 'Escape') {
     blockHandledShortcutEvent(event)
     closeContextPanel()
     return
   }
-  if (commandModifier && !event.altKey && !event.shiftKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+  if (shortcut === 'Ctrl+ArrowLeft' || shortcut === 'Ctrl+ArrowRight') {
     const target = event.target instanceof HTMLElement ? event.target : null
-    if (isEditableTarget(target) || target?.closest('[role="textbox"], [role="searchbox"]')) return
+    if (isEditableTarget(target)) return
     const rowElement = target?.closest<HTMLElement>('.shortcut-compact-row:not(.shortcut-row-head)')
     const row = rowElement
       ? visibleCommandRows.value.find((item) => item.commandId === rowElement.dataset.commandId)
@@ -545,12 +544,12 @@ function handleSettingsKeydown(event: KeyboardEvent) {
     return
   }
   if (!onShortcuts) return
-  if (isConfirmSaveShortcut(event) && shortcutDraftDirty.value) {
+  if (isConfirmSaveShortcut(shortcut) && shortcutDraftDirty.value) {
     blockHandledShortcutEvent(event)
     saveShortcutDraft()
     return
   }
-  if (!commandModifier || event.key.toLowerCase() !== 'f') return
+  if (shortcut !== 'Ctrl+F') return
   blockHandledShortcutEvent(event)
   focusShortcutSearch()
 }
@@ -596,35 +595,29 @@ function clearSettingsShortcutHints() {
 }
 
 function handleShortcutRecordKeydown(event: KeyboardEvent) {
-  blockHandledShortcutEvent(event)
-  if (event.key === 'Escape' && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
-    requestCloseRecord()
-    return
-  }
-  if (['Control', 'Meta', 'Alt', 'Shift'].includes(event.key)) return
+  if (event.target !== event.currentTarget) return
   const shortcut = shortcutFromKeyboardEvent(event)
   if (!isRecordableShortcutId(shortcut)) return
+  blockHandledShortcutEvent(event)
   shortcutRecordCapturedId.value = shortcut
 }
 
-function handleModalEscape(event: KeyboardEvent) {
-  if (!recordingRow.value && !whenRow.value) return
-  if (event.key === 'Escape') {
+function handleSettingsSurfaceKeydown(event: KeyboardEvent) {
+  if (event.defaultPrevented || isComposingKey(event)) return
+  if (!recordingRow.value && !whenRow.value) return handleSettingsKeydown(event)
+  const shortcut = shortcutFromKeyboardEvent(event)
+  if (shortcut === 'Escape') {
     blockHandledShortcutEvent(event)
-    if (recordingRow.value) requestCloseRecord()
+    if (shortcutRecordEditingIndex.value >= 0) cancelEditingShortcut()
+    else if (recordingRow.value) requestCloseRecord()
     else closeWhenEditor()
     return
   }
-  if (isConfirmSaveShortcut(event)) {
+  if (isConfirmSaveShortcut(shortcut)) {
     blockHandledShortcutEvent(event)
     if (recordingRow.value && recordValidation.value.errors.length === 0) saveRecord()
     else if (whenRow.value && whenValidation.value.errors.length === 0) saveWhen()
   }
-}
-
-function handleSettingsSurfaceKeydown(event: KeyboardEvent) {
-  handleModalEscape(event)
-  handleSettingsKeydown(event)
 }
 
 function validateCandidate(row: ShortcutCommandRow | null, shortcutIds: string[], when: string) {
@@ -881,9 +874,7 @@ function discardShortcutDraft() {
 }
 
 function isRecordableShortcutId(shortcutId: string) {
-  const normalized = normalizeShortcutId(shortcutId)
-  if (!normalized || normalized === '*') return false
-  return !['Ctrl', 'Alt', 'Shift'].includes(normalized)
+  return isCompleteShortcutId(normalizeShortcutId(shortcutId))
 }
 
 </script>
@@ -955,7 +946,7 @@ function isRecordableShortcutId(shortcutId: string) {
           :data-operation-shortcut="`${COMMAND_MODIFIER_LABEL}+→`"
           :class="{ selected: selectedRow?.commandId === row.commandId, disabled: !row.enabled }"
           @click="selectedCommandId = row.commandId"
-          @keydown.enter.prevent="selectedCommandId = row.commandId"
+          @keydown.enter.self="consumeLocalShortcut($event, 'Enter') && (selectedCommandId = row.commandId)"
           @contextmenu.prevent="openContextPanel('actions', row, $event.currentTarget as HTMLElement)"
         >
           <span class="command-cell" :aria-label="commandTooltip(row)" :data-operation-tooltip="shortcutCommandTooltipTitle(row)" :data-operation-description="commandTooltipLines(row).slice(1).join(' · ')">
@@ -1198,7 +1189,7 @@ function isRecordableShortcutId(shortcutId: string) {
               :data-operation-shortcut="`${COMMAND_MODIFIER_LABEL}+→`"
               :class="{ selected: selectedRow?.commandId === row.commandId, disabled: !row.enabled }"
               @click="selectedCommandId = row.commandId"
-              @keydown.enter.prevent="selectedCommandId = row.commandId"
+              @keydown.enter.self="consumeLocalShortcut($event, 'Enter') && (selectedCommandId = row.commandId)"
               @contextmenu.prevent="openContextPanel('actions', row, $event.currentTarget as HTMLElement)"
             >
               <span class="command-cell" :aria-label="commandTooltip(row)" :data-operation-tooltip="shortcutCommandTooltipTitle(row)" :data-operation-description="commandTooltipLines(row).slice(1).join(' · ')">
@@ -1459,8 +1450,8 @@ function isRecordableShortcutId(shortcutId: string) {
       </aside>
     </div>
 
-    <div v-if="recordingRow" class="modal-backdrop" data-role="settings-shortcut-record" @keydown.esc.stop.prevent="requestCloseRecord">
-      <section class="shortcut-modal shortcut-record-modal" role="dialog" aria-modal="true" @keydown.stop>
+    <div v-if="recordingRow" class="modal-backdrop" data-role="settings-shortcut-record">
+      <section class="shortcut-modal shortcut-record-modal" role="dialog" aria-modal="true">
         <header>
           <span>
             <strong>录制快捷键</strong>
@@ -1502,8 +1493,7 @@ function isRecordableShortcutId(shortcutId: string) {
                     v-if="shortcutRecordEditingIndex === index"
                     v-model="shortcutRecordEditingValue"
                     @blur="finishEditingShortcut(index)"
-                    @keydown.enter.prevent="finishEditingShortcut(index)"
-                    @keydown.esc.prevent="cancelEditingShortcut"
+                    @keydown.enter="consumeLocalShortcut($event, 'Enter') && finishEditingShortcut(index)"
                   />
                   <kbd v-else @click="startEditingShortcut(index, shortcut)">{{ formatShortcutLabel(shortcut) }}</kbd>
                   <button type="button" class="shortcut-record-key-remove" @click="removeShortcutRecordPendingId(index)">×</button>
@@ -1512,7 +1502,7 @@ function isRecordableShortcutId(shortcutId: string) {
               <small v-else class="shortcut-record-key-empty">录制后点 ✓ 添加</small>
             </div>
           </div>
-          <div ref="shortcutRecorderRef" class="shortcut-record-capture-row shortcut-recorder" tabindex="0" @keydown.stop.prevent="handleShortcutRecordKeydown">
+          <div ref="shortcutRecorderRef" class="shortcut-record-capture-row shortcut-recorder" tabindex="0" @keydown="handleShortcutRecordKeydown">
             <span class="shortcut-record-capture-hint">按下快捷键录制</span>
             <span v-if="shortcutRecordCapturedId" class="shortcut-record-capture-staging">
               <kbd>{{ formatShortcutLabel(shortcutRecordCapturedId) }}</kbd>
@@ -1521,7 +1511,7 @@ function isRecordableShortcutId(shortcutId: string) {
           </div>
           <div class="shortcut-record-direct-input-row">
             <span class="shortcut-record-capture-hint">或直接录入</span>
-            <input v-model="shortcutRecordDirectInput" placeholder="如 c-s-z 或 Ctrl+Shift+Z" @keydown.enter.prevent="addShortcutRecordDirectInput" />
+            <input v-model="shortcutRecordDirectInput" placeholder="如 c-s-z 或 Ctrl+Shift+Z" @keydown.enter="consumeLocalShortcut($event, 'Enter') && addShortcutRecordDirectInput()" />
             <button type="button" @click="addShortcutRecordDirectInput">添加</button>
           </div>
           <div class="shortcut-modal-grid">
@@ -1545,8 +1535,8 @@ function isRecordableShortcutId(shortcutId: string) {
       </section>
     </div>
 
-    <div v-if="whenRow" class="modal-backdrop" @keydown.esc.stop.prevent="closeWhenEditor">
-      <section class="shortcut-modal" role="dialog" aria-modal="true" @keydown.stop>
+    <div v-if="whenRow" class="modal-backdrop" data-role="settings-when-edit">
+      <section class="shortcut-modal" role="dialog" aria-modal="true">
         <header>
           <span>
             <strong>编辑 when</strong>
