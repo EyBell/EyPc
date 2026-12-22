@@ -3,17 +3,17 @@ version = 1
 name = "EyPc"
 
 [setup]
-script = "pnpm install --frozen-lockfile"
+script = "npm run install:dependencies"
 
 [[actions]]
 name = "Build"
 icon = "run"
-command = "pnpm run build"
+command = "npm run build"
 
 [[actions]]
 name = "Serve"
 icon = "run"
-command = "pnpm run serve"
+command = "npm run serve"
 
 [[actions]]
 name = "Git Push"

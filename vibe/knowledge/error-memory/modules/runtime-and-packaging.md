@@ -33,6 +33,7 @@ Link-only route for GUI launch environments、preload/runtime identity、packagi
 - [Preload module forgets injection at call site](../preload-module-forgets-injection-at-call-site.md#L1)
 - [Module loader lands inside a block scope](../module-loader-lands-inside-a-block-scope.md#L1)
 - [pnpm store/build-policy mismatch](../pnpm-store-build-policy-mismatch.md#L1)
+- [Codex Build Action pnpm PATH drift](../codex-build-action-pnpm-path-drift.md#L1)
 - [Real Claude binary breaks empty-machine fixtures](../sandbox-real-claude-binary-breaks-empty-machine-fixtures.md#L1)
 - [Dev Float entry is not HMR](../utools-dev-float-entry-not-hmr.md#L1)
 - [Developer-tools project-list loading](../utools-developer-tools-project-list-loading.md#L1)

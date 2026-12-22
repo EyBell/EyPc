@@ -209,12 +209,12 @@ if (write) {
 }
 
 if (!fs.existsSync(catalogPath)) {
-  process.stderr.write('error: source anchor catalog is missing; run pnpm run sync:source-anchors\n')
+  process.stderr.write('error: source anchor catalog is missing; run npm run sync:source-anchors\n')
   process.exit(1)
 }
 const committed = fs.readFileSync(catalogPath, 'utf8')
 if (committed !== serialized) {
-  process.stderr.write('error: source anchor catalog is stale; run pnpm run sync:source-anchors\n')
+  process.stderr.write('error: source anchor catalog is stale; run npm run sync:source-anchors\n')
   process.exit(1)
 }
 

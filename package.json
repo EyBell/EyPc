@@ -5,16 +5,18 @@
   "type": "module",
   "packageManager": "pnpm@10.32.0",
   "scripts": {
+    "install:dependencies": "node scripts/install-project-dependencies.mjs",
     "serve": "node scripts/prepare-utools-runtime.mjs --development && vite --host 127.0.0.1 --port 8092 --strictPort",
-    "dev": "pnpm run serve",
+    "dev": "npm run serve",
     "test": "vitest run",
     "typecheck": "vue-tsc --noEmit",
-    "build": "pnpm run validate:contracts && pnpm run typecheck && vite build && node scripts/prepare-utools-runtime.mjs && pnpm run validate:utools",
+    "build": "npm run validate:codex-environment && npm run validate:contracts && npm run typecheck && vite build && node scripts/prepare-utools-runtime.mjs && npm run validate:utools",
     "generate:contracts": "node scripts/generate-companion-contracts.mjs",
     "validate:contracts": "node scripts/generate-companion-contracts.mjs --check",
-    "sync:preloads": "pnpm run generate:contracts && node scripts/sync-utools-preloads.mjs",
-    "verify": "pnpm run verify:changed",
+    "sync:preloads": "npm run generate:contracts && node scripts/sync-utools-preloads.mjs",
+    "verify": "npm run verify:changed",
     "validate:utools": "node scripts/validate-utools-runtime.mjs",
+    "validate:codex-environment": "node scripts/validate-codex-environment.mjs",
     "validate:mirrors": "node scripts/validate-committed-preload-mirrors.mjs",
     "validate:entry-budget": "node scripts/validate-preload-entry-budget.mjs",
     "probe:claude-code": "node scripts/probe-claude-code-runtime.mjs",
@@ -34,7 +36,7 @@
     "verify:core": "node scripts/verify-core-changes.mjs --all",
     "verify:plan": "node scripts/verify-core-changes.mjs --plan",
     "probe:provider-contract": "node scripts/provider-contract-drift.mjs",
-    "verify:full": "pnpm run sync:preloads && pnpm run test && pnpm run build && pnpm run validate:mirrors && pnpm run validate:entry-budget"
+    "verify:full": "npm run sync:preloads && npm run test && npm run build && npm run validate:mirrors && npm run validate:entry-budget"
   },
   "dependencies": {
     "@lucide/vue": "^1.21.0",

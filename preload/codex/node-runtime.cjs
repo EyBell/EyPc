@@ -222,12 +222,29 @@ function createCodexNodeRuntime(dependencies = {}) {
     if (direct && /\.(?:c?js|mjs)$/i.test(direct)) return direct
     const byName = {
       npm: [path.join(prefix, 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'), path.join(prefix, 'node_modules', 'npm', 'bin', 'npm-cli.js')],
-      pnpm: [path.join(prefix, 'lib', 'node_modules', 'pnpm', 'bin', 'pnpm.cjs'), path.join(prefix, 'lib', 'node_modules', 'pnpm', 'bin', 'pnpm.js')],
-      yarn: [path.join(prefix, 'lib', 'node_modules', 'yarn', 'bin', 'yarn.js')]
+      pnpm: [
+        path.join(prefix, 'lib', 'node_modules', 'pnpm', 'bin', 'pnpm.cjs'),
+        path.join(prefix, 'lib', 'node_modules', 'pnpm', 'bin', 'pnpm.js'),
+        path.join(prefix, 'lib', 'node_modules', 'corepack', 'dist', 'pnpm.js')
+      ],
+      yarn: [
+        path.join(prefix, 'lib', 'node_modules', 'yarn', 'bin', 'yarn.js'),
+        path.join(prefix, 'lib', 'node_modules', 'corepack', 'dist', 'yarn.js')
+      ]
     }
     if (runtime.source === 'system') {
-      byName.pnpm.push('/opt/homebrew/lib/node_modules/pnpm/bin/pnpm.cjs', '/usr/local/lib/node_modules/pnpm/bin/pnpm.cjs')
-      byName.yarn.push('/opt/homebrew/lib/node_modules/yarn/bin/yarn.js', '/usr/local/lib/node_modules/yarn/bin/yarn.js')
+      byName.pnpm.push(
+        '/opt/homebrew/lib/node_modules/pnpm/bin/pnpm.cjs',
+        '/usr/local/lib/node_modules/pnpm/bin/pnpm.cjs',
+        '/opt/homebrew/lib/node_modules/corepack/dist/pnpm.js',
+        '/usr/local/lib/node_modules/corepack/dist/pnpm.js'
+      )
+      byName.yarn.push(
+        '/opt/homebrew/lib/node_modules/yarn/bin/yarn.js',
+        '/usr/local/lib/node_modules/yarn/bin/yarn.js',
+        '/opt/homebrew/lib/node_modules/corepack/dist/yarn.js',
+        '/usr/local/lib/node_modules/corepack/dist/yarn.js'
+      )
     }
     return (byName[name] || []).map(codexActionUsableFile).find(Boolean) || ''
   }

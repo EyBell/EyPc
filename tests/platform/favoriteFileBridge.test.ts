@@ -442,7 +442,7 @@ describe('favorite file bridge source', () => {
     expect(preloadAssetsScript).toContain("canonical: 'preload/action.js', public: 'public/action-preload.js', dist: 'action-preload.js'")
     expect(packageJson.scripts?.['generate:contracts']).toBe('node scripts/generate-companion-contracts.mjs')
     expect(packageJson.scripts?.['validate:contracts']).toBe('node scripts/generate-companion-contracts.mjs --check')
-    expect(packageJson.scripts?.['sync:preloads']).toBe('pnpm run generate:contracts && node scripts/sync-utools-preloads.mjs')
+    expect(packageJson.scripts?.['sync:preloads']).toBe('npm run generate:contracts && node scripts/sync-utools-preloads.mjs')
     // `validate:mirrors` joined the pipeline because the working-tree mirror
     // check that `build` already runs stays green when the *committed* state is
     // broken, and the host loads the committed mirror. `validate:entry-budget`
@@ -450,9 +450,11 @@ describe('favorite file bridge source', () => {
     // by concurrent growth because nothing pinned the entry's size.
     // RAW-001 core-regression-capability makes impact selection the normal entry;
     // the prior explicit full pipeline and its existing safeguards remain available.
-    expect(packageJson.scripts?.verify).toBe('pnpm run verify:changed')
+    expect(packageJson.scripts?.verify).toBe('npm run verify:changed')
     expect(packageJson.scripts?.['verify:changed']).toBe('node scripts/verify-core-changes.mjs')
-    expect(packageJson.scripts?.['verify:full']).toBe('pnpm run sync:preloads && pnpm run test && pnpm run build && pnpm run validate:mirrors && pnpm run validate:entry-budget')
+    expect(packageJson.scripts?.['verify:full']).toBe('npm run sync:preloads && npm run test && npm run build && npm run validate:mirrors && npm run validate:entry-budget')
+    expect(packageJson.scripts?.['install:dependencies']).toBe('node scripts/install-project-dependencies.mjs')
+    expect(packageJson.scripts?.['validate:codex-environment']).toBe('node scripts/validate-codex-environment.mjs')
     expect(packageJson.scripts?.['validate:entry-budget']).toBe('node scripts/validate-preload-entry-budget.mjs')
     expect(validateScript).toContain("['index.html', 'float.html', 'action.html', 'plugin.json', 'package.json', 'preload.js', 'float-preload.js', 'action-preload.js', 'runtime-identity.cjs', 'logo.svg']")
     expect(validateScript).toContain('UTOOLS_PRELOAD_ASSETS.map')

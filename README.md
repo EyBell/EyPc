@@ -12,13 +12,15 @@ EyPc is a uTools plugin for cross-platform PC capability calls. The initial MVP 
 ## Commands
 
 ```bash
-pnpm install
-pnpm run verify:plan      # preview affected guards
-pnpm run verify           # run the same changed-core entry used by CI
-pnpm run verify:core      # explicitly run the registered core inventory
-pnpm run build
-pnpm run serve
+npm run install:dependencies
+npm run verify:plan       # preview affected guards
+npm run verify            # run the same changed-core entry used by CI
+npm run verify:core       # explicitly run the registered core inventory
+npm run build
+npm run serve
 ```
+
+依赖安装和 CI 继续依据 `packageManager` 使用锁定的 pnpm。`npm run install:dependencies` 会优先复用匹配版本的 pnpm，找不到用户级 pnpm 时通过 Node 自带的 Corepack 入口启动。Codex Environment 的 Build 与 Serve Action 使用 `npm run build` 和 `npm run serve`，这样 GUI shell 不需要额外加载用户的 `PNPM_HOME`，Action 也能复用项目本地 `node_modules`。`npm run build` 首先校验这些 Environment 命令，防止配置被重新生成后静默回退到 `pnpm run build`。
 
 普通开发和 PR/push 使用同一[核心验证入口](vibe/knowledge/verification-map.md#变更触发与执行入口)。`test` 与 `verify:full` 保留为显式扩大验证范围时的入口；不自动用于未知变更兜底。
 

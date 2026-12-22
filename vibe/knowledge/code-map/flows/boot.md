@@ -34,4 +34,4 @@ Float / Action 是另外两个 HTML 入口：
 
 [getPlatform](../../../../src/platform/eypcPlatform.ts#L1183) 读 `window.eypcPlatform`。生产环境由 [preload/index.js](../../../../preload/index.js#L14075) 挂上；其中 Companion Kernel 在 [L12173](../../../../preload/index.js#L12173) 注入。
 
-浏览器 `pnpm run serve` 没有 uTools：平台走 dev fallback，端口扫描可工作，Companion / 窗口原生能力会报 unsupported。
+浏览器 `npm run serve` 没有 uTools：平台走 dev fallback，端口扫描可工作，Companion / 窗口原生能力会报 unsupported。

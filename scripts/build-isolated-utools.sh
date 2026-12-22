@@ -8,7 +8,7 @@ rsync -a --exclude=node_modules "$root/src" "$root/preload" "$root/public" "$roo
 cp "$root/package.json" "$root/pnpm-lock.yaml" "$root/tsconfig.json" "$root/vite.config.ts" "$root/index.html" "$root/float.html" "$root/action.html" "$stage/"
 ln -s "$root/node_modules" "$stage/node_modules"
 cd "$stage"
-pnpm run build
+npm run build
 node scripts/validate-requirements.mjs --write-current-truth
 pnpm dlx @electron/asar@4.3.1 pack "$stage/dist" "$stage/eypc.asar" --unpack '*.node'
 printf 'ARTIFACT %s/dist/plugin.json\n' "$stage"
