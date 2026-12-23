@@ -1,5 +1,9 @@
 # EyPc Project Status Hub
 
+<a id="sync-worktree-closed-261223"></a>
+
+- 2026/12/23，直连同步提交 `78e95c3` 已包含在 `main@48cc450`。最后一棵附加工作树和对应本地分支已清理，本机仅保留主目录及 `main`。见 [L-工作树归档](../../docs/worktree-control/261223-eypc-sync.md#工作树归档) 和 [L-当前登记与待验](../../WORKTREE_TASKS.md#主目录待验)。主目录构建不变，实机同步与 CPU 仍待加载后验收。
+
 <a id="desktop-recovery-261223"></a>
 
 - 2026/12/23 12:10:34，北京时间。已将 `78e95c3` 快进合入本地 `main` 并重新构建。EyPc V7，插件版本 `1.2.7`，Host `host-92aa4130cd0579b9bf0e`，Renderer `renderer-e898d14103f4a3e80623`，构建时间 `2026-12-23T04:10:34.965Z`。主目录 [L-发布清单](../../build/plugin.json) 所在的完整目录与同次 `dist/` 的 283 个文件一致。全套 3,246 项通过。由用户自行打包安装，实机直连、Orca 恢复和进程 CPU 见 [L-直连与离线同步验收](../../docs/worktree-control/261223-eypc-sync.md#主目录实机验收)。
