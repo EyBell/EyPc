@@ -6978,6 +6978,77 @@ describe('host no-op publication', () => {
     return input
   }
 
+  it('reuses projections when only Codex watermarks advance and accepts a later real change', () => {
+    const records: Array<Record<string, unknown>> = []
+    const kernel = createCompanionTaskKernel({
+      initialConfiguration: { enabled: true, providers }, record: (entry: Record<string, unknown>) => records.push(entry)
+    })
+    try {
+      const first = publishInitialHostSnapshot(kernel, [task(), task({ key: 'cold' })])
+      const hot = task()
+      kernel.publishEvidence(delta(hot, 2, 2))
+      records.length = 0
+      for (let n = 3; n <= 16; n++) {
+        const pkg = kernel.publishEvidence(delta(hot, n, n))
+        expect(pkg.sourceLaneGenerations.codex.activity).toBe(n)
+        expect(pkg.packageRevision).toBe(first.packageRevision)
+        expect(pkg.tasks).toBe(first.tasks)
+      }
+      expect(records.filter(e => e.event === 'same-state-no-op' && e.cache === 'projection-reused')).toHaveLength(14)
+      const end = task({ phase: 'completed', phaseRevision: 200, terminalAt: 200, unread: true })
+      expect(kernel.publishEvidence(delta(end, 17, 12)).packageRevision).toBe(first.packageRevision)
+      expect(kernel.getActivityCheckpoint(hot.key).phase).toBe('running')
+      const advanced = kernel.publishEvidence(delta(end, 18, 17))
+      expect(advanced.packageRevision).toBe(first.packageRevision + 1)
+      expect(advanced.views.counts).toMatchObject({ active: 1, unread: 1 })
+      expect(kernel.getActivityCheckpoint(hot.key).phase).toBe('completed')
+    } finally { kernel.close() }
+  })
+
+  it('preserves unread ordering across no-op updates even if the next real change is on another root', () => {
+    const kernel = createCompanionTaskKernel({ initialConfiguration: { enabled: true, providers } })
+    try {
+      const done = task({ phase: 'completed', phaseRevision: 200, terminalAt: 200, unread: true })
+      const other = task({ key: 'other' })
+      const first = publishInitialHostSnapshot(kernel, [done, other])
+      for (const n of [2, 3, 4]) {
+        const stable = kernel.publishEvidence(delta(done, n, n))
+        expect(stable.packageRevision).toBe(first.packageRevision)
+        expect(stable.sourceLaneGenerations.codex.unread).toBe(n)
+      }
+      const changed = kernel.publishEvidence(delta({ ...other, phase: 'completed', phaseRevision: 300, terminalAt: 300 }, 5, 5))
+      expect(changed.views.counts).toMatchObject({ active: 0, unread: 1 })
+      const stale = kernel.publishEvidence(delta({ ...done, unread: false }, 6, 3))
+      expect(stale.packageRevision).toBe(changed.packageRevision)
+      expect(stale.views.counts.unread).toBe(1)
+      const read = kernel.publishEvidence(delta({ ...done, unread: false }, 7, 6))
+      expect(read.packageRevision).toBe(changed.packageRevision + 1)
+      expect(read.views.counts.unread).toBe(0)
+      expect(kernel.getActivityCheckpoint(done.key).phase).toBe('completed')
+    } finally { kernel.close() }
+  })
+
+  it('rechecks a cold pin at the visibility boundary during a watermark-only delta', () => {
+    let clock = 1_000
+    const kernel = createCompanionTaskKernel({
+      initialConfiguration: { enabled: true, providers, dynamicTaskWindowHours: 1 }, now: () => clock,
+      setTimeout: () => null, clearTimeout: () => {}
+    })
+    try {
+      const hot = task({ lastQuestionAt: 30_000, statusEnteredAt: 30_000 })
+      const old = task({ key: 'cold', localPin: true, phase: 'completed', terminalAt: 100 })
+      publishInitialHostSnapshot(kernel, [hot, old])
+      const before = kernel.publishEvidence(delta(hot, 2, 2))
+      const cold = (p: any) => p.tasks.find((x: any) => x.key === old.key)
+      expect(cold(before).dynamicEligible).toBe(true)
+      clock = 3_600_100
+      const after = kernel.publishEvidence(delta(hot, 3, 3))
+      expect(cold(after).dynamicEligible).toBe(false)
+      expect(after.packageRevision).toBeGreaterThan(before.packageRevision)
+      expect(cold(before).dynamicEligible).toBe(true)
+    } finally { kernel.close() }
+  })
+
   it('retains per-member watermarks without regenerating cold diagnostic refs', () => {
     const ref = vi.fn((_provider: string, key: string) => key)
     const kernel = createCompanionTaskKernel({ initialConfiguration: { enabled: true, providers }, diagnosticTaskRef: ref })

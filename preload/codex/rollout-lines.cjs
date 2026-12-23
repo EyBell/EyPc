@@ -10,21 +10,45 @@ const canValidateUtf8 = typeof isUtf8 === 'function'
 
 function createLineReader() {
   if (process.env?.EYPC_RESOURCE_PARSE === '0') return undefined
-  const cache = []
-  let input, rows
+  const limit = 8192
+  let cache = []
+  let input, raw, rows
   let hits = 0
   return {
-    // Input and runtime share the exact same text in one reduction. Keep
-    // the runtime CR for its length/byte offsets, just as in the raw reader.
     split(text, keepCR = false) {
-      if (text === input && rows) return rows
-      if (text.includes('\r')) return keepCR ? text.split('\n') : text.split(/\r?\n/)
-      const result = text.split('\n')
-      if (!rows) { input = text; rows = result }
-      return result
+      if (text === input && rows) return keepCR ? raw : rows
+      if (rows) {
+        const start = input.length - text.length
+        if (start > 0 && input.charCodeAt(start - 1) === 10 && input.slice(start) === text) {
+          // Only share a complete, LF-aligned suffix. Count the original CRs.
+          let first = raw.length, remaining = text.length + 1
+          while (remaining > 0) remaining -= raw[--first].length + 1
+          return (keepCR ? raw : rows).slice(first)
+        }
+        // A wider Plan window becomes the next input/runtime window only
+        // when its suffix is unchanged. Other views still parse independently.
+        const prefix = -start
+        if (prefix <= 0 || text.charCodeAt(prefix - 1) !== 10 || text.slice(prefix) !== input) {
+          return keepCR || !text.includes('\r') ? text.split('\n') : text.split(/\r?\n/)
+        }
+      }
+      input = text
+      raw = rows = text.split('\n')
+      // The first index is the largest. Avoid a sparse array for long windows.
+      if (!cache.length && rows.length > 1024) cache = new Array(Math.min(limit, rows.length) + 1)
+      if (text.includes('\r')) {
+        rows = raw.slice()
+        for (let i = 0; i < rows.length - 1; i++) {
+          if (rows[i].endsWith('\r')) rows[i] = rows[i].slice(0, -1)
+        }
+      }
+      return keepCR ? raw : rows
     },
     parse(line, fromEnd) {
-      if (fromEnd > 8192) return JSON.parse(line)
+      if (fromEnd > limit) return JSON.parse(line)
+      // Runtime checks length and offsets on the raw row. A CR before LF
+      // is trailing JSON whitespace, so both views can use the same parse.
+      if (raw !== rows && raw[raw.length - fromEnd] === line) line = rows[rows.length - fromEnd]
       const prior = cache[fromEnd]
       if (prior && prior.line === line) {
         hits++
@@ -34,7 +58,12 @@ function createLineReader() {
       cache[fromEnd] = { line, value }
       return value
     },
-    finish() { if (hits) usage.count('sharedLines', hits) }
+    finish() {
+      if (hits) usage.count('sharedLines', hits)
+      input = raw = rows = undefined
+      cache = []
+      hits = 0
+    }
   }
 }
 function createRolloutLines() {
@@ -130,7 +159,10 @@ function indexOpaqueRanges(entry, prior) {
   return ranges
 }
 
-function decisionTailText(entry, start, appended, prior) {
+function decisionTailText(entry, start, appended, prior, sample = {}) {
+  // An equal-width Plan pass can reuse this exact decode unless it would
+  // shorten an opaque record that the runtime had to keep for byte offsets.
+  sample.planCompatible = true
   const { buffer } = entry
   if (buffer.length - start < MIN_OPAQUE_BYTES || process.env?.EYPC_RESOURCE_PARSE === '0') {
     return buffer.toString('utf8', start)
@@ -142,7 +174,10 @@ function decisionTailText(entry, start, appended, prior) {
     if (range.from === undefined || range.start < start) continue
     // The runtime reducer locates new edges by byte distance from EOF. Keep
     // the whole append and any line straddling its boundary exactly as read.
-    if (range.end >= buffer.length - appended) break
+    if (range.end >= buffer.length - appended) {
+      sample.planCompatible = false
+      break
+    }
     parts.push(buffer.toString('utf8', offset, range.from))
     elided += range.to - range.from
     offset = range.to

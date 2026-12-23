@@ -4,8 +4,8 @@ module.exports = Object.freeze({
   "revision": "runtime-identity-v2",
   "coreVersion": "V7",
   "coreVersionLabel": "EyPc V7",
-  "hostAssetId": "host-a8efb388a9076bc1c267",
-  "rendererAssetId": "renderer-6823f867d088b02dc50f",
+  "hostAssetId": "host-9b26d5531cccac54db66",
+  "rendererAssetId": "renderer-295f4b2272f2775e5a97",
   "kernelRevision": "companion-task-kernel-v7",
   "registryRevision": "companion-provider-registry-v1",
   "topologyRevision": "companion-task-topology-v2",
@@ -14,7 +14,7 @@ module.exports = Object.freeze({
   "subscribeRevision": "companion-task-subscribe-v1",
   "ackRevision": "companion-task-ack-v2",
   "artifactState": "artifact-ready",
-  "builtAt": "2026-12-23T08:38:35.782Z",
-  "builtAtLocal": "2026/12/23 16:38:35",
+  "builtAt": "2026-12-23T11:32:07.197Z",
+  "builtAtLocal": "2026/12/23 19:32:07",
   "packageVersion": "1.2.7"
 })

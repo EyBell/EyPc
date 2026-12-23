@@ -8892,8 +8892,8 @@ function codexApplyNativeInventoryIndex(sample, previous, queuedAt) {
   // Even identical native rows can affect a newly admitted or retired task.
   // Keep those checks, including revoking in-flight fences for archived ids.
   for (const [threadId, row] of sample.rows) {
-    const before = previous?.rows.get(threadId)
     if (delta && !delta.changedIds.has(threadId) && !row.archived && !codexRetiredThreadIds.has(threadId)) continue
+    const before = previous?.rows.get(threadId)
     if (previous && row !== before) resourceUsage?.changes(row, before)
     const rosterMember = codexVerifiedOfficialThreadIds?.has(threadId)
       || !row.attachedParent && !row.spawnParent && !['subagent', 'guardian_review'].includes(row.kind)
@@ -9077,8 +9077,9 @@ function queueCodexTargetedInventoryRead(threadId, hint, queuedAt = Date.now(), 
     || codexRetiredThreadIds.has(threadId) || codexSubagentDiscovery?.codexIsInternalReviewThread?.(threadId)) return false
   const pending = codexTargetedInventoryPending.get(threadId)
   const inFlight = [...codexTargetedInventoryReads.values()].find(targets => targets.has(threadId))?.get(threadId)
-  if (!registryRetry && inFlight?.requestedAt >= queuedAt && codexSnapshotScopeCurrent(inFlight.scope)
-    && (!hint || hint === inFlight.hint)) {
+  // A foreground wake at or after submission can be newer, even before the write receipt.
+  if (!registryRetry && inFlight?.requestedAt >= queuedAt && (background || inFlight.statusRequestedAt > queuedAt)
+    && codexSnapshotScopeCurrent(inFlight.scope) && (!hint || hint === inFlight.hint)) {
     resourceUsage?.count('mergedTarget')
     return true
   }
@@ -9091,9 +9092,8 @@ function queueCodexTargetedInventoryRead(threadId, hint, queuedAt = Date.now(), 
   if (pending) {
     resourceUsage?.count('mergedTarget')
     pending.hint = hint || pending.hint
-    const promoted = pending.background && !background
+    if (pending.background && !background) queueMicrotask(drainCodexTargetedInventoryReads)
     pending.background &&= background
-    if (promoted) queueMicrotask(drainCodexTargetedInventoryReads)
     return true
   }
   const delayMs = Math.max(0, Date.now() - queuedAt)
@@ -10500,13 +10500,13 @@ function codexRolloutProof(thread) {
   const stat = rollout?.stat
   if (!rollout?.candidate || !Number.isSafeInteger(stat?.dev) || !Number.isSafeInteger(stat?.ino)
     || stat.ino <= 0 || !Number.isFinite(stat.mtimeMs)) return null
-  return { candidate: rollout.candidate, dev: stat.dev, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs }
+  return { candidate: rollout.candidate, dev: stat.dev, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs }
 }
 
 function codexSameRolloutProof(left, right) {
   if (!left && !right) return true
   return Boolean(left && right && left.candidate === right.candidate && left.ino === right.ino
-    && left.dev === right.dev && left.size === right.size && left.mtimeMs === right.mtimeMs)
+    && left.dev === right.dev && left.size === right.size && left.mtimeMs === right.mtimeMs && left.ctimeMs === right.ctimeMs)
 }
 
 function codexCachedTurnReusable(thread, cached, parentThreadId) {
@@ -11321,7 +11321,7 @@ function codexThreadPersistedInputEvidence(thread, lastTurn, options = {}) {
   const needsRuntime = lastTurn.status === 'interrupted'
   const turnId = lastTurn.id || ''
   const maximumBytes = (options.targeted && codexNativeStatePathsModule?.rolloutTailCacheBytes) || CODEX_ROLLOUT_PENDING_INPUT_TAIL_BYTES
-  if (cached && cached.dev === stat.dev && cached.ino === stat.ino && cached.size === stat.size && cached.mtimeMs === mtimeMs
+  if (cached && cached.dev === stat.dev && cached.ino === stat.ino && cached.size === stat.size && cached.mtimeMs === mtimeMs && cached.ctimeMs === stat.ctimeMs
     && cached.turnId === turnId && (!blocking || cached.blockingChecked) && (!needsRuntime || cached.runtime)
     && (!options.targeted || cached.asyncQuestionCovered || cached.readStart <= Math.max(0, stat.size - maximumBytes))) return cached
   const sample = options.sample || { decisionAppend: 0 }
@@ -11339,7 +11339,7 @@ function codexThreadPersistedInputEvidence(thread, lastTurn, options = {}) {
     dev: stat.dev,
     ino: stat.ino,
     size: stat.size,
-    mtimeMs,
+    mtimeMs, ctimeMs: stat.ctimeMs,
     turnId,
     blockingChecked: blocking,
     pending: inputCurrent && state.pending,
@@ -11403,7 +11403,7 @@ function codexThreadPersistedPlanLifecycle(thread, lastTurn, draft) {
   const { candidate, stat } = rollout
   const mtimeMs = codexTimestampMs(stat.mtimeMs)
   const cached = codexThreadPendingPlanCache.get(candidate)
-  if (cached && cached.dev === stat.dev && cached.ino === stat.ino && cached.size === stat.size && cached.mtimeMs === mtimeMs) {
+  if (cached && cached.dev === stat.dev && cached.ino === stat.ino && cached.size === stat.size && cached.mtimeMs === mtimeMs && cached.ctimeMs === stat.ctimeMs) {
     codexThreadPersistedInputEvidence(thread, lastTurn, { rollout, draft })
     return codexRolloutEvidence?.codexRolloutNormalizedPlanLifecycle(cached, lastTurn) || empty
   }
@@ -11432,7 +11432,7 @@ function codexThreadPersistedPlanLifecycle(thread, lastTurn, draft) {
     dev: stat.dev,
     ino: stat.ino,
     size: stat.size,
-    mtimeMs,
+    mtimeMs, ctimeMs: stat.ctimeMs,
     pending: normalized.planReady,
     ...normalized,
     ...(state.questionCard ? { questionCard: state.questionCard } : {})
@@ -11489,8 +11489,8 @@ function codexRolloutDecisionState(candidate, stat, initialCorrelations, appende
   let plan = { known: false, pending: false, planReady: false, planLifecycleState: 'unknown', planLifecycleRevision: 0, planClearReason: '', turnMode: 'unknown' }
   let planRead = false
   for (const maximumBytes of CODEX_ROLLOUT_PENDING_PLAN_TAIL_BYTES) {
-    const attempt = { decisionAppend: 0 }
-    const text = codexReadRolloutTail(candidate, stat, maximumBytes, attempt)
+    const attempt = sample.planCompatible && Math.min(maximumBytes, stat.size) === stat.size - sample.readStart ? sample : { decisionAppend: 0 }
+    const text = attempt === sample ? inputText : codexReadRolloutTail(candidate, stat, maximumBytes, attempt)
     if (attempt.start === undefined) continue
     planRead = true
     plan = codexRolloutPendingPlanStateText(text, reader)
@@ -11501,7 +11501,7 @@ function codexRolloutDecisionState(candidate, stat, initialCorrelations, appende
     dev: stat.dev,
     ino: stat.ino,
     size: stat.size,
-    mtimeMs,
+    mtimeMs, ctimeMs: stat.ctimeMs,
     turnId: input.turnId,
     blockingChecked: true,
     pending: input.pending,
@@ -11516,7 +11516,7 @@ function codexRolloutDecisionState(candidate, stat, initialCorrelations, appende
     dev: stat.dev,
     ino: stat.ino,
     size: stat.size,
-    mtimeMs,
+    mtimeMs, ctimeMs: stat.ctimeMs,
     pending: normalizedPlan.planReady === true,
     ...normalizedPlan,
     ...(plan.questionCard ? { questionCard: plan.questionCard } : {})
@@ -11987,7 +11987,7 @@ function codexRefreshRolloutDecisionTracker(threadId, options = {}) {
     if (!stat?.isFile?.() || !Number.isFinite(stat.size) || stat.size <= 0) return false
     const signature = `${stat.size}:${codexTimestampMs(stat.mtimeMs)}`
     const sameFile = tracker.dev === stat.dev && tracker.ino === stat.ino
-    const sameSample = sameFile && signature === tracker.signature
+    const sameSample = sameFile && signature === tracker.signature && stat.ctimeMs === tracker.ctimeMs
     const turnChanged = tracker.decisionState && tracker.sampledInputTurnId !== knownTurnId
     sameRolloutHistory = sameFile && (sameSample || stat.size > tracker.size)
     const pending = tracker.rolloutPendingRootStart
@@ -12007,10 +12007,10 @@ function codexRefreshRolloutDecisionTracker(threadId, options = {}) {
       && (tracker.decisionState || options.prepared?.(stat, knownTurnId, inputCorrelations))
     if (!rollout) rollout = codexRolloutDecisionState(tracker.candidate, stat, inputCorrelations, appendedBytes, knownTurnId, previousInput, orderedRootTurn)
     if (!rollout) return false
-    if (writable || appendedBytes || orderedRootTurn || options.observeRuntime === true) {
+    if (!sameSample || writable || orderedRootTurn || options.observeRuntime === true) {
       const current = fs.statSync(tracker.candidate)
       if (current.ino !== stat.ino || current.dev !== stat.dev
-        || current.size !== stat.size || current.mtimeMs !== stat.mtimeMs) return false
+        || current.size !== stat.size || current.mtimeMs !== stat.mtimeMs || current.ctimeMs !== stat.ctimeMs) return false
     }
     if (rollout !== tracker.decisionState) {
       if (rollout.inputEvidence) codexThreadPendingInputCache.set(tracker.candidate, rollout.inputEvidence)
@@ -12018,6 +12018,7 @@ function codexRefreshRolloutDecisionTracker(threadId, options = {}) {
     }
     tracker.signature = signature
     tracker.size = stat.size
+    tracker.ctimeMs = stat.ctimeMs
     tracker.dev = stat.dev
     tracker.ino = stat.ino
     tracker.decisionState = rollout
@@ -12191,7 +12192,7 @@ function codexScheduleRolloutProcessProbe(delay = 0) {
     const samples = new Map(trackers.map((tracker) => {
       if (!fullProbe) tracker.coldWriterRetry = false
       return [tracker.threadId, {
-        parent: codexSideParentThreadId(tracker.threadId), signature: tracker.signature, dev: tracker.dev, ino: tracker.ino,
+        parent: codexSideParentThreadId(tracker.threadId), signature: tracker.signature, ctimeMs: tracker.ctimeMs, dev: tracker.dev, ino: tracker.ino,
         turnRevision: codexThreadTurnStatusDirty.get(tracker.threadId)
       }]
     }))
@@ -12223,10 +12224,10 @@ function codexScheduleRolloutProcessProbe(delay = 0) {
             codexDesktopBridge.refreshSubscribedOwner(tracker.threadId, codexDesktopBridge.parentThreadIdFor(tracker.threadId))
           }
         } else if (descriptor === null || tracker.parentThreadId && descriptor === false) {
-          if (tracker.signature !== sample.signature) codexRolloutProcessProbePending = true
+          if (tracker.signature !== sample.signature || tracker.ctimeMs !== sample.ctimeMs) codexRolloutProcessProbePending = true
           else if (tracker.parentThreadId && tracker.rolloutLiveSequence > 0) {
             codexRefreshRolloutDecisionTracker(tracker.threadId)
-            if (tracker.signature !== sample.signature) {
+            if (tracker.signature !== sample.signature || tracker.ctimeMs !== sample.ctimeMs) {
               delete tracker.rolloutWriterMissingAt
               continue
             }
@@ -12237,7 +12238,7 @@ function codexScheduleRolloutProcessProbe(delay = 0) {
             }
           } else {
             codexRefreshRolloutDecisionTracker(tracker.threadId)
-            if (tracker.signature === sample.signature) codexRestoreRolloutFallback(tracker)
+            if (tracker.signature === sample.signature && tracker.ctimeMs === sample.ctimeMs) codexRestoreRolloutFallback(tracker)
             else codexRolloutProcessProbePending = true
           }
         }
@@ -12375,9 +12376,8 @@ function codexSyncRolloutDecisionTrackers(rows, turns, coldRollouts, dirtySnapsh
         sideDomain: parentThreadId ? codexCausalDomain : '',
         candidate: rollout.candidate,
         signature,
-        size: rollout.stat.size,
-        dev: rollout.stat.dev,
-        ino: rollout.stat.ino,
+        size: rollout.stat.size, ctimeMs: rollout.stat.ctimeMs,
+        dev: rollout.stat.dev, ino: rollout.stat.ino,
         lastTurnId: lastTurn.id,
         lastTurnStatus: lastTurn.status,
         lastTurnStartedAt: lastTurn.startedAt,
@@ -12405,7 +12405,7 @@ function codexSyncRolloutDecisionTrackers(rows, turns, coldRollouts, dirtySnapsh
     const inputCache = codexThreadPendingInputCache.get(rollout.candidate)
     const inputSampleCurrent = inputCache?.dev === rollout.stat.dev && inputCache?.ino === rollout.stat.ino
       && inputCache?.size === rollout.stat.size && inputCache.mtimeMs === codexTimestampMs(rollout.stat.mtimeMs)
-      && inputCache.turnId === (lastTurn.id || '')
+      && inputCache.ctimeMs === rollout.stat.ctimeMs && inputCache.turnId === (lastTurn.id || '')
     if (inputSampleCurrent && inputCache.correlations instanceof Set) {
       tracker.inputTurnId = inputCache.turnId
       tracker.inputCorrelations = new Set(inputCache.correlations)
@@ -13371,7 +13371,8 @@ async function recoverCodexTargetedInventory(targets, scope) {
   let admittedTargetCount = 0
   const nativeSamples = []
   for (const row of trackedRows) {
-    if (!targets.has(row.id)) continue
+    const target = targets.get(row.id)
+    if (!target) continue
     const parent = relations.get(row.id) || row.id
     const memberKey = parent === row.id ? roots.get(row.id)?.key : `codex-child:${codexPrivateBranchRef(parent, row.id)}`
     const turn = turns.latest.get(row.id)
@@ -13386,9 +13387,10 @@ async function recoverCodexTargetedInventory(targets, scope) {
     const memberRef = memberKey && typeof companionDiagnosticTaskRef === 'function' ? companionDiagnosticTaskRef('codex', memberKey) : ''
     const turnRef = memberRef && turnKey ? companionDiagnosticTaskRef('codex', `turn:${turnKey}`) : ''
     const member = publishedMembers?.get(codexThreadKey(parent))?.find(row => row.memberRef === memberRef && row.turnRef === turnRef)
+    const read = turns.readSucceededIds.has(row.id)
     const outcome = codexInventoryTurnFieldsModule?.codexTargetedTurnAdmission?.(
       turn, turnKey, scope.domain, priorCheckpoints.get(row.id), checkpoint,
-      turns.readSucceededIds.has(row.id) && !newerNativeProgress && !olderTurn, member?.turn || '') || 'held'
+      read && !newerNativeProgress && !olderTurn, member?.turn || '') || 'held'
     const decisionAt = Date.now()
     let packageRevision
     if (turn?.id && memberRef) {
@@ -13401,8 +13403,7 @@ async function recoverCodexTargetedInventory(targets, scope) {
         admission: outcome, decisionAt, packageRevision,
         statusRequestedAt: turn.statusRequestedAt,
         statusReceivedAt: turn.statusReceivedAt,
-        ...(turns.readSucceededIds.has(row.id) && turn.statusRequestedAt === targets.get(row.id).statusRequestedAt
-          ? targets.get(row.id).connectionEvidence : {}),
+        ...(read && turn.statusRequestedAt === target.statusRequestedAt ? target.connectionEvidence : {}),
         root: parent === row.id,
         turn: codexInventoryTurnFieldsModule?.codexDiagnosticTurnKind?.(turn),
         ...(turn.startedAt ? turn.turnStartedAtPrecisionMs === 1_000
@@ -13411,25 +13412,24 @@ async function recoverCodexTargetedInventory(targets, scope) {
           ? { terminalSecond: Math.floor(terminalAt / 1_000) } : { terminalAt } : {})
       })
     }
+    // A retained Turn carries a previous request's clock.
+    const retained = outcome === 'expired' && !read
     recordCodexTaskSync(parent, 'inventory-targeted-read', {
-      outcome, receivedAt: turn?.statusReceivedAt || decisionAt, durationMs: decisionAt - startedAt,
+      outcome, receivedAt: retained ? undefined : turn?.statusReceivedAt || decisionAt, durationMs: decisionAt - startedAt,
+      reason: outcome === 'expired' ? (turns.unresolvedIds.has(row.id) ? 'read-unavailable' : 'turn-superseded') : '',
       turnStartedAt: turn?.startedAt, packageRevision,
-      queuedAt: targets.get(row.id).queuedAt, requestedAt: turn?.statusRequestedAt
+      queuedAt: target.queuedAt, requestedAt: retained ? target.requestedAt : turn?.statusRequestedAt
     }, row.id)
-    if (!checkpoint) {
-      scheduleCodexNativeInventoryCoverage()
-      continue
-    }
-    // An empty connector placeholder or a checkpoint for an older Turn
-    // must not disarm the first-write watcher.
-    if (targets.get(row.id)?.firstTurnUntil && (!turnKey || !member || !turns.readSucceededIds.has(row.id)
+    // An empty connector placeholder or an older checkpoint must not disarm the first-write watcher.
+    if (!checkpoint || target.firstTurnUntil && (!turnKey || !member || !read
       || checkpoint.causalKey !== turnKey || checkpoint.causalDomain !== scope.domain)) {
       scheduleCodexNativeInventoryCoverage()
       continue
     }
     if (!turns.unresolvedIds.has(row.id)) admittedTargetCount += 1
     if (!codexRolloutDecisionTrackers.get(row.id)?.retryTargetedWriter
-      && codexWatchedRolloutCandidates.get(row.id) === targets.get(row.id)?.hint) codexWatchedRolloutCandidates.delete(row.id)
+      && codexTargetedInventoryPending.get(row.id)?.hint !== target.hint
+      && codexWatchedRolloutCandidates.get(row.id) === target.hint) codexWatchedRolloutCandidates.delete(row.id)
     if (turns.unresolvedIds.has(row.id)) scheduleCodexNativeInventoryCoverage()
     else if (codexThreadTurnStatusDirty.get(row.id) === dirty.get(row.id)) codexThreadTurnStatusDirty.delete(row.id)
     if (!codexThreadGoalCache.has(row.id) && codexThreadGoalRpcAvailable !== false) {

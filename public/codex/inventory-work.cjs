@@ -17,10 +17,10 @@ function createInventoryWork({ prepare, resolve, trackerFor, inputFor, reduce })
       || !['completed', 'inProgress', 'failed', 'interrupted'].includes(turn.status)) return
     const file = resolve(row)
     if (!file || tracker.candidate !== file.candidate || tracker.dev !== file.stat.dev
-      || tracker.ino !== file.stat.ino || tracker.signature !== `${file.stat.size}:${file.stat.mtimeMs}`) return
+      || tracker.ino !== file.stat.ino || tracker.ctimeMs !== file.stat.ctimeMs || tracker.signature !== `${file.stat.size}:${file.stat.mtimeMs}`) return
     const seed = inputFor(file.candidate)
     if (!seed || seed.turnId !== turn.id || seed.size !== file.stat.size || seed.mtimeMs !== file.stat.mtimeMs
-      || seed.dev !== file.stat.dev || seed.ino !== file.stat.ino) return
+      || seed.dev !== file.stat.dev || seed.ino !== file.stat.ino || seed.ctimeMs !== file.stat.ctimeMs) return
     const correlations = tracker.inputTurnId === turn.id ? tracker.inputCorrelations : undefined
     let state
     try { state = reduce(file.candidate, file.stat, correlations, 0, turn.id) } catch { return }
@@ -28,7 +28,7 @@ function createInventoryWork({ prepare, resolve, trackerFor, inputFor, reduce })
     prepared.set(tracker, (stat, id, current) => {
       if (tracker.decisionState || turn.id !== id || current !== correlations || inputFor(file.candidate) !== seed
         || stat.ino !== file.stat.ino || stat.dev !== file.stat.dev
-        || stat.size !== file.stat.size || stat.mtimeMs !== file.stat.mtimeMs) return null
+        || stat.size !== file.stat.size || stat.mtimeMs !== file.stat.mtimeMs || stat.ctimeMs !== file.stat.ctimeMs) return null
       usage.count('preparedTrackers')
       return state
     })
@@ -80,7 +80,7 @@ function createInventoryWork({ prepare, resolve, trackerFor, inputFor, reduce })
         }
         const stat = file?.stat
         if (file?.candidate === candidate && stat?.dev === next.dev && stat.ino === next.ino
-          && stat.size === next.size && stat.mtimeMs === next.mtimeMs) cache.set(candidate, next)
+          && stat.size === next.size && stat.mtimeMs === next.mtimeMs && stat.ctimeMs === next.ctimeMs) cache.set(candidate, next)
       }
       staged.length = 0
       return prepared

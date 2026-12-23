@@ -280,6 +280,8 @@ describe('bounded fallback evidence windows', () => {
       read(limit = data.length, sample: object = { decisionAppend: 0 }) {
         return native.readRolloutTail('sample', stat, limit, sample)
       },
+      stat: () => stat,
+      readProof: (proof: object) => native.readRolloutTail('sample', proof, data.length, { decisionAppend: 0 }),
       write(value: string, patch: Partial<typeof stat> = {}) {
         data = Buffer.from(value)
         stat = { ...stat, size: data.length, ctimeMs: stat.ctimeMs + 1, ...patch }
@@ -290,6 +292,82 @@ describe('bounded fallback evidence windows', () => {
     }
   }
 
+
+  it('shares one verified read across targeted and file observations but invalidates a preserved-mtime rewrite', () => {
+    const source = fs.readFileSync('preload/index.js', 'utf8')
+    const body = source.slice(source.indexOf('function codexRolloutProof('), source.indexOf('function codexCachedTurnReusable('))
+    const first = 'old\n'
+    const v = sampleFile(first)
+    const sandbox: any = { codexThreadRolloutCandidate: () => ({ candidate: 'sample', stat: v.stat() }) }
+    runInNewContext(body, sandbox)
+    const once = sandbox.codexRolloutProof({})
+    for (let i = 0; i < 10; i++) {
+      expect(v.readProof(once)).toBe(first)
+      expect(v.read()).toBe(first)
+    }
+    expect(v.reads).toEqual([4])
+    v.write('new\n')
+    const changed = sandbox.codexRolloutProof({})
+    expect(sandbox.codexSameRolloutProof(once, changed)).toBe(false)
+    expect(v.readProof(changed)).toBe('new\n')
+    expect(v.read()).toBe('new\n')
+    expect(v.reads).toEqual([4, 4])
+    v.write('end\n')
+    expect(v.read()).toBe('end\n')
+    v.clear()
+    expect(v.readProof(changed)).toBe('')
+    expect(v.readProof(sandbox.codexRolloutProof({}))).toBe('end\n')
+  })
+
+  it('prevents an obsolete staged inventory and an old first-writer proof from surviving a rewrite', async () => {
+    const { createInventoryWork } = require('../../preload/codex/inventory-work.cjs')
+    const { createFirstTurnScheduling } = require('../../preload/codex/first-turn-scheduling.cjs')
+    const candidate = 'sample'
+    const proof = { candidate, ino: 2, dev: 1, mtimeMs: 123, ctimeMs: 123, size: 40 }
+    const tracker = { ...proof, signature: '40:123' }
+    const turn = { id: 'turn', status: 'inProgress' }
+    const seed = { ...proof, turnId: turn.id }
+    const cache = new Map()
+    let file = { candidate, stat: { ...proof } }
+    const prepared = { runtime: 'active' }
+    const worker = createInventoryWork({
+      prepare: (_row: object, _turn: object, draft: any) => draft.stage(cache, candidate, { ...proof }),
+      resolve: () => file, trackerFor: () => tracker, inputFor: () => seed, reduce: () => prepared
+    })
+    const stage = () => worker.warm([{ id }], new Map([[id, turn]]), () => false, () => true)
+    const scheduler = createFirstTurnScheduling({ probe: async () => new Map() })
+    const check = scheduler.prefetchWriter({ id, proof, deadline: Date.now() + 5000, valid: () => true, timings: {} })
+    const commit = await stage()
+    expect(check.current(file, turn)).toBe(true)
+    expect(commit().get(tracker)(file.stat, turn.id, undefined)).toBe(prepared)
+    expect(cache.has(candidate)).toBe(true)
+    cache.clear()
+    const later = await stage()
+    file = { candidate, stat: { ...proof, ctimeMs: 124 } }
+    const replay = later().get(tracker)
+    expect(cache.has(candidate)).toBe(false)
+    expect(replay(file.stat, turn.id, undefined)).toBeNull()
+    expect(check.current(file, turn)).toBe(false)
+    expect((await stage())().has(tracker)).toBe(false)
+  })
+
+  it('shares a full Plan decode only when appended opaque lines would match the Plan view', () => {
+    const text = line(huge) + '\n'
+    const v = sampleFile(text)
+    const same = { decisionAppend: 0 }
+    expect(v.read(undefined, same)).toBe(line('') + '\n')
+    expect(same).toMatchObject({ planCompatible: true })
+    const different = { decisionAppend: 1 }
+    expect(v.read(undefined, different)).toBe(text)
+    expect(different).toMatchObject({ planCompatible: false })
+    v.write(text + '🚦\r\n')
+    const exact = { decisionAppend: Buffer.byteLength('🚦\r\n') }
+    expect(v.read(undefined, exact)).toBe(v.read())
+    expect(exact).toMatchObject({ planCompatible: true })
+    const overlap = { decisionAppend: exact.decisionAppend + 1 }
+    expect(v.read(undefined, overlap)).toBe(text + '🚦\r\n')
+    expect(overlap).toMatchObject({ planCompatible: false })
+  })
 
   it('promotes checked hits under pressure without increasing the two-window budget', () => {
     const reads: string[] = []

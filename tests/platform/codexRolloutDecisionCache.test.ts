@@ -18,7 +18,7 @@ function harness() {
   const state = { input: { pending: true, correlations: new Set(['question']), turnId: known.lastTurnId },
     plan: { pending: false }, runtime: { phase: 'active' } }
   const tracker: any = { candidate: 'synthetic', signature: '100:1', size: 100, inputCorrelations: new Set() }
-  let stat = { isFile: () => true, size: 100, mtimeMs: 1, dev: 1, ino: 2 }
+  let stat = { isFile: () => true, size: 100, mtimeMs: 1, ctimeMs: undefined as number | undefined, dev: 1, ino: 2 }
   const parse = vi.fn(() => state)
   const apply = vi.fn((..._args: any[]) => true)
   const pendingStart = vi.fn()
@@ -54,6 +54,22 @@ describe('rollout decision cache', () => {
     expect(h.parse).toHaveBeenCalledTimes(5)
     expect(h.tracker.signature).toBe('100:2')
   })
+  it('rechecks an equal-size rewrite when only ctime changes and rejects a race during the read', () => {
+    const h = harness()
+    h.stat({ ctimeMs: 20 })
+    h.refresh('thread', { force: true })
+    h.refresh('thread', { force: true })
+    expect(h.parse).toHaveBeenCalledTimes(1)
+    h.stat({ ctimeMs: 21 })
+    h.parse.mockImplementationOnce(() => { h.stat({ ctimeMs: 22 }); return h.state })
+    const count = h.apply.mock.calls.length
+    expect(h.refresh('thread', {})).toBe(false)
+    expect(h.apply).toHaveBeenCalledTimes(count)
+    h.refresh('thread', {})
+    expect(h.parse).toHaveBeenCalledTimes(3)
+    expect(h.apply).toHaveBeenCalledTimes(count + 1)
+  })
+
   it('reapplies cached state after close/reopen without reparsing or delaying the existing reducer', () => {
     const h=harness();h.refresh('thread',{force:true,observeRuntime:true})
     h.tracker.rolloutLiveSequence=0;h.tracker.externalOpen=false

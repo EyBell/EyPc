@@ -1455,11 +1455,15 @@ async function checkColdRolloutAdmission(require, source, fixture) {
     let parent = 'original-parent'
     let statReads = 0
     let backgroundProbes = 0
+    // The cold path subtracts elapsed setup time from its 750 ms budget.
+    // Identify it by the active step even when the clock crosses a millisecond.
+    let cold = true
     const context = {
       process: { platform: 'darwin' },
       execFile(command, args, { timeout }, callback) {
         assert.equal(command, '/usr/sbin/lsof')
-        const cold = timeout === 750
+        if (cold) assert.ok(timeout > 0 && timeout <= context.CODEX_COLD_ROLLOUT_PROBE_TIMEOUT_MS, name)
+        else assert.equal(timeout, 3_000, name)
         assert.deepEqual(Array.from(args), ['-n', '-Fpcfan', '--', ...(cold ? earlier.map(row => row.path) : []), candidate])
         if (!cold) backgroundProbes += 1
         const access = (backgroundProbes === 2 && changes.retryAccess)
@@ -1509,6 +1513,7 @@ async function checkColdRolloutAdmission(require, source, fixture) {
       latest: new Map([...earlier.map(row => [row.id, { ...turn, id: `${row.id}-turn` }]), ...latest]),
       readSucceededIds: new Set(listed.map(row => row.id))
     }, changes.sideRelations)
+    cold = false
     if (changes.genuineInterruption) assert.equal(opened, null, 'a genuine idle interruption is not a detached writer candidate')
     if (changes.detachedRoot || changes.sideRelations && !changes.sideRelations.has(threadId)) {
       assert.equal(opened?.get(threadId)?.writable, (changes.access || 'u') === 'u', `${name}: exact writer decides the detached candidate`)
@@ -2458,7 +2463,7 @@ async function checkHotTargetedInventory(require, source) {
         ids.filter(id => nativeCompletionReceipts.has(id)).map(id => [id, nativeCompletionReceipts.get(id)]))
     },
     codexSideParentThreadId: id => sideRelations.get(id), codexAllSideRelations: () => sideRelations,
-    codexRetiredThreadIds: new Map(), codexTargetedInventoryFences: fences,
+    codexRetiredThreadIds: new Map(), codexTargetedInventoryFences: fences, codexTargetedInventoryPending: new Map(),
     codexLocalArchiveRecoverySuppressions: new Set(), codexWatchedRolloutCandidates: new Map(),
     codexInventorySideBranchEvidence: new Map(), codexDesktopSideRelations: new Map(),
     codexRolloutProof: ({ path }) => ({ candidate: path, dev: 1, ino: 2 }),

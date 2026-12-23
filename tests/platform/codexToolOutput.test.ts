@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module'
 import { posix } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 const require = createRequire(import.meta.url)
 const { createCodexNativeStatePaths } = require('../../preload/codex/native-state-paths.cjs')
@@ -146,5 +146,104 @@ describe('tool output byte validation', () => {
       expect(state.input.pending).toBe(false)
       expect(state.plan.planReady).toBe(true)
     }
+  })
+})
+
+describe('one rollout reduction across tail windows', () => {
+  const record = (value: any) => value && typeof value === 'object' ? value : {}
+  const evidence = createCodexRolloutEvidence({ record, timestampMs: Number })
+  const runtime = createCodexRolloutRuntimeState({ record, rolloutTimestampMs: evidence.codexRolloutTimestampMs })
+  const event = (type: string, offset: number, extra = {}) => JSON.stringify({
+    timestamp: stamp + offset, type: 'event_msg', payload: { type, turn_id: 'a', ...extra }
+  })
+  const start = event('task_started', 0)
+  const item = event('agent_message', 1, { text: '行一\n行二🌱' })
+  const end = event('task_complete', 2)
+  function reduce(text: string, append: number, reader?: ReturnType<typeof createLineReader>) {
+    return {
+      input: evidence.codexRolloutPendingUserInputStateText(text, undefined, 'a', undefined, undefined, false, undefined, undefined, reader),
+      runtime: runtime.codexRolloutRuntimeStateText(text, append, undefined, 'a', reader),
+      plan: evidence.codexRolloutPendingPlanStateText(text, reader)
+    }
+  }
+
+  it('splits once and parses each position once across CRLF, LF and narrower Plan windows', () => {
+    const reader = createLineReader()
+    const suffix = item + '\r\n' + end
+    const text = start + '\r\n' + item + '\n' + suffix
+    const parse = vi.spyOn(JSON, 'parse')
+    const split = vi.spyOn(String.prototype, 'split')
+    let splits, parses, result, plan
+    try {
+      result = reduce(text, 1, reader)
+      plan = evidence.codexRolloutPendingPlanStateText(suffix, reader)
+      splits = split.mock.calls.length
+      parses = parse.mock.calls.length
+    } finally {
+      split.mockRestore()
+      parse.mockRestore()
+      reader.finish()
+    }
+    expect(result).toEqual(reduce(text, 1))
+    expect(plan).toEqual(evidence.codexRolloutPendingPlanStateText(suffix))
+    expect([splits, parses]).toEqual([1, 4])
+  })
+
+  it('reuses the widened rows, rejects changed and mid-line suffixes, and clears all views on finish', () => {
+    const reader = createLineReader()
+    const tail = item + '\r\n' + end
+    const full = start + '\n' + tail
+    const first = reader.split(tail)
+    const value = reader.parse(first[0], 2)
+    const wider = reader.split(full)
+    expect(reader.split(full)).toBe(wider)
+    expect(reader.parse(reader.split(full, true)[1], 2)).toBe(value)
+    for (const sample of [tail.slice(1), tail.replace('行二', '修改'), tail + '\n', '', '\r\n', '\r\r\n', '\r']) {
+      expect(reader.split(sample)).toEqual(sample.split(/\r?\n/))
+      expect(reader.split(sample, true)).toEqual(sample.split('\n'))
+    }
+    const changed = item.replace('行二', '修改')
+    expect(reader.parse(changed, 2)).toEqual(JSON.parse(changed))
+    expect(() => reader.parse(changed.slice(0, -1), 2)).toThrow(SyntaxError)
+    const last = reader.parse(item, 2)
+    reader.finish()
+    expect(reader.split(full)).not.toBe(wider)
+    expect(reader.parse(item, 2)).not.toBe(last)
+    reader.finish()
+  })
+
+  it('preserves ordered duplicates, invalid rows, unterminated records and UTF-8 append boundaries', () => {
+    const call = JSON.stringify({ type: 'response_item', timestamp: stamp + 1,
+      payload: { type: 'function_call', name: 'request_user_input', call_id: 'tool', turn_id: 'a' } })
+    const reply = output('一\n二🌱')
+    const plan = event('item_completed', 2, { item: { type: 'Plan', id: 'p' } })
+    const body = [start, '', 'null', '{"x":', item, item, call, plan, plan].join('\r\n') + '\n'
+    const reader = createLineReader()
+    for (const tail of [reply + call, call + '\n' + reply, end, end.slice(0, -1), item + '\r', '中文🌱\n' + item]) {
+      const text = body + tail
+      const bytes = Buffer.byteLength(tail)
+      for (const append of [0, 1, bytes - 1, bytes, bytes + 1, Buffer.byteLength(text)]) {
+        const result = reduce(text, append, reader)
+        expect(result).toEqual(reduce(text, append))
+        if (tail === reply + call) expect(result.input.pending).toBe(true)
+        if (tail === call + '\n' + reply) expect(result.input.pending).toBe(false)
+      }
+    }
+    reader.finish()
+  })
+
+  it('keeps separate raw and CR-stripped size guards and the original parse cache limit', () => {
+    const reader = createLineReader()
+    for (const length of [999_999, 1_000_000, 1_000_001]) {
+      const text = start.padEnd(length) + '\r\n'
+      const state = reduce(text, 2, reader)
+      expect(state).toEqual(reduce(text, 2))
+      expect(state.input.known).toBe(length <= 1_000_000)
+      expect(state.runtime.known).toBe(length < 1_000_000)
+      reader.finish()
+    }
+    expect(reader.parse(item, 8192)).toBe(reader.parse(item, 8192))
+    expect(reader.parse(item, 8193)).not.toBe(reader.parse(item, 8193))
+    reader.finish()
   })
 })

@@ -83,9 +83,18 @@ function measure(create, inputs, changes) {
   assert.equal(initial.views.counts.active, roots)
   for (let i = 0; i < warmup; i++) kernel.publishEvidence(inputs[i])
   refs = noops = reused = 0
+  const latencies = { changed: [], unchanged: [] }
+  let seen = kernel.getPackage().packageRevision
   const start = process.cpuUsage()
-  for (let i = warmup; i < inputs.length; i++) kernel.publishEvidence(inputs[i])
+  for (let i = warmup; i < inputs.length; i++) {
+    const begin = performance.now()
+    const next = kernel.publishEvidence(inputs[i])
+    const elapsed = performance.now() - begin
+    latencies[next.packageRevision === seen ? 'unchanged' : 'changed'].push(elapsed)
+    seen = next.packageRevision
+  }
   const cpu = process.cpuUsage(start)
+  assert.equal(latencies.changed.length, changes)
   const result = kernel.getPackage()
   assert.equal(noops, inputs.length - warmup - changes)
   assert.equal(result.packageRevision, initial.packageRevision + changes)
@@ -95,7 +104,7 @@ function measure(create, inputs, changes) {
   assert.equal(result.providerHealth.codex.generation, inputs.at(-1).sourceGenerations.codex)
   assert.equal(kernel.getCodexDiagnosticMembers(result).size, roots)
   kernel.close()
-  return { cpuMs: (cpu.user + cpu.system) / 1000, refs, noops, reused }
+  return { cpuMs: (cpu.user + cpu.system) / 1000, refs, noops, reused, latencies }
 }
 
 // Deliberately outside the timed section. Check intermediate states, including
@@ -212,7 +221,15 @@ for (const mode of large ? ['mixed'] : ['advancing', 'replay', 'mixed']) {
   for (const [name, samples] of results) {
     const times = samples.map(sample => +sample.cpuMs.toFixed(2)).sort((a, b) => a - b)
     const { refs, noops, reused } = samples[0]
-    summary.scenarios.push({ mode, name, commits, changes, medianCpuMs: times[Math.floor(rounds / 2)], times, refs, noops, reused })
+    // Time synchronous evidence-to-package reduction, not IPC or display.
+    const latencyMs = {}
+    for (const group of ['changed', 'unchanged']) {
+      const values = samples.flatMap(s => s.latencies[group]).sort((a, b) => a - b)
+      if (!values.length) continue
+      const percentile = p => +values[Math.ceil(values.length * p) - 1].toFixed(4)
+      latencyMs[group] = { n: values.length, p50: percentile(0.5), p95: percentile(0.95), p99: percentile(0.99) }
+    }
+    summary.scenarios.push({ mode, name, commits, changes, medianCpuMs: times[Math.floor(rounds / 2)], times, refs, noops, reused, latencyMs })
   }
 }
 console.log(JSON.stringify(summary, null, 2))

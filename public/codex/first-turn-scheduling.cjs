@@ -67,7 +67,7 @@ function createFirstTurnScheduling({ timers, reads, scopeCurrent, probe, proofOf
       && (!sampledTurn || turn === sampledTurn)
       && rollout.candidate === proof.candidate && rollout.stat.dev === proof.dev
       && rollout.stat.ino === proof.ino && rollout.stat.size === proof.size
-      && rollout.stat.mtimeMs === proof.mtimeMs
+      && rollout.stat.mtimeMs === proof.mtimeMs && rollout.stat.ctimeMs === proof.ctimeMs
     return {
       id, current,
       async confirm(rollout, turn) {

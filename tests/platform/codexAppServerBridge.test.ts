@@ -1220,6 +1220,16 @@ function loadCodexBridge(
   const testPlatform: Record<string, any> = { ...exposedPlatform, companionKernel: internalKernel }
 
   return {
+    targetedInventory: () => vm.runInNewContext(`({
+      queue: queueCodexTargetedInventoryRead, hints: codexWatchedRolloutCandidates,
+      meter: resourceUsage, cache: codexThreadTurnStatusCache, wake: codexWakeWatchedRolloutCandidates
+    })`, sandbox) as {
+      queue: (id: string, hint?: object, at?: number) => boolean
+      hints: Map<string, object>
+      wake: () => void
+      meter: { count: (name: string, value?: number) => void }
+      cache: Map<string, { turn: { id: string } }>
+    },
     taskConfiguration: () => vm.runInNewContext('companionTaskConfiguration()', sandbox) as Record<string, any>,
     bridge: (sandbox.window as {
       eypcPlatform: {
@@ -1323,6 +1333,225 @@ function loadCodexBridge(
       .get(`/tmp/.codex/${root}`)?.interval || 0
   }
 }
+
+describe('targeted inventory expiry', () => {
+  async function fixture() {
+    vi.useFakeTimers()
+    const child = new FakeCodexProcess()
+    const context = loadCodexBridge(child, undefined, null, true)
+    const snapshot = await readInventoryWithFakeTimers(context)
+    const kernel = seedSingleCodexKernelTask(context, snapshot, snapshot.value.threads[3])
+    await vi.advanceTimersByTimeAsync(10)
+    const { queue, hints, meter, cache, wake } = context.targetedInventory()
+    const count = vi.spyOn(meter, 'count')
+    const start = context.diagnosticEvents.length
+    const id = child.createdThreadId
+    const hint = { path: `/tmp/.codex/sessions/${id}.jsonl`, observedAt: Date.now(), wakes: 0, nextWakeAt: Date.now() + 160 }
+    const events = () => context.diagnosticEvents.slice(start).filter(e =>
+      e.event === 'codex-task-sync' && e.details.stage === 'inventory-targeted-read')
+    const reads = () => child.writes.filter(frame => frame.method === 'thread/turns/list' && frame.params?.threadId === id)
+    const expired = () => count.mock.calls.filter(([name]) => name === 'expired').length
+    const key = crypto.createHash('sha256').update(id).digest('hex').slice(0, 32)
+    const current = () => kernel.getPackage().tasks.find((task: Record<string, any>) => task.key === key)
+    return { child, id, hint, queue, hints, cache, events, reads, expired, current, wake, bridge: context.bridge }
+  }
+
+  it('counts a missing rollout before dispatch and admits the first readable write', async () => {
+    const { child, id, hint, hints, queue, reads, events, expired, current, bridge } = await fixture()
+    try {
+      hints.set(id, hint)
+      expect(queue(id, hint)).toBe(true)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(reads()).toHaveLength(0)
+      expect(expired()).toBe(1)
+      expect(events()).toMatchObject([{ outcome: 'expired', durationMs: 0, details: { reason: 'rollout-unavailable' } }])
+      expect(events()[0].details.requestedAt).toBeUndefined()
+      expect(current()).toBeUndefined()
+      child.rolloutTexts.set(id, '{}')
+      child.inProgressTurnIds.add(id)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(queue(id, hint)).toBe(true)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(reads()).toHaveLength(1)
+      expect(current()?.phase).toBe('running')
+      expect(expired()).toBe(1)
+    } finally { bridge.close() }
+  })
+
+  it('counts the initial missing file and four bounded wakes without sending Turn reads', async () => {
+    const { id, hint, hints, queue, reads, events, expired, wake, bridge } = await fixture()
+    try {
+      hints.set(id, hint)
+      expect(queue(id, hint)).toBe(true)
+      wake()
+      await vi.advanceTimersByTimeAsync(5_600)
+      expect(reads()).toHaveLength(0)
+      expect(expired()).toBe(5)
+      expect(events().map(event => [event.outcome, event.details.reason, event.details.queuedAt - hint.observedAt]))
+        .toEqual([0, 160, 500, 1_500, 4_500].map(ms => ['expired', 'rollout-unavailable', ms]))
+    } finally { bridge.close() }
+  })
+
+  it.each(['cache', 'published root'])('identifies an older response against the %s after dispatch', async source => {
+    const { child, id, queue, cache, events, expired, current, bridge } = await fixture()
+    try {
+      child.rolloutTexts.set(id, '{}')
+      child.inProgressTurnIds.add(id)
+      expect(queue(id)).toBe(true)
+      await vi.advanceTimersByTimeAsync(10)
+      expect(current()?.phase).toBe('running')
+      // Without a cached Turn, the order check is against the live root.
+      if (source === 'published root') cache.delete(id)
+      const at = Date.now()
+      child.turnOverrides.set(id, { id: 'old', status: 'completed', startedAt: 1_800_000_000, completedAt: 1_800_000_020 })
+      expect(queue(id)).toBe(true)
+      await vi.advanceTimersByTimeAsync(0)
+      if (source === 'cache') expect(cache.get(id)?.turn.id).toBe(`turn-${id}`)
+      expect(current()?.phase).toBe('running')
+      expect(expired()).toBe(0)
+      const failures = events().filter(event => event.outcome === 'expired')
+      expect(failures).toMatchObject([{ details: { queuedAt: at, requestedAt: at, reason: 'turn-superseded' } }])
+      expect(failures[0].details.receivedAt).toBe(source === 'cache' ? undefined : at)
+    } finally { bridge.close() }
+  })
+
+  it('keeps an unresolved attached read visible without reusing cached response times', async () => {
+    const { child, id, queue, cache, events, expired, bridge } = await fixture()
+    try {
+      const side = BULK_THREAD_IDS[0]
+      child.rolloutTexts.set(id, '{}')
+      child.threadSources.set(id, 'user')
+      const write = child.stdin.write
+      child.stdin.write = (line, sent) => {
+        const frame = JSON.parse(line)
+        if (frame.method !== 'thread/read' || frame.params.threadId !== side) return write(line, sent)
+        queueMicrotask(() => child.stdout.emit('data', JSON.stringify({ id: frame.id, result: { thread: {
+          id: side, threadSource: 'user', attachedToThreadId: id, status: { type: 'notLoaded', activeFlags: [] }
+        } } }) + '\n'))
+        return true
+      }
+      expect(queue(side)).toBe(true)
+      await vi.advanceTimersByTimeAsync(10)
+      const saved = cache.get(side)
+      expect(saved?.turn.id).toBe(`turn-${side}`)
+      const at = Date.now()
+      child.emptyTurnIds.add(side)
+      const before = child.writes.length
+      expect(queue(side)).toBe(true)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(child.writes.slice(before).filter(frame => frame.method === 'thread/turns/list' && frame.params?.threadId === side))
+        .toHaveLength(2)
+      expect(cache.get(side)).toBe(saved)
+      expect(expired()).toBe(0)
+      const failures = events().filter(event => event.outcome === 'expired')
+      expect(failures).toMatchObject([{ details: { queuedAt: at, requestedAt: at, reason: 'read-unavailable' } }])
+      expect(failures[0].details.receivedAt).toBeUndefined()
+      child.emptyTurnIds.delete(side)
+      child.turnOverrides.set(side, { id: 'next', status: 'inProgress', startedAt: 2_000_000_090 })
+      await vi.advanceTimersByTimeAsync(1)
+      expect(cache.get(side)?.turn.id).toBe('next')
+    } finally { bridge.close() }
+  })
+
+  // Keep the first Turn result in flight behind membership verification.
+  async function inFlight(delay = 0, watched = false) {
+    const state = await fixture()
+    const { child, id, queue, hint, hints, events } = state
+    child.rolloutTexts.set(id, '{}')
+    if (!watched) child.inProgressTurnIds.add(id)
+    child.heldMethods.add('thread/read')
+    const write = child.stdin.write
+    if (delay) child.stdin.write = (line, sent) => write(line, sent && (() => { setTimeout(sent, delay) }))
+    const at = Date.now()
+    if (watched) hints.set(id, hint)
+    expect(queue(id, watched ? hint : undefined)).toBe(true)
+    await vi.advanceTimersByTimeAsync(delay)
+    child.stdin.write = write
+    expect(events()).toMatchObject([{ outcome: 'requested', details: { queuedAt: at, requestedAt: at + delay } }])
+    child.inProgressTurnIds.delete(id)
+    if (watched) child.turnOverrides.set(id, { id: 'next', status: 'inProgress', startedAt: 2_000_000_090 })
+    const release = async () => {
+      child.heldMethods.delete('thread/read')
+      const request = child.writes.find(frame => frame.method === 'thread/read' && frame.params?.threadId === id)!
+      child.stdout.emit('data', JSON.stringify({ id: request.id, result: { thread: {
+        id, threadSource: 'user', cwd: '/tmp/chats', path: hint.path, status: { type: 'active', activeFlags: [] }
+      } } }) + '\n')
+      await vi.advanceTimersByTimeAsync(1)
+    }
+    return { ...state, release, at }
+  }
+
+  it('merges a strictly earlier wake into the submitted read', async () => {
+    const { id, queue, reads, current, release, at, bridge } = await inFlight()
+    try {
+      expect(queue(id, undefined, at - 1)).toBe(true)
+      await release()
+      expect(reads()).toHaveLength(1)
+      expect(current()?.phase).toBe('running')
+    } finally { bridge.close() }
+  })
+
+  it.each([0, 2])('keeps a wake after submission with a %i ms delayed write receipt', async delay => {
+    const { id, queue, reads, current, expired, release, at, bridge } = await inFlight(delay)
+    try {
+      const wake = at + (delay ? 1 : 0)
+      expect(queue(id, undefined, wake)).toBe(true)
+      expect(queue(id, undefined, wake)).toBe(true)
+      await release()
+      expect({ reads: reads().length, phase: current()?.phase, expired: expired() })
+        .toEqual({ reads: 2, phase: 'completed', expired: 0 })
+    } finally { bridge.close() }
+  })
+
+  it('does not retire a watched hint needed by a queued follow-up', async () => {
+    const { id, hint, hints, queue, reads, current, expired, release, bridge } = await inFlight(0, true)
+    try {
+      await vi.advanceTimersByTimeAsync(1)
+      expect(queue(id, hint)).toBe(true)
+      await release()
+      expect({ reads: reads().length, phase: current()?.phase, expired: expired() })
+        .toEqual({ reads: 2, phase: 'running', expired: 0 })
+      expect(hints.has(id)).toBe(false)
+    } finally { bridge.close() }
+  })
+
+  it('rejects a replaced hint even when its file is readable', async () => {
+    const { id, child, hint, hints, queue, reads, events, expired, bridge } = await fixture()
+    try {
+      child.rolloutTexts.set(id, '{}')
+      hints.set(id, hint)
+      expect(queue(id, hint)).toBe(true)
+      hints.set(id, { ...hint })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(reads()).toHaveLength(0)
+      expect(expired()).toBe(1)
+      expect(events()).toMatchObject([{ outcome: 'expired', details: { reason: 'member-changed' } }])
+    } finally { bridge.close() }
+  })
+
+  it('reports the original queue deadline exactly once and still dispatches late', async () => {
+    const { id, queue, reads, current, events, expired, release, bridge } = await inFlight()
+    try {
+      await vi.advanceTimersByTimeAsync(1)
+      const queuedAt = Date.now()
+      expect(queue(id)).toBe(true)
+      await vi.advanceTimersByTimeAsync(999)
+      expect(expired()).toBe(0)
+      expect(queue(id)).toBe(true)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(expired()).toBe(1)
+      expect(events().filter(event => event.outcome === 'expired')).toMatchObject([{
+        durationMs: 1000, details: { queuedAt, reason: 'queue-deadline' }
+      }])
+      await release()
+      expect(reads()).toHaveLength(2)
+      expect(current()?.phase).toBe('completed')
+      expect(expired()).toBe(1)
+      expect(events().filter(event => event.outcome === 'requested').at(-1)?.details)
+        .toMatchObject({ queuedAt, requestedAt: queuedAt + 1_000 })
+    } finally { bridge.close() }
+  })
+})
 
 describe('Codex App Server preload bridge', () => {
   it('adopts Desktop unread for an external Thread the Host has no record for', async () => {

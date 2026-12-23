@@ -38,13 +38,13 @@ function rolloutTailText(entry, maximumBytes, sample, prior) {
     sample.start = fileSize - buffer.length + start
   }
   return Number.isSafeInteger(sample?.decisionAppend) && sample.decisionAppend >= 0
-    ? decisionTailText(entry, start, sample.decisionAppend, prior) : buffer.toString('utf8', start)
+    ? decisionTailText(entry, start, sample.decisionAppend, prior, sample) : buffer.toString('utf8', start)
 }
 
 function continuousRolloutInput(stat, mtimeMs, turnId, sample, cached) {
   return turnId && cached?.turnId === turnId && cached.dev === stat.dev && cached.ino === stat.ino
     && sample.start <= cached.size && (cached.size < stat.size
-      || cached.size === stat.size && cached.mtimeMs === mtimeMs) ? cached : null
+      || cached.size === stat.size && cached.mtimeMs === mtimeMs && cached.ctimeMs === stat.ctimeMs) ? cached : null
 }
 
 function rolloutInputSample(stat, sample, input, turnId, seed) {

@@ -196,7 +196,10 @@ function sameIndexRow(row, raw) {
     && row.updatedSecond === raw.g && row.updatedMs === raw.h && row.recency === raw.i
     && row.attachedParent === raw.j && row.spawnParent === raw.k && row.spawnStatus === raw.l
     && row.readRevision === raw.m && row.unread === raw.n && row.pinned === raw.o
-    && Object.hasOwn(raw, 'a') && Object.hasOwn(raw, 'b') && Object.hasOwn(raw, 'c')
+}
+
+function hasIndexColumns(raw) {
+  return Object.hasOwn(raw, 'a') && Object.hasOwn(raw, 'b') && Object.hasOwn(raw, 'c')
     && Object.hasOwn(raw, 'd') && Object.hasOwn(raw, 'e') && Object.hasOwn(raw, 'f')
     && Object.hasOwn(raw, 'g') && Object.hasOwn(raw, 'h') && Object.hasOwn(raw, 'i')
     && Object.hasOwn(raw, 'j') && Object.hasOwn(raw, 'k') && Object.hasOwn(raw, 'l')
@@ -314,8 +317,9 @@ function createCodexSubagentDiscovery(dependencies = {}) {
   let scopeGeneration = 0
   let recentRootRead = null
   let pendingInventoryRead = null
-  const indexReader = createInventoryReader(dependencies.spawn)
+  const indexReader = createInventoryReader(dependencies.spawn, fs)
   const receiptBatch = new Map()
+  let pendingReceipts = null
   let inventoryBaseline = null
   let inventorySequence = 0
   let retryGroupsAt = 0
@@ -978,6 +982,7 @@ function createCodexSubagentDiscovery(dependencies = {}) {
   function codexResetSubagentDiscovery(options = {}) {
     scopeGeneration += 1
     pendingInventoryRead = null
+    pendingReceipts = null
     indexReader.close()
     inventoryBaseline = null
     retryGroupsAt = 0
@@ -1019,8 +1024,9 @@ function createCodexSubagentDiscovery(dependencies = {}) {
       const databaseFile = nativeStateFile(directory)
       if (!databaseFile) return { outcome: 'database-missing', value: null }
       const bin = resolveSqliteBin(fs, dependencies.sqliteBin)
+      const execFile = bin && (dependencies.execFile || require('node:child_process').execFile)
       const query = bin
-        ? (sql, timeout = 1_500, version) => querySqliteCli({ execFile: dependencies.execFile || require('node:child_process').execFile },
+        ? (sql, timeout = 1_500, version) => querySqliteCli({ execFile },
           bin, databaseFile, sql, { timeout, maxBuffer, observation, version, batch: version ? receiptBatch : null })
         : (sql) => {
             const DatabaseSync = dependencies.DatabaseSync || require('node:sqlite').DatabaseSync
@@ -1115,20 +1121,60 @@ function createCodexSubagentDiscovery(dependencies = {}) {
     return attachedSideSample?.directory === directory ? attachedSideSample : null
   }
 
+  function completionSql(ids) {
+    return `SELECT t.id, r.last_published_turn AS turnId, r.first_unread_turn IS NOT NULL AS unread
+        FROM threads AS t JOIN thread_read_receipts AS r ON r.thread_id = t.id
+        WHERE t.id IN (${ids.map(id => `'${id}'`).join(',')}) AND t.archived = 0 AND t.thread_source = 'user'
+          AND t.attached_thread_parent_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM thread_spawn_edges AS edge WHERE edge.child_thread_id = t.id)`
+  }
+
+  // The receipt driver already dispatches on the next microtask. Include
+  // sibling root ids only until that same boundary, never an in-flight read.
+  // The per-caller scope check and requested-id filter remain independent.
+  // The caller schedules at most four groups of four targets per drain.
+  function queueReceipts(query, ids, source, stable) {
+    const { directory, file, bin, version } = source
+    const driver = dependencies.execFile
+    let batch = pendingReceipts
+    if (batch && batch.directory === directory && batch.file === file && batch.bin === bin
+      && batch.version === version && batch.driver === driver
+      && (batch.ids.size + ids.length <= 16 || ids.every(id => batch.ids.has(id)))) {
+      for (const id of ids) batch.ids.add(id)
+      usage.count('mergedSql')
+    } else {
+      batch = pendingReceipts = { directory, file, bin, version, driver, ids: new Set(ids) }
+      batch.read = Promise.resolve().then(() => {
+        if (pendingReceipts === batch) pendingReceipts = null
+        batch.deadline = Date.now() + 1500
+        if (!stable()) return null
+        return query(completionSql([...batch.ids]))
+      })
+    }
+    return batch.read.catch(error => {
+      // A malformed or oversized sibling must not suppress a healthy root.
+      const remaining = batch.deadline - Date.now()
+      if (batch.ids.size === ids.length || remaining <= 0
+        || (error?.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' && !(error instanceof SyntaxError))) throw error
+      return stable() ? query(completionSql(ids), remaining) : null
+    })
+  }
+
   async function codexReadRootCompletionReceipts(directory, threadIds, isCurrent) {
     const generation = scopeGeneration
     const ids = [...new Set(threadIds.filter(id => NATIVE_THREAD_ID.test(id)))].slice(0, SPAWN_EDGE_BATCH_SIZE)
     if (!ids.length) return new Map()
     const requestedAt = Date.now()
-    const { value } = await readNativeState(directory, async (query, file) => {
+    const { value } = await readNativeState(directory, async (query, file, driver, bin) => {
       const identity = spawnDatabaseIdentity(file)
       if (!identity) return null
-      const rows = await query(`SELECT t.id, r.last_published_turn AS turnId, r.first_unread_turn IS NOT NULL AS unread
-        FROM threads AS t JOIN thread_read_receipts AS r ON r.thread_id = t.id
-        WHERE t.id IN (${ids.map(id => `'${id}'`).join(',')}) AND t.archived = 0 AND t.thread_source = 'user'
-          AND t.attached_thread_parent_id IS NULL
-          AND NOT EXISTS (SELECT 1 FROM thread_spawn_edges AS edge WHERE edge.child_thread_id = t.id)`, 1500, `${generation}:${identity}`)
-      return nativeStateFile(directory) === file && spawnDatabaseIdentity(file) === identity ? rows : null
+      const version = `${generation}:${identity}`
+      const stable = () => generation === scopeGeneration && nativeStateFile(directory) === file
+        && spawnDatabaseIdentity(file) === identity
+      const rows = await (driver === 'cli' && ids.length <= 4 && process.env?.EYPC_RESOURCE_SQL !== '0'
+        ? queueReceipts(query, ids, { directory, file, bin, version }, stable)
+        : query(completionSql(ids), 1500, version))
+      return stable() ? rows : null
     }, 64 * 1024)
     if (!value || generation !== scopeGeneration || isCurrent?.() === false) return null
     const requested = new Set(ids)
@@ -1283,11 +1329,16 @@ function createCodexSubagentDiscovery(dependencies = {}) {
       if (driver === 'cli' && request.database && request.database === base?.database && identity === base.identity
         && age >= 0 && age < INDEX_RECHECK_MS) {
         try {
-          const groupedSql = inventoryGroupQuery(source, columns, base.groups)
-          progress.indexInputBytes = Buffer.byteLength(groupedSql)
+          // An unchanged version needs neither the group digest list nor its SQL text.
+          let statement
+          const groupedSql = () => {
+            statement ||= inventoryGroupQuery(source, columns, base.groups)
+            progress.indexInputBytes = Buffer.byteLength(statement)
+            return statement
+          }
           const shared = await indexReader.read({
             bin: resolveSqliteBin(fs, dependencies.sqliteBin), file, database: request.database,
-            sql: groupedSql, deadline: started + 1500, max: 4 * 1024 * 1024, progress, witness: base.token
+            groupedSql, deadline: started + 1500, max: 4 * 1024 * 1024, progress, witness: base.token, alternate: base.alternate
           })
           if (!stable()) return null
           if (shared?.unchanged) {
@@ -1298,7 +1349,7 @@ function createCodexSubagentDiscovery(dependencies = {}) {
           }
           const remaining = 1500 - (Date.now() - started)
           if (remaining <= 0) throw Object.assign(new Error('sqlite-read-timeout'), { code: 'ETIMEDOUT' })
-          const parts = shared?.rows || await query(groupedSql, remaining)
+          const parts = shared?.rows || await query(groupedSql(), remaining)
           if (!shared && !stable()) return null
           const merged = mergeInventoryGroups(parts, base, keys)
           if (merged && process.env?.EYPC_RESOURCE_INDEX !== '0') {
@@ -1325,7 +1376,12 @@ function createCodexSubagentDiscovery(dependencies = {}) {
     if (value.merged) {
       const { groups, rows, delta } = value.merged
       const { identity, database, seededAt } = base
-      return { driver, issue: '', baseline: { identity, database, seededAt, rows, groups, token: value.token },
+      // Retain the other pipe's own probe only for the exact same verified
+      // row map. Rebuilds, full scans and independent CLI fallback drop it.
+      const token = value.token
+      const alternate = token && rows === base.rows
+        ? (token.identity === base.token?.identity ? base.alternate : base.token) : undefined
+      return { driver, issue: '', baseline: { identity, database, seededAt, rows, groups, token, alternate },
         sample: { identity: value.identity, rows, complete: true, delta } }
     }
     const rows = new Map()
@@ -1339,9 +1395,18 @@ function createCodexSubagentDiscovery(dependencies = {}) {
     for (let offset = 0; offset < limit; offset++) {
       const raw = value.rows[offset]
       const previous = previousRows?.get(raw?.[idAlias])
-      let row = previous && Object.keys(previous).length === keys.length ? previous : {}
-      const same = direct && raw && row === previous && sameIndexRow(row, raw)
-      if (!same) {
+      let row = previous && Object.keys(previous).length === keys.length ? previous : null
+      if (direct) {
+        if (!raw || !hasIndexColumns(raw)) return { driver, issue: 'invalid-row', sample: null }
+        if (!row || !sameIndexRow(row, raw)) {
+          row = {
+            id: raw.a, archived: raw.b, kind: raw.c, provider: raw.d, project: raw.e, visible: raw.f,
+            updatedSecond: raw.g, updatedMs: raw.h, recency: raw.i, attachedParent: raw.j,
+            spawnParent: raw.k, spawnStatus: raw.l, readRevision: raw.m, unread: raw.n, pinned: raw.o
+          }
+        }
+      } else {
+        row ||= {}
         for (let i = 0; i < keys.length; i++) {
           if (!raw || !Object.hasOwn(raw, aliases[i])) return { driver, issue: 'invalid-row', sample: null }
           const key = keys[i]

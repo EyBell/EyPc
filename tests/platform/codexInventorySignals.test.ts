@@ -147,3 +147,44 @@ it('drops delayed old-owner work and accepts the first complete frame of a new s
   vi.advanceTimersByTime(160)
   expect(f.refresh).toHaveBeenCalledTimes(1)
 })
+
+it('checks only changed or revocable rows against the prior native index and rechecks a stale delta', () => {
+  const roots = new Map(Array.from({ length: 4610 }, (_, n) =>
+    [String(n), { id: String(n), archived: 0, pinned: 0, readRevision: 1 }] as const))
+  const archived = { ...roots.get('3')!, archived: 1 }
+  const before = new Map<string, object>([...roots, ['3', archived]])
+  const current = new Map(before)
+  current.set('1', { ...roots.get('1'), readRevision: 2 })
+  current.set('2', { ...roots.get('2'), pinned: 1 })
+  const retired = new Map([['4', 'archive-inventory-confirmed']])
+  const fences = new Map([['3', {}]])
+  const queue = vi.fn(() => true)
+  const pin = vi.fn()
+  const restore = vi.fn()
+  const forget = vi.fn()
+  const apply = runInNewContext(part('function codexApplyNativeInventoryIndex(', 'function codexPrimeNativeInventory(')
+    + '\ncodexApplyNativeInventoryIndex', {
+    resourceUsage: { changes: vi.fn() }, codexActivityInventory: new Map([['3', {}]]),
+    codexRetiredThreadIds: retired, codexVerifiedOfficialThreadIds: new Set(),
+    codexSideParentThreadId: () => '', codexTargetedInventoryFences: fences,
+    codexLocalArchiveRecoverySuppressions: new Set(), codexWatchedRolloutCandidates: new Map(),
+    scheduleCodexNativeInventoryCoverage: vi.fn(), codexForgetExternallyArchivedThread: forget, restoreCodexThreadMapping: restore,
+    codexSubagentDiscovery: null, queueCodexTargetedInventoryRead: queue, requestCodexPinReconciliation: pin
+  })
+  const spy = vi.spyOn(before, 'get')
+  const delta = { baseRows: before, changedIds: new Set(['1', '2']), removedIds: new Set() }
+  expect(apply({ rows: current, delta }, { rows: before }, 123)).toMatchObject({
+    changed: 3, targeted: 1, lostCoverage: false
+  })
+  expect(spy.mock.calls.map(([id]) => id)).toEqual(['1', '2', '3', '4'])
+  expect(queue).toHaveBeenCalledExactlyOnceWith('1', undefined, 123)
+  expect(pin).toHaveBeenCalledOnce()
+  expect(fences.has('3')).toBe(false)
+  expect(forget).toHaveBeenCalledOnce()
+  expect(restore).toHaveBeenCalledWith('4')
+  spy.mockClear()
+  queue.mockClear()
+  apply({ rows: current, delta: { ...delta, baseRows: new Map(), changedIds: new Set() } }, { rows: before }, 124)
+  expect(spy).toHaveBeenCalledTimes(before.size)
+  expect(queue).toHaveBeenCalledExactlyOnceWith('1', undefined, 124)
+})

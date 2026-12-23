@@ -79,6 +79,21 @@ function subject(dir, targeted = false) {
       vars.codexThreadPendingInputCache.set('synthetic', state.inputEvidence)
       return state
     },
+    checked(frame) {
+      const state = this.step(frame)
+      if (!targeted) {
+        // The old reader did not retain the change clock. Supply only that
+        // fixture fact to the old result, and require it on the new path.
+        for (const evidence of [state.inputEvidence, state.planEvidence]) {
+          if (!evidence) continue
+          if (dir === prior && !Object.hasOwn(evidence, 'ctimeMs')) return { ...state,
+            inputEvidence: { ctimeMs: stat.ctimeMs, ...state.inputEvidence },
+            planEvidence: state.planEvidence && { ctimeMs: stat.ctimeMs, ...state.planEvidence } }
+          assert.equal(evidence.ctimeMs, stat.ctimeMs)
+        }
+      }
+      return state
+    },
     counters: () => ({ reads, readBytes })
   }
 }
@@ -113,7 +128,7 @@ const summary = {}
 const rounds = 12 // Equal numbers of reference-first and candidate-first samples.
 const changedBulk = Buffer.from(bulk.replaceAll('接口返回-', '工具数据-'))
 assert.equal(changedBulk.length, Buffer.byteLength(bulk))
-for (const [kind, base] of Object.entries({ spread, plain, escapes, tools: bulk, rotation: bulk,
+for (const [kind, base] of Object.entries({ spread, plain, plainCRLF: plain.replaceAll('\n', '\r\n'), escapes, tools: bulk, rotation: bulk,
   changedRotation: bulk, terminal: bulk, small: output(2, 'ordinary').repeat(12) })) {
   const rows = frames(base)
   if (kind === 'rotation' || kind === 'changedRotation') rows.forEach((frame, i) => {
@@ -122,7 +137,7 @@ for (const [kind, base] of Object.entries({ spread, plain, escapes, tools: bulk,
     if (kind === 'changedRotation' && i % 2) changedBulk.copy(frame.data)
   })
   const ref = subject(prior, kind === 'terminal'), next = subject(root, kind === 'terminal')
-  for (const frame of rows) assert.deepStrictEqual(next.step(frame), ref.step(frame))
+  for (const frame of rows) assert.deepStrictEqual(next.checked(frame), ref.checked(frame))
   const samples = { reference: [], candidate: [] }
   const latencies = { reference: [], candidate: [] }
   const thread = { reference: [], candidate: [] }
@@ -168,7 +183,7 @@ function interleaved(dir) {
   for (let next = 3; next <= 12; next++) slots.push(1, next)
   slots.push(1)
   for (const ino of slots) {
-    states.push(instance.step({ data: file, ino, version: ino, append: tail.length, turn: 'a' }))
+    states.push(instance.checked({ data: file, ino, version: ino, append: tail.length, turn: 'a' }))
   }
   return { states, io: instance.counters() }
 }
@@ -176,4 +191,42 @@ const before = interleaved(prior)
 const after = interleaved(root)
 assert.deepStrictEqual(after.states, before.states)
 summary.interleaved = { frames: before.states.length, io: [before.io, after.io] }
+// Exercise the real targeted file-proof producer interleaved with the
+// watcher. The same bytes are observed twice at every step. Never elide a
+// changed version simply because its length and modification time match.
+function mixedProofs(dir) {
+  const src = readFileSync(resolve(dir, 'preload/index.js'), 'utf8')
+  const proof = compileFunction(src.slice(src.indexOf('function codexRolloutProof('),
+    src.indexOf('function codexSameRolloutProof(')) + '\nreturn codexRolloutProof',
+    ['codexThreadRolloutCandidate'])(() => ({ candidate: 'mixed', stat }))
+  const { createCodexNativeStatePaths } = createRequire(resolve(dir, 'preload/index.js'))('./codex/native-state-paths.cjs')
+  const size = 4 * MiB
+  const data = Buffer.alloc(size, 32)
+  const prefix = Buffer.from(event('task_started', 'a', 1))
+  const len = prefix.length
+  data[size - len - 1] = 10
+  const stat = { dev: 1, ino: 1, size, mtimeMs: ts, ctimeMs: ts }
+  let reads = 0, bytes = 0, calls = 0
+  const reader = createCodexNativeStatePaths({ process, path: {}, os: {}, fs: {
+    openSync: () => 1, closeSync() {}, fstatSync: () => stat,
+    readSync(_, out, offset, length, start) {
+      reads++
+      bytes += length
+      return data.copy(out, offset, start, start + length)
+    }
+  } })
+  for (let i = 0; i < 8; i++) {
+    const live = event('task_started', i % 2 ? 'a' : 'b', 1)
+    data.write(live, size - len)
+    stat.ctimeMs++
+    for (let n = 0; n < 4; n++) {
+      const sample = n % 2 ? stat : proof()
+      const value = reader.readRolloutTail('mixed', sample, size, { decisionAppend: 0 })
+      assert.equal(value.slice(-len), live)
+      calls++
+    }
+  }
+  return { calls, reads, bytes }
+}
+summary.mixedProofs = [mixedProofs(prior), mixedProofs(root)]
 console.log(JSON.stringify(summary))

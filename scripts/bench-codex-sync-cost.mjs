@@ -1,6 +1,8 @@
 // node scripts/bench-codex-sync-cost.mjs <reference checkout>
 // Synthetic fixtures. Optionally append --sqlite to time real CLI reads from
 // a private temporary database as well. Never reads the user's task database.
+// Append --query-count to --sqlite to count independent and shared CLI reads.
+// Add --query-stress for twelve alternating rounds, including individual batch times.
 // Append --profile-index to --sqlite for sqlite3 .timer / VM-step counters.
 import assert from 'node:assert/strict'
 import { execFile, spawnSync } from 'node:child_process'
@@ -193,6 +195,12 @@ if (process.argv.includes('--sqlite')) {
     if (profile) summary.independent = profileIndex(left, right, count)
     if (process.platform === 'darwin' && bin === '/usr/bin/sqlite3') {
       summary.attachments = await benchAttachments(dir, db, bin)
+      if (process.argv.includes('--query-stress')) {
+        summary.walRounds = []
+        for (let round = 0; round < 12; round++) {
+          summary.walRounds.push(await benchWalQueries(dir, db, bin, round))
+        }
+      } else if (process.argv.includes('--query-count')) summary.walQueries = await benchWalQueries(dir, db, bin)
     }
   } finally {
     db.close()
@@ -280,4 +288,119 @@ function profileIndex(left, right, count) {
     }
   }
   return result
+}
+
+// Count statements at the real CLI boundary, independently of resource-usage.
+// Alternate order. Each reader must observe the same committed snapshot.
+async function benchWalQueries(dir, db, bin, round = 0) {
+  const { spawn } = await import('node:child_process')
+  function open(root) {
+    const load = createRequire(resolve(root, 'preload/index.js'))
+    let queries = 0, starts = 0, previous
+    const reader = load('./codex/subagent-discovery.cjs').createCodexSubagentDiscovery({
+      fs: fileSystem, path: posix, validThreadId: Boolean, sqliteBin: bin,
+      spawn(...args) {
+        starts++
+        const child = spawn(...args)
+        const write = child.stdin.write.bind(child.stdin)
+        child.stdin.write = (text, ...rest) => {
+          assert.equal(text.split(';').length, 2)
+          queries++
+          return write(text, ...rest)
+        }
+        return child
+      },
+      execFile(...args) { queries++; starts++; return execFile(...args) }
+    })
+    const stats = {}
+    return {
+      stats, close: reader.closeInventoryReader,
+      async measure(kind) {
+        const before = queries, launched = starts
+        const read = (options = {}) => reader.codexReadInventoryIndex(dir, () => true, { previous, ...options })
+        const cpuStart = process.cpuUsage()
+        const at = performance.now()
+        function record(samples) {
+          const elapsed = performance.now() - at
+          const cost = process.cpuUsage(cpuStart)
+          const item = stats[kind] ||= { queries: 0, starts: 0, samples: 0, cpuMs: 0, ms: [] }
+          item.cpuMs += (cost.user + cost.system) / 1000
+          item.queries += queries - before
+          item.starts += starts - launched
+          item.samples += samples
+          item.ms.push(elapsed)
+        }
+        if (kind === 'receipts') {
+          const results = await Promise.all([61, 62, 63, 64].map(i =>
+            reader.codexReadRootCompletionReceipts(dir, [id(i)], () => true)))
+          record(results.length)
+          return results.map((result, n) => {
+            assert.equal(result.size, 1)
+            const row = result.get(id(61 + n))
+            assert.ok(Number.isFinite(row.requestedAt))
+            return [row.turnId, row.unread]
+          })
+        }
+        const pending = read({ forceFull: kind === 'force' })
+        const second = kind === 'joined' ? read({ joinPending: true }) : kind === 'concurrent' ? read() : null
+        const sample = await pending
+        const other = await second
+        record(second ? 2 : 1)
+        if (second) assert.deepStrictEqual(other, sample)
+        assert.ok(sample?.complete && sample.rows.size === rows.length)
+        previous = other || sample
+        return sample
+      }
+    }
+  }
+  const referenceReader = open(reference), candidateReader = open(current)
+  const update = db.prepare('UPDATE threads SET updated_at_ms=? WHERE id=?')
+  let tick = 7000
+  const pair = round % 2 ? [candidateReader, referenceReader] : [referenceReader, candidateReader]
+  async function check(kind) {
+    const [first, second] = pair.reverse()
+    const a = await first.measure(kind)
+    const b = await second.measure(kind)
+    assert.deepStrictEqual(a, b)
+    assert.equal(a.rows.get(id(0)).updatedMs, tick)
+  }
+  try {
+    update.run(tick, id(0))
+    await check('cold')
+    await check('prime')
+    for (let i = 0; i < 24; i++) {
+      update.run(++tick, id(0))
+      await check('changed')
+      await check('unchanged')
+      if (i % 4 === 0) {
+        update.run(++tick, id(0))
+        await check('joined')
+        update.run(++tick, id(0))
+        await check('concurrent')
+        await check('force')
+      }
+    }
+    const upsert = db.prepare('INSERT OR REPLACE INTO thread_read_receipts VALUES (?,?,?,?)')
+    for (let step = 0; step < 12; step++) {
+      const expected = [61, 62, 63, 64].map(i => {
+        const unread = (i + step) % 2 === 0
+        const turn = `synthetic-${step}-${i}`
+        upsert.run(id(i), step, unread ? turn : null, turn)
+        return [turn, unread]
+      })
+      for (const reader of pair.reverse()) assert.deepStrictEqual(await reader.measure('receipts'), expected)
+    }
+    for (const { stats } of pair) for (const item of Object.values(stats)) {
+      const sorted = item.ms.sort((a, b) => a - b)
+      item.p50Ms = +sorted[Math.floor(sorted.length / 2)].toFixed(3)
+      item.p95Ms = +sorted[Math.ceil(sorted.length * 0.95) - 1].toFixed(3)
+      item.cpuMs = +item.cpuMs.toFixed(3)
+      if (process.argv.includes('--query-stress')) item.ms = sorted.map(ms => +ms.toFixed(4))
+      else delete item.ms
+    }
+    return { reference: referenceReader.stats, candidate: candidateReader.stats }
+  } finally {
+    referenceReader.close()
+    candidateReader.close()
+  }
 }

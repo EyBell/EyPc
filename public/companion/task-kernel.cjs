@@ -1119,14 +1119,16 @@ function semanticPackage(packageValue, previous) {
     }])),
     focusedKey: packageValue.focusedKey || ''
   })
-  // A private graph update can retain both public references. Compare the
-  // header independently (including the last published focus) in that case.
+  // The only caller comparing against a previous package is a navigation
+  // focus update. Retain the published snapshot, not a second serialization
+  // of every task on each actual change. Compare content on reference drift.
   const { tasks, views } = packageValue
-  const body = previous && tasks === previous.tasks && views === previous.views
-    ? previous.body
-    : JSON.stringify({ tasks: tasks.map(semanticTask), views })
-  if (previous && header === previous.header && body === previous.body) return previous
-  return { header, body, tasks, views }
+  if (previous && header === previous.header) {
+    if (tasks === previous.tasks && views === previous.views) return previous
+    if (JSON.stringify({ tasks: tasks.map(semanticTask), views })
+      === JSON.stringify({ tasks: previous.tasks.map(semanticTask), views: previous.views })) return previous
+  }
+  return { header, tasks, views }
 }
 
 /** Kernel 工厂：私有图只在这里；对外只发根任务 Snapshot。 */
@@ -1174,6 +1176,10 @@ function createCompanionTaskKernel(dependencies = {}) {
   let currentPackage = emptyPackage(providers)
   let packageContinueReady = false
   const relationCoverageRestamped = new Set()
+  let settledCoverageFence = ''
+  // A new watermark must not turn every touched member into a dirty root
+  // on the next real transition. Point straight at its original input.
+  const projectionOrigins = new WeakMap()
   const providerEpochs = Object.fromEntries(PROVIDERS.map((provider) => [provider, 0]))
   const codexRolloutWithdrawals = new Map()
   const providerCacheStates = new Map()
@@ -1191,6 +1197,8 @@ function createCompanionTaskKernel(dependencies = {}) {
   let preflightInFlight = null
   let visibilityTimer = null
   let nextVisibilityTransitionAt = 0
+  let eligibilityCheckedAt = 0
+  let eligibilityExpiresAt = 0
   const archiveTombstones = new Map()
   // Dynamic Provider observations stay process-private. Public snapshots are
   // rebuilt from this retained graph and expose roots plus aggregate counts
@@ -1942,12 +1950,17 @@ function createCompanionTaskKernel(dependencies = {}) {
     clearVisibilityTimer()
     if (disposed || !enabled || !currentPackage.tasks.length) return
     const currentTime = now()
+    eligibilityCheckedAt = currentTime
+    eligibilityExpiresAt = Infinity
     let dueAt = 0
     for (const task of currentPackage.tasks) {
+      if (!task.dynamicEligible) continue
+      // Even non-waking pins/hidden rows must expire on the next observation.
+      const candidate = visibilityAnchor(task) + dynamicWindowMs
+      if (candidate < eligibilityExpiresAt) eligibilityExpiresAt = candidate
       // A pin is exempt from the window, so the moment it would have expired is
       // no longer a visibility transition worth waking up for.
-      if (!task.dynamicEligible || task.hidden || task.paused || taskPinned(task) || (task.planReady && (task.phase === 'stopped' || isAttentionTaskPhase(task.phase)))) continue
-      const candidate = visibilityAnchor(task) + dynamicWindowMs
+      if (task.hidden || task.paused || taskPinned(task) || (task.planReady && (task.phase === 'stopped' || isAttentionTaskPhase(task.phase)))) continue
       if (candidate <= currentTime || (dueAt && candidate >= dueAt)) continue
       dueAt = candidate
     }
@@ -2595,12 +2608,16 @@ function createCompanionTaskKernel(dependencies = {}) {
     return true
   }
 
+  function sameProjectionInput(previous, current) {
+    return previous === current || (projectionOrigins.get(previous) || previous) === (projectionOrigins.get(current) || current)
+  }
+
   function rootInputsUnchanged(previous, root, members, relationsByChild) {
-    if (!previous || previous.root !== root || previous.continueReady !== (packageContinueReady === true)
+    if (!previous || !sameProjectionInput(previous.root, root) || previous.continueReady !== (packageContinueReady === true)
       || previous.members.length !== members.length) return false
     for (let index = 0; index < members.length; index += 1) {
       const member = members[index]
-      if (previous.members[index] !== member) return false
+      if (!sameProjectionInput(previous.members[index], member)) return false
       if (previous.relationByChild.get(member.key) !== (relationsByChild.get(member.key) || null)) return false
       if ((previous.requestSetByChild.get(member.key) || 0) !== (completeCodexRequestSets.get(member.key) || 0)) return false
       if (!sameInteractionRefs(previous.openByChild.get(member.key), taskOpenInteractions(member))) return false
@@ -3456,7 +3473,13 @@ function createCompanionTaskKernel(dependencies = {}) {
         nextNodeStore.delete(key)
       }
     }
-    const nextRelationStore = new Map(relationStore)
+    // No endpoint can disappear on an updates-only delta. A relation
+    // snapshot (even an empty one) or a tombstone still needs the full pass.
+    const keepRelations = updatesOnly && observedProviders.every(provider => {
+      const batch = batches[provider]
+      return batch.relationMode === 'delta' && !batch.relations.length && !batch.removedRelationChildKeys.length
+    })
+    const nextRelationStore = keepRelations ? relationStore : new Map(relationStore)
     const incomingRelations = observedProviders.flatMap((provider) => batches[provider].relations)
       .map(normalizeRelation)
       .filter(Boolean)
@@ -3516,13 +3539,22 @@ function createCompanionTaskKernel(dependencies = {}) {
       if (generation > finiteInteger(relationRevocations.get(key))) relationRevocations.set(key, generation)
     }
     const members = updatesOnly ? nodeStore : nextNodeStore
-    for (const [key, relation] of nextRelationStore) {
-      if (!members.has(relation.childKey) || !members.has(relation.parentKey)) {
-        nextRelationStore.delete(key)
+    if (!keepRelations) {
+      for (const [key, relation] of nextRelationStore) {
+        if (!members.has(relation.childKey) || !members.has(relation.parentKey)) {
+          nextRelationStore.delete(key)
+        }
       }
     }
     let nodesChanged = !updatesOnly && nodeStore.size !== nextNodeStore.size
     let structureChanged = nodesChanged
+    // These private watermarks participate in stale-lane admission but
+    // are absent from tasks, interaction identities and consumer routes.
+    // Commit them to nodeStore even when the projection can be retained.
+    let watermarksOnly = updatesOnly && keepRelations && !pauseRecoveryPending
+      && observedProviders.length === 1 && observedProviders[0] === 'codex'
+      && !batches.codex.interactions.length && batches.codex.interactionSets.every(set =>
+        !set.complete || set.requestSetRevision === completeCodexRequestSets.get(set.taskKey))
     for (const [key, task] of nextNodeStore) {
       const prior = nodeStore.get(key)
       if (!prior) {
@@ -3534,14 +3566,23 @@ function createCompanionTaskKernel(dependencies = {}) {
         || (prior.standaloneEligible !== false) !== (task.standaloneEligible !== false)) structureChanged = true
       if (prior === task) continue
       if (isDeepStrictEqual(prior, task)) nextNodeStore.set(key, prior)
-      else nodesChanged = true
+      else {
+        nodesChanged = true
+        if (watermarksOnly) {
+          watermarksOnly = isDeepStrictEqual(prior, {
+            ...task, observationGeneration: prior.observationGeneration,
+            codexLaneGenerations: prior.codexLaneGenerations, unreadRevision: prior.unreadRevision
+          })
+          if (watermarksOnly) projectionOrigins.set(task, projectionOrigins.get(prior) || prior)
+        }
+      }
     }
     if (nodesChanged) {
       if (structureChanged) nodeStructureFence += 1
       if (!updatesOnly) nodeStore.clear()
       for (const [key, task] of nextNodeStore) nodeStore.set(key, task)
     }
-    const relationsChanged = evidenceMapChanged(relationStore, nextRelationStore)
+    const relationsChanged = !keepRelations && evidenceMapChanged(relationStore, nextRelationStore)
     if (relationsChanged) {
       relationFence += 1
       relationStore.clear()
@@ -3553,8 +3594,15 @@ function createCompanionTaskKernel(dependencies = {}) {
         currentLaneGenerations[provider][lane] = Math.max(currentLaneGenerations[provider][lane], incomingLaneGenerations[provider][lane])
       }
     }
-    const coverageChanged = settleRelationCoverage()
-    return nodesChanged || relationsChanged || interactionsChanged || coverageChanged
+    const coverageFence = topologyFence()
+    const coverageChanged = watermarksOnly && !relationCoverageRestamped.size && coverageFence === settledCoverageFence
+      ? false : settleRelationCoverage()
+    settledCoverageFence = coverageFence
+    if (relationsChanged || interactionsChanged || coverageChanged) return true
+    if (!nodesChanged || !watermarksOnly) return nodesChanged
+    // A pinned or hidden row may have aged out without scheduling a timer.
+    const clock = now()
+    return clock < eligibilityCheckedAt || clock >= eligibilityExpiresAt
   }
 
   function relationCoverageIndexes() {
