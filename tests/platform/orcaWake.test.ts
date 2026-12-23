@@ -29,6 +29,108 @@ async function flush() {
 }
 
 describe('Orca status wake', () => {
+  it('notifies once when a direct read sees recovery before the timer with the same inventory', async () => {
+    let now = 1000, online = true
+    let tick!: () => void
+    const seen: string[] = []
+    const bridge = createOrcaBridge({
+      ...fixture('done'), now: () => now, statWake: () => 'stable', readWakeEntries: () => [],
+      setInterval: (fn: () => void) => { tick = fn; return 1 }, clearInterval: () => {},
+      cli: { json: async (args: string[]) => {
+        if (args[0] === 'status') return { ok: true, result: {
+          app: { running: online }, runtime: { state: online ? 'ready' : 'not_running', reachable: online }
+        } }
+        if (!online) return { ok: false, error: { code: 'unavailable' } }
+        return fixture('done', 100).cli.json(args)
+      } }
+    })
+    try {
+      bridge.watchInventory(async () => seen.push((await bridge.readInventory()).reason))
+      await flush()
+      online = false
+      now += ORCA_QUIET_RECOVERY_MS
+      tick()
+      await flush()
+      expect(seen).toEqual(['ready', 'not-running'])
+      online = true
+      now += ORCA_QUIET_RECOVERY_MS
+      await expect(bridge.readInventory()).resolves.toMatchObject({ available: true })
+      await flush()
+      expect(seen).toEqual(['ready', 'not-running', 'ready'])
+      now += ORCA_QUIET_RECOVERY_MS
+      tick()
+      await flush()
+      expect(seen).toHaveLength(3)
+    } finally { bridge.close() }
+  })
+
+  it.each([true, false])('backs off offline, then republishes unchanged inventory (empty=%s)', async empty => {
+    let now = 1_000
+    let runtime = 'ready'
+    let signature = 'one'
+    let tick!: () => void
+    const calls: string[] = []
+    const seen: any[] = []
+    let observations = 0
+    const bridge = createOrcaBridge({
+      ...fixture('done'), now: () => now, statWake: () => signature,
+      readWakeEntries: () => signature === 'one' ? [] : [{ paneKey: PANE, state: 'working', stateStartedAt: 9000 }],
+      setInterval: (fn: () => void) => { tick = fn; return 1 }, clearInterval: () => {},
+      unreadBridge: { ready: async () => {}, observe: (sessions: any[]) => {
+        observations++
+        for (const session of sessions) session.unread = true
+      } },
+      cli: { json: async (args: string[]) => {
+        calls.push(args[0])
+        if (args[0] === 'status') return { ok: true, result: {
+          app: { running: runtime !== 'not_running' }, runtime: { state: runtime, reachable: runtime === 'ready' }
+        } }
+        if (runtime !== 'ready') return { ok: false, error: { code: 'unavailable' } }
+        return empty ? { ok: true, result: { worktrees: [], terminals: [] } } : fixture('done', 100).cli.json(args)
+      } }
+    })
+    try {
+      bridge.watchInventory(async () => seen.push(await bridge.readInventory()))
+      await Promise.all([bridge.readInventory(), bridge.inspect()])
+      await flush()
+      expect(calls).toEqual(['worktree', 'terminal'])
+      expect(seen[0].reason).toBe('ready')
+      runtime = 'not_running'
+      now += ORCA_QUIET_RECOVERY_MS
+      tick()
+      await flush()
+      expect(seen[1]).toMatchObject({ available: false, reason: 'not-running' })
+      const observed = observations
+      calls.length = 0
+      for (let i = 0; i < 24; i++) { now += 200; tick(); await flush() }
+      await bridge.readInventory()
+      expect(calls).toEqual([])
+      now += 200
+      tick()
+      await flush()
+      expect(calls).toEqual(['status'])
+      expect(seen).toHaveLength(2)
+      now += ORCA_QUIET_RECOVERY_MS
+      tick()
+      await flush()
+      expect(calls).toEqual(['status'])
+      signature = 'two'
+      runtime = 'restarting'
+      tick()
+      await flush()
+      expect(seen[2]).toMatchObject({ available: false, reason: 'starting' })
+      expect(observations).toBe(observed)
+      runtime = 'ready'
+      now += ORCA_LIVE_RECOVERY_MS
+      tick()
+      await flush()
+      expect(calls).toEqual(['status', 'status', 'status', 'worktree', 'terminal'])
+      expect(seen.map(row => row.reason)).toEqual(['ready', 'not-running', 'starting', 'ready'])
+      expect(seen[3].sessions).toEqual(seen[0].sessions)
+      if (!empty) expect(seen[3].sessions[0]).toMatchObject({ unread: true, state: 'done' })
+    } finally { bridge.close() }
+  })
+
   it('drops prompt and tool arguments before returning a wake row', () => {
     const fs = require('node:fs')
     const os = require('node:os')

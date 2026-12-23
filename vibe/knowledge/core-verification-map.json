@@ -211,7 +211,9 @@
         "tests/platform/providerEvidenceAdapterV7.test.ts",
         "tests/platform/codexSubagentDiscovery.test.ts",
         "tests/scripts/providerContractDrift.test.ts",
-        "tests/platform/orcaWake.test.ts"
+        "tests/platform/orcaWake.test.ts",
+        "tests/platform/codexDesktopIpcRecovery.test.ts",
+        "tests/platform/orcaCli.test.ts"
       ],
       "checks": [
         "core",
@@ -507,7 +509,8 @@
       "paths": [
         "scripts/bench-codex-sync-cost.mjs",
         "scripts/bench-task-kernel-noop.mjs",
-        "tests/platform/codexCpuHotPaths.test.ts"
+        "tests/platform/codexCpuHotPaths.test.ts",
+        "scripts/bench-codex-rollout-cost.mjs"
       ],
       "checks": [
         "resource-performance",
@@ -697,7 +700,8 @@
       "id": "orca-schema",
       "kind": "vitest",
       "files": [
-        "tests/platform/orcaInventory.test.ts"
+        "tests/platform/orcaInventory.test.ts",
+        "tests/platform/orcaCli.test.ts"
       ]
     },
     {
@@ -709,7 +713,8 @@
         "tests/platform/codexRolloutDecisionCache.test.ts",
         "tests/platform/orcaUnreadBridge.test.ts",
         "tests/platform/providerEvidenceAdapterV7.test.ts",
-        "tests/platform/codexSubagentDiscovery.test.ts"
+        "tests/platform/codexSubagentDiscovery.test.ts",
+        "tests/platform/codexDesktopIpcRecovery.test.ts"
       ]
     },
     {

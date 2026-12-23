@@ -387,6 +387,47 @@ describe('Codex controller', () => {
     controller.dispose()
   })
 
+  it('tracks Orca outage and recovery from the kernel without polling in the renderer', async () => {
+    const state = createInitialState(1)
+    state.activeTab = 'codex'
+    const providers = { codex: true, claude: false, cursor: false, orca: true }
+    state.codex.settings.providers = providers
+    const kernel = companionTaskKernelModule.createCompanionTaskKernel({
+      initialConfiguration: { enabled: true, providers }
+    })
+    const read = vi.fn()
+    const controller = createCodexController({
+      platform: {
+        companionKernel: kernel,
+        codex: { readSnapshot: async () => ({ ok: false, receivedAt: Date.now(), error: { code: 'unavailable' } }), close() {} },
+        orca: { inspect: async () => ({ available: true, reason: 'ready' }), readInventory: read, close() {} }
+      } as unknown as EypcPlatformApi,
+      getAppState: () => state, save() {}, notify() {}, setMessage() {}
+    })
+    const publish = (revision: number, offline: boolean) => {
+      const value = hostDraft([], Date.now(), revision, providers)
+      const batch = structuredClone(value.evidenceBatches.codex)
+      Object.assign(batch, { provider: 'orca', health: offline ? 'unavailable' : 'ready' })
+      Object.assign(batch.channels.membership, { mode: 'snapshot', complete: !offline })
+      value.evidenceBatches.orca = batch
+      Object.assign(value.sourceLaneGenerations, { orca: value.sourceLaneGenerations.codex })
+      Object.assign(value.providerHealth, { orca: { status: batch.health, generation: revision,
+        errorCode: offline ? 'orca-not-running' : '' } })
+      kernel.publishEvidence({ ...value, producer: 'host-preflight', complete: false },
+        { provider: 'orca', epoch: kernel.providerEpoch('orca') })
+    }
+    try {
+      controller.start()
+      await new Promise<void>(resolve => setImmediate(resolve))
+      publish(1, true)
+      await vi.waitFor(() => expect(controller.view()).toMatchObject({ orcaAvailable: false, orcaInventoryReason: 'not-running' }))
+      publish(2, false)
+      await vi.waitFor(() => expect(controller.view()).toMatchObject({ orcaAvailable: true, orcaInventoryReason: 'ready' }))
+      expect(controller.view().taskSnapshot.complete).toBe(false)
+      expect(read).not.toHaveBeenCalled()
+    } finally { controller.dispose(); kernel.close() }
+  })
+
   it('holds raw metadata behind verifying until the first complete Kernel package arrives', async () => {
     const now = Date.now()
     const state = createInitialState(1)

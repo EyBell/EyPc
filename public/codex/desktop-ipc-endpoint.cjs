@@ -78,22 +78,27 @@ function createCodexDesktopIpcEndpoint(dependencies = {}) {
     return path.join(nativeStatePaths().codexHome, 'ipc', 'ipc.sock')
   }
 
-  function codexDesktopIpcEndpointIsSecure(endpoint) {
-    if (!endpoint || host.platform !== 'darwin') return false
+  function trustedDirectory(target) {
+    if (!target || host.platform !== 'darwin') return false
     const uid = typeof host.getuid === 'function' ? host.getuid() : null
-    if (uid === null) return false
+    if (uid == null) return false
     try {
-      const directory = fs.lstatSync(path.dirname(endpoint))
-      const socket = fs.lstatSync(endpoint)
-      return directory.isDirectory()
-        && socket.isSocket()
-        && directory.uid === uid
-        && socket.uid === uid
-        && (directory.mode & 0o077) === 0
-        && (socket.mode & 0o077) === 0
-    } catch {
-      return false
-    }
+      const directory = fs.lstatSync(path.dirname(target))
+      return directory.isDirectory() && directory.uid === uid && (directory.mode & 0o077) === 0
+    } catch { return false }
+  }
+
+  function socketIdentity(target) {
+    if (!trustedDirectory(target)) return ''
+    try {
+      const socket = fs.lstatSync(target)
+      if (!socket.isSocket() || socket.uid !== host.getuid() || (socket.mode & 0o077) !== 0) return ''
+      return [target, socket.dev, socket.ino, socket.ctimeMs].join('|')
+    } catch { return '' }
+  }
+
+  function codexDesktopIpcEndpointIsSecure(endpoint) {
+    return Boolean(socketIdentity(endpoint))
   }
 
   async function verifyCodexDesktopIpcEndpoint(endpoint) {
@@ -126,8 +131,8 @@ function createCodexDesktopIpcEndpoint(dependencies = {}) {
   }
 
   const connection = require('./desktop-ipc-connection.cjs').createCodexDesktopIpcConnection({
-    fs, process: host, net: dependencies.net, record: dependencies.record,
-    endpoint: codexDesktopIpcEndpoint, isSecure: codexDesktopIpcEndpointIsSecure, verify: verifyCodexDesktopIpcEndpoint
+    fs, path, process: host, timers: dependencies.timers, net: dependencies.net, record: dependencies.record,
+    endpoint: codexDesktopIpcEndpoint, trustedDirectory, socketIdentity, verify: verifyCodexDesktopIpcEndpoint
   })
 
   return {
@@ -136,6 +141,8 @@ function createCodexDesktopIpcEndpoint(dependencies = {}) {
     codexDesktopIpcEndpointIsSecure,
     verifyCodexDesktopIpcEndpoint,
     ensureConnection: connection.ensure,
+    scheduleReconnect: connection.scheduleReconnect,
+    cancelReconnect: connection.cancelReconnect,
     recordBridgeState: connection.noteState,
     createFrameReader: createCodexDesktopFrameReader
   }

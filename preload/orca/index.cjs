@@ -23,6 +23,7 @@ const ORCA_WAKE_STAT_MS = 200
 // a live pane the file never mentions (structured chat) keeps the fast cadence.
 const ORCA_QUIET_RECOVERY_MS = 5_000
 const ORCA_LIVE_RECOVERY_MS = 1_000
+const ORCA_OFFLINE_MAX_MS = 30_000
 const WAKE_SECRET_KEYS = ['prompt', 'lastAssistantMessage', 'toolInput', 'preview', 'path', 'cwd', 'worktreePath', 'command']
 const { createOrcaCli } = require('./cli.cjs')
 const { userDataPath } = require('./native-state.cjs')
@@ -173,6 +174,9 @@ function createOrcaBridge(dependencies = {}) {
   let lastWakeSig = null
   let lastFullReadAt = 0
   let freshSnapshot = null
+  let fullRead = null
+  let lastFailure = null
+  let offlineDelay = 0
   let cachedOpenHandles = new Map()
   let wakeCovered = null
   const sourceInstances = new Map()
@@ -187,18 +191,16 @@ function createOrcaBridge(dependencies = {}) {
     confirmShortcutForeground: dependencies.confirmShortcutForeground,
     lookupHandle: async (paneKey) => {
       const hit = cache.sessions.find((session) => session.paneKey === paneKey)
-      if (hit && hit.handle) return hit.handle
-      const snapshot = await inventory.readInventory()
-      remember(snapshot)
+      if (cache.available && hit && hit.handle) return hit.handle
+      const snapshot = await readFull()
       const next = snapshot.sessions.find((session) => session.paneKey === paneKey)
       return next && next.handle ? next.handle : ''
     }
   })
   async function lookupSession(paneKey) {
     const hit = cache.sessions.find((session) => session.paneKey === paneKey)
-    if (hit) return hit
-    const snapshot = await inventory.readInventory()
-    remember(snapshot)
+    if (cache.available && hit) return hit
+    const snapshot = await readFull()
     return snapshot.sessions.find((session) => session.paneKey === paneKey) || null
   }
   const archiver = createArchiver({ cli, lookupSession })
@@ -248,21 +250,25 @@ function createOrcaBridge(dependencies = {}) {
   }
 
   function remember(snapshot) {
-    cache.sessions = Array.isArray(snapshot.sessions) ? snapshot.sessions : []
-    cache.available = snapshot.available === true
-    cache.reason = typeof snapshot.reason === 'string' ? snapshot.reason : 'unknown'
-    cache.readAt = Number(snapshot.readAt) || Date.now()
+    cache.available = snapshot.available === true && snapshot.truncated !== true
+    cache.reason = snapshot.reason
+    cache.readAt = snapshot.readAt
+    lastFailure = cache.available ? null : snapshot
+    offlineDelay = cache.reason === 'not-running'
+      ? Math.min(ORCA_OFFLINE_MAX_MS, offlineDelay * 2 || ORCA_QUIET_RECOVERY_MS) : 0
+    // Failed reads carry health only. Keep the last membership and unread
+    // identities, but never project wake-file rows onto an offline baseline.
+    if (!cache.available) return
+    cache.sessions = snapshot.sessions
     const retained = new Set()
     for (const session of cache.sessions) {
       identifySession(session)
       retained.add(session.paneKey)
     }
     cache.fingerprint = fingerprintOf(cache.sessions)
-    if (cache.available && snapshot.truncated !== true) {
-      for (const key of sourceInstances.keys()) if (!retained.has(key)) sourceInstances.delete(key)
-      cachedOpenHandles = new Map(cache.sessions.filter((session) => session.handle)
-        .map((session) => [session.paneKey, session.handle]))
-    }
+    for (const key of sourceInstances.keys()) if (!retained.has(key)) sourceInstances.delete(key)
+    cachedOpenHandles = new Map(cache.sessions.filter((session) => session.handle)
+      .map((session) => [session.paneKey, session.handle]))
   }
 
   function broadcast() {
@@ -341,9 +347,35 @@ function createOrcaBridge(dependencies = {}) {
   }
 
   function recoveryInterval() {
+    if (lastFailure) return offlineDelay || (cache.reason === 'starting' ? ORCA_LIVE_RECOVERY_MS : ORCA_QUIET_RECOVERY_MS)
     const uncoveredLive = cache.sessions.some((session) => session.state === 'working'
       && !(wakeCovered && wakeCovered.has(session.paneKey)))
     return uncoveredLive ? ORCA_LIVE_RECOVERY_MS : ORCA_QUIET_RECOVERY_MS
+  }
+
+  function readFull(observed = statWake()) {
+    if (fullRead) return fullRead
+    const probeFirst = Boolean(offlineDelay) || cache.reason === 'starting'
+    fullRead = inventory.readInventory({ probeFirst }).then(snapshot => {
+      // The first observer can be a direct inventory read or a timer. Only
+      // the shared completion may consume and publish a health transition.
+      const previous = cache.fingerprint
+      const previousReason = cache.reason
+      remember(snapshot)
+      freshSnapshot = null
+      lastWakeSig = observed
+      lastFullReadAt = clock()
+      if (cache.available && wakeCovered) {
+        const known = new Set(cache.sessions.map((session) => session.paneKey))
+        stalePanes = new Set([...wakeCovered].filter((paneKey) => !known.has(paneKey)))
+      }
+      if (watchers.size && (cache.fingerprint !== previous || cache.reason !== previousReason)) {
+        freshSnapshot = snapshot
+        broadcast()
+      }
+      return snapshot
+    }).finally(() => { fullRead = null })
+    return fullRead
   }
 
   async function readFresh() {
@@ -352,17 +384,20 @@ function createOrcaBridge(dependencies = {}) {
       freshSnapshot = null
       return snapshot
     }
-    const observed = statWake()
-    const snapshot = await inventory.readInventory()
-    remember(snapshot)
-    lastWakeSig = observed
-    lastFullReadAt = clock()
-    return snapshot
+    if (fullRead) return fullRead
+    if (offlineDelay && clock() - lastFullReadAt < offlineDelay) return lastFailure
+    return readFull()
   }
 
   async function poll(force) {
     if (!watchers.size) return
-    try { if (pollEnabled && !pollEnabled()) return } catch { return }
+    try {
+      if (pollEnabled && !pollEnabled()) {
+        freshSnapshot = null
+        lastWakeSig = null
+        return
+      }
+    } catch { return }
     if (pollInFlight) {
       pollQueued = true
       return
@@ -370,7 +405,11 @@ function createOrcaBridge(dependencies = {}) {
     const observed = statWake()
     const changed = lastWakeSig !== null && observed !== lastWakeSig
     let settle = false
-    if (changed || (lastWakeSig !== null && wakeCovered === null)) {
+    if (lastFailure) {
+      // Coalesce wake bursts during restart. A changed file may prompt a
+      // cheap status probe before backoff expires, never a synthetic success.
+      settle = changed && clock() - lastFullReadAt >= ORCA_LIVE_RECOVERY_MS
+    } else if (changed || (lastWakeSig !== null && wakeCovered === null)) {
       lastWakeSig = observed
       try { settle = applyWake() && changed } catch { /* keep the last snapshot */ }
     }
@@ -378,19 +417,7 @@ function createOrcaBridge(dependencies = {}) {
     if (!force && !settle && lastWakeSig !== null && !due) return
     pollInFlight = true
     try {
-      const previous = cache.fingerprint
-      const snapshot = await inventory.readInventory()
-      remember(snapshot)
-      if (wakeCovered) {
-        const known = new Set(cache.sessions.map((session) => session.paneKey))
-        stalePanes = new Set([...wakeCovered].filter((paneKey) => !known.has(paneKey)))
-      }
-      lastWakeSig = observed
-      lastFullReadAt = clock()
-      if (cache.fingerprint !== previous) {
-        freshSnapshot = snapshot
-        broadcast()
-      }
+      await readFull(observed)
     } catch {
       lastWakeSig = observed
       lastFullReadAt = clock()
@@ -426,7 +453,9 @@ function createOrcaBridge(dependencies = {}) {
   }
 
   async function inspect() {
-    const snapshot = await readFresh()
+    const snapshot = watchers.size && lastWakeSig !== null && cache.readAt && !fullRead
+      ? lastFailure || { ...currentSnapshot(), readAt: cache.readAt }
+      : await readFresh()
     return {
       available: snapshot.available === true,
       reason: snapshot.reason || (snapshot.available ? 'ready' : 'unknown'),

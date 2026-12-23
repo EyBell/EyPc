@@ -338,7 +338,7 @@ function collectSessions(worktrees, terminals, visualLayouts, nativePins, unread
       sessions.push(session)
       if (sessions.length >= MAX_SESSIONS) {
         attributeWorktreeUnread(sessions, start, flagOf(worktree.unread))
-        finishUnread(sessions, unreadBridge)
+        finishUnread(sessions)
         return { sessions, truncated: true }
       }
     }
@@ -375,7 +375,7 @@ function collectSessions(worktrees, terminals, visualLayouts, nativePins, unread
     seen.add(session.paneKey)
     sessions.push(session)
     if (sessions.length >= MAX_SESSIONS) {
-      finishUnread(sessions, unreadBridge)
+      finishUnread(sessions)
       return { sessions, truncated: true }
     }
   }
@@ -412,52 +412,70 @@ function createInventoryReader(dependencies = {}) {
     || createNativeStateReader(dependencies)
   const unreadBridge = dependencies.unreadBridge
 
-  async function readInventory() {
+  // A transport error is not evidence that the desktop app was closed.
+  // Probe only after an ambiguous failure and during offline recovery.
+  async function runtimeReason() {
+    const status = await cli.json(['status'], { timeoutMs: 2_000 })
+    if (status?.ok !== true) return failureReason(status) || 'app-unavailable'
+    const { app, runtime } = status.result || {}
+    if (app?.running === false && runtime?.state === 'not_running' && runtime.reachable === false) return 'not-running'
+    if (app?.running === true && runtime?.state === 'ready' && runtime.reachable === true) return 'ready'
+    if (typeof app?.running !== 'boolean' || !textOf(runtime?.state) || typeof runtime.reachable !== 'boolean') {
+      return 'schema-mismatch'
+    }
+    if (['starting', 'restarting'].includes(runtime.state) && !runtime.reachable) return 'starting'
+    return 'app-unavailable'
+  }
+
+  function failureReason(...results) {
+    const codes = results.map(result => result?.error?.code)
+    if (codes.includes('missing-cli')) return 'missing-cli'
+    if (codes.includes('timeout')) return 'timeout'
+    if (codes.includes('schema-mismatch') || codes.includes('invalid-json')) return 'schema-mismatch'
+    return ''
+  }
+
+  async function readInventory({ probeFirst = false } = {}) {
     const freezeSpan = freezeTrace.begin('orca.read-inventory')
     try {
     const readAt = Date.now()
-    if (cli.available === false) {
-      return {
-        revision: ORCA_INVENTORY_REVISION,
-        available: false,
-        reason: 'missing-cli',
-        sessions: [],
-        truncated: false,
-        readAt
-      }
+    const unavailable = reason => ({
+      revision: ORCA_INVENTORY_REVISION, available: false, reason, sessions: [], truncated: false, readAt
+    })
+    if (cli.available === false) return unavailable('missing-cli')
+    if (probeFirst) {
+      const state = await runtimeReason()
+      if (state !== 'ready') return unavailable(state)
     }
     const [ps, listWithLayouts] = await Promise.all([
       cli.json(['worktree', 'ps']),
       cli.json(['terminal', 'list', '--include-visual-layouts'])
     ])
-    const list = listWithLayouts.ok === true
+    // Older CLIs may print usage instead of a JSON envelope for the
+    // optional flag. Only a separate, validated plain list can recover it.
+    const retryPlain = ps?.ok === true && listWithLayouts?.ok !== true
+      && listWithLayouts?.error?.code === 'invalid-json'
+    const failure = retryPlain ? '' : failureReason(ps, listWithLayouts)
+    if (failure) return unavailable(failure)
+    const list = ps?.ok !== true || listWithLayouts?.ok === true
       ? listWithLayouts
       : await cli.json(['terminal', 'list'])
-    if (ps.ok !== true || list.ok !== true) {
-      const failed = ps.ok !== true ? ps : list
-      const code = textOf(failed.error && failed.error.code) || (ps.ok !== true ? 'ps-failed' : 'list-failed')
-      return {
-        revision: ORCA_INVENTORY_REVISION,
-        available: false,
-        reason: code === 'missing-cli' ? 'missing-cli' : (code === 'timeout' ? 'timeout' : 'app-unavailable'),
-        sessions: [],
-        truncated: false,
-        readAt
-      }
+    if (ps?.ok !== true || list?.ok !== true) {
+      const reason = failureReason(ps, list) || (probeFirst ? 'app-unavailable' : await runtimeReason())
+      return unavailable(reason === 'ready' ? 'app-unavailable' : reason)
     }
     // A successful CLI envelope does not prove the inventory schema is understood.
     // Unknown structure must not retract every existing task as a confirmed empty list.
+    const invalidRow = row => !row || typeof row !== 'object' || Array.isArray(row)
     if (!Array.isArray(ps.result && ps.result.worktrees)
-      || !Array.isArray(list.result && list.result.terminals)
+      || ps.result.worktrees.some(row => invalidRow(row) || (row.agents !== undefined
+        && (!Array.isArray(row.agents) || row.agents.some(invalidRow))))
+      || !Array.isArray(list.result && list.result.terminals) || list.result.terminals.some(invalidRow)
       || (list.result.visualLayouts !== undefined && !Array.isArray(list.result.visualLayouts))) {
-      return {
-        revision: ORCA_INVENTORY_REVISION,
-        available: false,
-        reason: 'schema-mismatch',
-        sessions: [],
-        truncated: false,
-        readAt
-      }
+      return unavailable('schema-mismatch')
+    }
+    if (ps.result.truncated === true || list.result.truncated === true) {
+      return { ...unavailable('truncated'), truncated: true }
     }
     const worktrees = ps.result.worktrees
     const terminals = list.result.terminals
@@ -469,12 +487,13 @@ function createInventoryReader(dependencies = {}) {
       : new Set()
     if (unreadBridge && typeof unreadBridge.ready === 'function') await unreadBridge.ready()
     const collected = collectSessions(worktrees, terminals, visualLayouts, nativePins, unreadBridge)
+    if (collected.truncated) return { ...unavailable('truncated'), truncated: true }
     return {
       revision: ORCA_INVENTORY_REVISION,
       available: true,
       reason: 'ready',
       sessions: collected.sessions,
-      truncated: collected.truncated === true || ps.result.truncated === true,
+      truncated: false,
       readAt
     }
 

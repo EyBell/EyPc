@@ -30,11 +30,73 @@ const NEW_TAB = '59c6d4f8-543c-4634-b15a-bd00ccde5581'
 const NEW_LEAF = 'f0f3e4c5-aaaa-4bbb-8ccc-dddddddddddd'
 
 describe('Orca agent inventory', () => {
+  it.each([true, false])('validates plain list after a non-JSON response to the optional layouts flag (valid=%s)', async valid => {
+    const calls: string[] = []
+    const reader = inventory.createInventoryReader({
+      nativeState: { pinnedTabIds: () => new Set() },
+      cli: { json: async args => {
+        calls.push(args.join(' '))
+        if (args[0] === 'worktree') return { ok: true, result: { worktrees: [] } }
+        if (args.includes('--include-visual-layouts')) return { ok: false, error: { code: 'invalid-json' } }
+        return { ok: true, result: valid ? { terminals: [] } : { terminals: null } }
+      } }
+    })
+    await expect(reader.readInventory()).resolves.toMatchObject({
+      available: valid, reason: valid ? 'ready' : 'schema-mismatch', sessions: []
+    })
+    expect(calls).toEqual(['worktree ps', 'terminal list --include-visual-layouts', 'terminal list'])
+  })
+
+  it.each([
+    [false, 'not_running', false, 'not-running'],
+    [true, 'not_running', false, 'app-unavailable'],
+    [false, 'not_running', true, 'app-unavailable'],
+    [true, 'starting', false, 'starting'],
+    [true, 'restarting', false, 'starting'],
+    [true, 'ready', true, 'app-unavailable'],
+    [false, 'not_running', undefined, 'schema-mismatch']
+  ] as const)('requires consistent runtime evidence for offline %#', async (running, state, reachable, reason) => {
+    const calls: string[] = []
+    const reader = inventory.createInventoryReader({ cli: { json: async ([command]) => {
+      calls.push(command)
+      return command === 'status'
+        ? { ok: true, result: { app: { running }, runtime: { state, reachable } } }
+        : { ok: false, error: { code: 'runtime-unavailable' } }
+    } } })
+    await expect(reader.readInventory()).resolves.toMatchObject({ available: false, reason, sessions: [] })
+    expect(calls).toEqual(['worktree', 'terminal', 'status'])
+  })
+
+  it.each(['missing-cli', 'timeout', 'schema-mismatch'])('does not mask %s with an offline probe', async code => {
+    const calls: string[] = []
+    const reader = inventory.createInventoryReader({ cli: { json: async ([command]) => {
+      calls.push(command)
+      return { ok: false, error: { code } }
+    } } })
+    await expect(reader.readInventory()).resolves.toMatchObject({ available: false, reason: code })
+    expect(calls).toEqual(['worktree', 'terminal'])
+  })
+
+  it('rejects a truncated terminal list before reading pins or observing unread', async () => {
+    let nativeReads = 0
+    const reader = inventory.createInventoryReader({
+      nativeState: { pinnedTabIds: () => { nativeReads++; return new Set() } },
+      cli: { json: async ([command]) => ({ ok: true, result: command === 'worktree'
+        ? { worktrees: [] } : { terminals: [], truncated: true } }) }
+    })
+    await expect(reader.readInventory()).resolves.toMatchObject({ available: false, reason: 'truncated', truncated: true })
+    expect(nativeReads).toBe(0)
+  })
+
   it.each([
     [{}, { terminals: [] }],
     [{ worktrees: [] }, {}],
     [{ worktrees: {} }, { terminals: [] }],
     [{ worktrees: [] }, { terminals: null }],
+    [{ worktrees: [null] }, { terminals: [] }],
+    [{ worktrees: [{ agents: {} }] }, { terminals: [] }],
+    [{ worktrees: [{ agents: [null] }] }, { terminals: [] }],
+    [{ worktrees: [] }, { terminals: [null] }],
     [{ worktrees: [] }, { terminals: [], visualLayouts: {} }]
   ])('rejects a successful envelope with changed inventory structure %#', async (worktrees, terminals) => {
     let nativeReads = 0

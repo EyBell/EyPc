@@ -254,3 +254,108 @@ it('keeps cross-realm objects, cycles, shared members and revision isolation in 
   copy.list[0].status = 'completed'
   expect(original.list[0].status).toBe('pending')
 })
+
+describe('bounded fallback evidence windows', () => {
+  const { createCodexNativeStatePaths } = require('../../preload/codex/native-state-paths.cjs')
+  const huge = '行🍃\\a\\"b\\'.repeat(5) + '多字节'.repeat(2100)
+  const line = (output: string, id = 'answer') => JSON.stringify({ type: 'response_item', timestamp: 1712345678,
+    payload: { type: 'function_call_output', output, call_id: id, turn_id: 'turn' } })
+
+  function sampleFile(value: string) {
+    let data = Buffer.from(value)
+    let stat = { dev: 2, ino: 2, mtimeMs: 1, ctimeMs: 2, size: data.length }
+    const reads: number[] = []
+    let bad: 'short' | 'stale' | undefined
+    const native = createCodexNativeStatePaths({
+      process, path: posix, os: {}, fs: {
+        openSync: () => 1, closeSync() {},
+        readSync(_: number, target: Buffer, offset: number, length: number, position: number) {
+          reads.push(length)
+          return data.copy(target, offset, position, position + length - (bad === 'short' ? 1 : 0))
+        },
+        fstatSync: () => bad === 'stale' ? { ...stat, ctimeMs: stat.ctimeMs + 1 } : stat
+      }
+    })
+    return {
+      read(limit = data.length, sample: object = { decisionAppend: 0 }) {
+        return native.readRolloutTail('sample', stat, limit, sample)
+      },
+      write(value: string, patch: Partial<typeof stat> = {}) {
+        data = Buffer.from(value)
+        stat = { ...stat, size: data.length, ctimeMs: stat.ctimeMs + 1, ...patch }
+      },
+      fail(reason?: typeof bad) { bad = reason },
+      clear: () => native.clearRolloutTailSamples(),
+      reads
+    }
+  }
+
+  it('only elides opaque contents, keeps later identifiers and unaltered raw reads', () => {
+    const data = line(huge) + '\r\n'
+    const view = sampleFile(data)
+    expect(view.read()).toBe(line('') + '\r\n')
+    expect(view.read(undefined, {})).toBe(data)
+    expect(view.read(undefined, { decisionAppend: 1 })).toBe(data)
+    expect(view.reads).toEqual([Buffer.byteLength(data)])
+    view.clear()
+    expect(view.read()).toBe(line('') + '\r\n')
+    expect(view.reads).toHaveLength(2)
+  })
+
+  it('keeps boundaries, malformed records, markers and over-limit lines intact', () => {
+    const row = line(huge)
+    const bad = row.slice(0, -1) + '\n'
+    const raw = [line('<send_user_message_question_reply>' + huge), line('x'.repeat(1000001)),
+      row.replace('response_item', 'event_msg'), line('\uFFFD' + huge), line('"'.repeat(5000)),
+      row.replace('"output":', '"output":null,"output":')].join('\n') + '\n'
+    expect(sampleFile(bad + raw + row).read()).toBe(bad + raw + row)
+    const v = sampleFile(row)
+    expect(v.read()).toBe(row)
+    v.write(row + '\n')
+    expect(v.read(undefined, { decisionAppend: 1 })).toBe(row + '\n')
+    expect(v.read()).toBe(line('') + '\n')
+  })
+
+  it('does not reuse ranges after a rewrite, truncation, rotation or growing rewrite', () => {
+    const original = line(huge) + '\n'
+    const changed = original.replace('response_item', 'different_tag')
+    const v = sampleFile(original)
+    expect(v.read()).toBe(line('') + '\n')
+    v.write(changed)
+    expect(v.read()).toBe(changed)
+    v.write(original + 'tail')
+    expect(v.read()).toBe(line('') + '\ntail')
+    v.write(changed + 'tail extended')
+    expect(v.read()).toBe(changed + 'tail extended')
+    v.write('x\n')
+    expect(v.read()).toBe('x\n')
+    v.write(original, { ino: 3 })
+    expect(v.read()).toBe(line('') + '\n')
+    v.write(changed, { ino: 4 })
+    expect(v.read()).toBe(changed)
+  })
+
+  it('widens only the same checked generation, preserving byte coverage and failed reads', () => {
+    const prefix = '行🍃\n'
+    const body = line(huge) + '\n'
+    const text = prefix + body
+    const v = sampleFile(text)
+    const length = Buffer.byteLength(body) + 2
+    const sample = { decisionAppend: 0 }
+    expect(v.read(length, sample)).toBe(line('') + '\n')
+    expect(sample).toMatchObject({ start: Buffer.byteLength(prefix), readStart: Buffer.byteLength(prefix) - 2 })
+    for (const failure of ['short', 'stale'] as const) {
+      v.fail(failure)
+      const failed = { decisionAppend: 0 }
+      expect(v.read(undefined, failed)).toBe('')
+      expect(failed).not.toHaveProperty('start')
+    }
+    v.fail()
+    expect(v.read(undefined, {})).toBe(text)
+    const delta = Buffer.byteLength(text) - length
+    expect(v.reads).toEqual([length, delta, delta, delta])
+    v.write(text + '!\n')
+    expect(v.read()).toBe(prefix + line('') + '\n!\n')
+    expect(v.reads.at(-1)).toBe(Buffer.byteLength(text + '!\n'))
+  })
+})

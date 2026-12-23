@@ -11,7 +11,7 @@ const counters = new Set([
   'recentReads', 'indexReads', 'indexError', 'indexRows', 'changed', 'targeted', 'missing',
   'archive', 'membership', 'receipt', 'pin', 'activity', 'metadata', 'newRow',
   'sqlStarts', 'sqlQueries', 'sameVersion', 'sqlRows', 'sqlBytes', 'sqlErrors', 'sqlTimeouts', 'sqlDecodeMs',
-  'tailReads', 'tailBytes', 'tailHit', 'tailErrors', 'parseCalls', 'parseMs', 'sharedLines', 'preparedTrackers',
+  'tailReads', 'tailBytes', 'elidedBytes', 'tailHit', 'tailErrors', 'parseCalls', 'parseMs', 'sharedLines', 'preparedTrackers',
   'probeStarts', 'probePaths', 'probeErrors', 'directoryShared', 'slices', 'slicePeak',
   'stateWrites', 'stateWriteMs', 'orcaReady', 'orcaMissing', 'orcaTimeout', 'orcaUnavailable'
 ])

@@ -110,7 +110,6 @@ const CODEX_WAITING_EDGE_REFRESH_DELAYS_MS = [0, 50, 150, 300, 600, 1_000]
 const CODEX_THREAD_FIRST_PROMPT_PAGE_LIMIT = 50
 const CODEX_THREAD_FIRST_PROMPT_PAGE_BUDGET = 4
 const CODEX_DESKTOP_IPC_FRAME_MAX_BYTES = 256 * 1024 * 1024
-const CODEX_DESKTOP_IPC_RECONNECT_MAX_MS = 5_000
 const COMPANION_DIAGNOSTIC_TASK_SALT = crypto.randomBytes(16)
 const CODEX_DESKTOP_WAITING_STATE_LIMIT = 1_000
 const CODEX_DESKTOP_RESOLVED_REQUEST_LIMIT = 400
@@ -6765,21 +6764,15 @@ class CodexDesktopCompanionBridge {
   }
 
   scheduleReconnect() {
-    if (this.closed || this.reconnectTimer || this.state === 'incompatible') return
-    const delay = Math.min(CODEX_DESKTOP_IPC_RECONNECT_MAX_MS, 250 * (2 ** Math.min(this.reconnectAttempt, 5)))
-    this.reconnectAttempt += 1
-    resourceUsage?.count('reconnect')
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null
-      this.ensure()
-    }, delay)
-    this.reconnectTimer.unref?.()
+    if (codexDesktopIpcEndpointModule?.scheduleReconnect(this)) resourceUsage?.count('reconnect')
   }
 
   async reconnectAfterUnavailable(checkDesktopProcess) {
     let running
     if (checkDesktopProcess) {
       const check = this.endpointCheck = {}
+      // A rebuilt socket may become available while the process probe is pending.
+      if (process.platform === 'darwin') this.scheduleReconnect()
       try { running = await codexDesktopProcessProbe?.codexDesktopIsRunning() } catch {}
       if (this.closed || this.endpointCheck !== check) return
       this.endpointCheck = null
@@ -6789,17 +6782,18 @@ class CodexDesktopCompanionBridge {
   }
 
   initialize() {
-    this.initializeRequestId = crypto.randomUUID()
-    this.send({
-      type: 'request',
-      method: 'initialize',
-      requestId: this.initializeRequestId,
+    const socket = this.socket
+    const requestId = this.initializeRequestId = crypto.randomUUID()
+    this.initializeTimer = setTimeout(() => {
+      if (!this.closed && this.socket === socket && this.initializeRequestId === requestId) this.failConnection('failed')
+    }, 2_000)
+    this.initializeTimer.unref?.()
+    if (!this.send({
+      type: 'request', method: 'initialize', requestId,
       sourceClientId: 'initializing-client',
       version: 0,
       params: { clientType: 'eypc-desktop-companion' }
-    })
-    this.initializeTimer = setTimeout(() => this.failConnection('failed'), 2_000)
-    this.initializeTimer.unref?.()
+    })) this.failConnection('failed')
   }
 
   send(message, callback) {
@@ -6832,17 +6826,19 @@ class CodexDesktopCompanionBridge {
 
   handleData(chunk) {
     if (!Buffer.isBuffer(chunk) || !chunk.length) return
+    const socket = this.socket
     const valid = this.frames?.push(chunk, (payload) => {
       const startedAt = Date.now()
       let message
       try { message = JSON.parse(payload.toString('utf8')) } catch { return false }
       this.handleMessage(message)
+      if (this.closed || this.socket !== socket || this.state === 'incompatible') return false
       if (payload.length >= 8 * 1024 * 1024) runtimeDiagnostics.record({ level: 'info', scope: 'desktop-ipc',
         event: 'desktop-large-frame-decoded', outcome: 'accepted', count: payload.length, durationMs: Date.now() - startedAt,
         details: { frameBytes: payload.length, copiedBytes: this.frames.stats().copiedBytes } })
       return true
     })
-    if (valid !== true) this.failConnection('incompatible')
+    if (!this.closed && this.socket === socket && this.state !== 'incompatible' && valid !== true) this.failConnection('incompatible')
   }
 
   handleMessage(value) {
@@ -6854,7 +6850,7 @@ class CodexDesktopCompanionBridge {
       }
       return
     }
-    if (message.type === 'response' && message.requestId === this.initializeRequestId) {
+    if (this.initializeRequestId && message.type === 'response' && message.requestId === this.initializeRequestId) {
       const result = codexRecord(message.result)
       if (message.resultType !== 'success' || message.method !== 'initialize' || typeof result.clientId !== 'string' || !result.clientId) {
         this.failConnection('incompatible')
@@ -6862,6 +6858,7 @@ class CodexDesktopCompanionBridge {
       }
       if (this.initializeTimer) clearTimeout(this.initializeTimer)
       this.initializeTimer = null
+      this.initializeRequestId = ''
       this.clientId = result.clientId
       this.reconnectAttempt = 0
       this.setState('connected')
@@ -8489,6 +8486,7 @@ class CodexDesktopCompanionBridge {
   }
 
   failConnection(state) {
+    this.initializeRequestId = ''
     if (this.state === 'connected') {
       codexDesktopTaskTurn?.clear()
       this.resetLiveAuthority()
@@ -8502,6 +8500,7 @@ class CodexDesktopCompanionBridge {
     const wasConnected = this.state === 'connected'
     if (this.initializeTimer) clearTimeout(this.initializeTimer)
     this.initializeTimer = null
+    this.initializeRequestId = ''
     this.socket = null
     this.frames?.reset()
     this.clientId = 'initializing-client'
@@ -8523,10 +8522,11 @@ class CodexDesktopCompanionBridge {
     this.clearLatestTurnRefreshes()
     this.clearWaitingEdgeRefreshes()
     this.closeUnreadStateWatcher()
-    if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
+    codexDesktopIpcEndpointModule?.cancelReconnect(this)
     if (this.initializeTimer) clearTimeout(this.initializeTimer)
-    this.reconnectTimer = null
+    this.initializeRequestId = ''
     this.initializeTimer = null
+    this.frames?.reset()
     if (this.state === 'connected') this.followAll(false)
     try { this.socket?.destroy() } catch {}
     this.socket = null
@@ -11326,7 +11326,7 @@ function codexThreadPersistedInputEvidence(thread, lastTurn, options = {}) {
   if (cached && cached.dev === stat.dev && cached.ino === stat.ino && cached.size === stat.size && cached.mtimeMs === mtimeMs
     && cached.turnId === turnId && (!blocking || cached.blockingChecked) && (!needsRuntime || cached.runtime)
     && (!options.targeted || cached.asyncQuestionCovered || cached.readStart <= Math.max(0, stat.size - maximumBytes))) return cached
-  const sample = options.sample || {}
+  const sample = options.sample || { decisionAppend: 0 }
   const text = options.sample ? options.text : codexReadRolloutTail(candidate, stat, maximumBytes, sample)
   // A failed read has no range. Never advance the signature on that result.
   if (sample.start === undefined) return null
@@ -11415,7 +11415,7 @@ function codexThreadPersistedPlanLifecycle(thread, lastTurn, draft) {
   let sampledBytes = 0
   const reader = rolloutLines?.reader()
   for (const maximumBytes of CODEX_ROLLOUT_PENDING_PLAN_TAIL_BYTES) {
-    const attempt = {}
+    const attempt = { decisionAppend: 0 }
     const read = codexReadRolloutTail(candidate, stat, maximumBytes, attempt)
     if (attempt.start === undefined) continue
     sample = attempt
@@ -11477,7 +11477,7 @@ function codexClearRolloutDecisionTrackers() {
 }
 
 function codexRolloutDecisionState(candidate, stat, initialCorrelations, appendedBytes, knownTurnId, previousInput, orderedTurn) {
-  const sample = {}
+  const sample = { decisionAppend: appendedBytes }
   const inputText = codexReadRolloutTail(candidate, stat, CODEX_ROLLOUT_PENDING_INPUT_TAIL_BYTES, sample)
   if (sample.start === undefined) return null
   const mtimeMs = codexTimestampMs(stat.mtimeMs)
@@ -11491,7 +11491,7 @@ function codexRolloutDecisionState(candidate, stat, initialCorrelations, appende
   let plan = { known: false, pending: false, planReady: false, planLifecycleState: 'unknown', planLifecycleRevision: 0, planClearReason: '', turnMode: 'unknown' }
   let planRead = false
   for (const maximumBytes of CODEX_ROLLOUT_PENDING_PLAN_TAIL_BYTES) {
-    const attempt = {}
+    const attempt = { decisionAppend: 0 }
     const text = codexReadRolloutTail(candidate, stat, maximumBytes, attempt)
     if (attempt.start === undefined) continue
     planRead = true

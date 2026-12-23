@@ -863,6 +863,16 @@ describe('row markers', () => {
     })
   })
 
+  it.each([
+    ['not-running', 'Orca 未运行，启动后自动恢复同步'],
+    ['starting', 'Orca 正在启动，等待任务列表'],
+    ['schema-mismatch', 'Orca 返回的任务格式不兼容'],
+    ['truncated', 'Orca 任务列表不完整'],
+    ['timeout', '读取 Orca 任务超时']
+  ])('distinguishes Orca health %s without reporting an empty inventory', (reason, expected) => {
+    expect(orcaSourceStatusText({ enabled: true, available: false, sessionCount: 0, reason })).toBe(expected)
+  })
+
   it('describes Cursor cold-inventory source status without quota language', () => {
     expect(cursorSourceStatusText({ enabled: false, available: true, sessionCount: 3 })).toBe('关闭时不读取任何 Cursor 数据')
     expect(cursorSourceStatusText({ enabled: true, available: false, sessionCount: 0 })).toBe('本机 Cursor 状态库不可读')

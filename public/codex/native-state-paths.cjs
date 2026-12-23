@@ -21,10 +21,12 @@
  */
 
 const usage = require('./resource-usage.cjs')
+const { decisionTailText } = require('./rollout-lines.cjs')
 const CODEX_NATIVE_STATE_PATHS_REVISION = 'codex-native-state-paths-v1'
 const ROLLOUT_TAIL_CACHE_BYTES = 8 * 1024 * 1024
 
-function rolloutTailText(buffer, fileSize, maximumBytes, sample) {
+function rolloutTailText(entry, maximumBytes, sample, prior) {
+  const { buffer, size: fileSize } = entry
   const length = Math.min(fileSize, maximumBytes, buffer.length)
   let start = buffer.length - length
   if (fileSize > length) {
@@ -35,7 +37,8 @@ function rolloutTailText(buffer, fileSize, maximumBytes, sample) {
     sample.readStart = fileSize - length
     sample.start = fileSize - buffer.length + start
   }
-  return buffer.subarray(start).toString('utf8')
+  return Number.isSafeInteger(sample?.decisionAppend) && sample.decisionAppend >= 0
+    ? decisionTailText(entry, start, sample.decisionAppend, prior) : buffer.toString('utf8', start)
 }
 
 function continuousRolloutInput(stat, mtimeMs, turnId, sample, cached) {
@@ -113,47 +116,54 @@ function createCodexNativeStatePaths(dependencies = {}) {
 
   function readRolloutTail(candidate, stat, maximumBytes, sample) {
     if (!stat || !Number.isFinite(stat.size) || stat.size <= 0 || !Number.isFinite(maximumBytes) || maximumBytes <= 0) return ''
-    const sampleKey = `${candidate}\0${stat.dev}\0${stat.ino}\0${stat.size}\0${stat.mtimeMs}`
+    const sampleKey = `${candidate}\0${stat.dev}\0${stat.ino}`
     const needed = Math.min(stat.size, maximumBytes)
     const cached = tailSamples.get(sampleKey)
-    if (cached?.length >= needed) {
+    const current = cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs && cached.ctimeMs === stat.ctimeMs
+    if (current && cached.buffer.length >= needed) {
       usage.count('tailHit')
-      return rolloutTailText(cached, stat.size, maximumBytes, sample)
+      return rolloutTailText(cached, maximumBytes, sample)
     }
     let descriptor
     let buffer
     try {
       buffer = Buffer.alloc(needed)
       descriptor = fs.openSync(candidate, 'r')
-      const bytesRead = fs.readSync(descriptor, buffer, 0, needed, stat.size - needed)
+      // Wider plan/question windows on the *same* file version only need
+      // the uncovered prefix. Never assume a growing file is append-only.
+      const reuse = current && Number.isFinite(stat.ctimeMs) ? cached.buffer.length : 0
+      const bytesRead = fs.readSync(descriptor, buffer, 0, needed - reuse, stat.size - needed)
       usage.count('tailReads')
       usage.count('tailBytes', bytesRead)
-      if (bytesRead !== needed) { usage.count('tailErrors'); return '' }
+      if (bytesRead !== needed - reuse) { usage.count('tailErrors'); return '' }
       const after = typeof fs.fstatSync === 'function' ? fs.fstatSync(descriptor) : fs.statSync(candidate)
-      if (after?.dev !== stat.dev || after?.ino !== stat.ino || after?.size !== stat.size || after?.mtimeMs !== stat.mtimeMs) {
+      if (after?.dev !== stat.dev || after?.ino !== stat.ino || after?.size !== stat.size || after?.mtimeMs !== stat.mtimeMs
+        || (Number.isFinite(stat.ctimeMs) && after.ctimeMs !== stat.ctimeMs)) {
         usage.count('tailErrors')
         return ''
       }
+      if (reuse) cached.buffer.copy(buffer, needed - reuse)
     } catch {
       usage.count('tailErrors')
       return ''
     } finally {
       try { if (descriptor !== undefined) fs.closeSync(descriptor) } catch {}
     }
+    const entry = { buffer, size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs }
     if (buffer.length <= ROLLOUT_TAIL_CACHE_BYTES) {
       if (cached) {
-        tailCacheBytes -= cached.length
+        tailCacheBytes -= cached.buffer.length
         tailSamples.delete(sampleKey)
       }
       while (tailCacheBytes + buffer.length > ROLLOUT_TAIL_CACHE_BYTES && tailSamples.size) {
         const oldest = tailSamples.keys().next().value
-        tailCacheBytes -= tailSamples.get(oldest).length
+        tailCacheBytes -= tailSamples.get(oldest).buffer.length
         tailSamples.delete(oldest)
       }
-      tailSamples.set(sampleKey, buffer)
+      tailSamples.set(sampleKey, entry)
       tailCacheBytes += buffer.length
     }
-    return rolloutTailText(buffer, stat.size, maximumBytes, sample)
+    return rolloutTailText(entry, maximumBytes, sample, cached)
   }
 
   function clearRolloutTailSamples() {

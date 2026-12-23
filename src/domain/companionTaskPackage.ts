@@ -248,6 +248,8 @@ export interface CompanionTaskPackageV4 {
   enabled: boolean
   providers: CompanionProviderEnablement
   complete: boolean
+  /** Independently verified live inventories. Never authorizes a global action. */
+  usableProviders?: CompanionProviderId[]
   freshness: CompanionTaskFreshnessV4
   focusedKey: string
   sourceGenerations: Record<CompanionProviderId, number>

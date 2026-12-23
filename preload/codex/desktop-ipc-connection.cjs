@@ -1,14 +1,18 @@
 'use strict'
 
-const { setTimeout, clearTimeout } = require('node:timers')
 const CONNECT_TIMEOUT_MS = 2_000
+const RETRY_MAX_MS = 5_000
+const WATCHED_RETRY_MAX_MS = 30_000
+const ENDPOINT_SETTLE_MS = 50
 
 function createCodexDesktopIpcConnection(dependencies = {}) {
+  const timers = dependencies.timers || require('node:timers')
   const host = dependencies.process || process
   const fs = dependencies.fs || require('node:fs')
   const net = dependencies.net || require('node:net')
   const endpoint = dependencies.endpoint
-  const isSecure = dependencies.isSecure
+  const path = dependencies.path || require('node:path')
+  const { trustedDirectory, socketIdentity } = dependencies
   const verify = dependencies.verify
   const record = dependencies.record
 
@@ -25,6 +29,59 @@ function createCodexDesktopIpcConnection(dependencies = {}) {
         details: { platform: host.platform, reason: bridge.endpointReason || '', socketCode: code,
           bindingKnown: Boolean(bridge.readStateBinding) } })
     } catch {}
+  }
+
+  function cancelReconnect(bridge) {
+    timers.clearTimeout(bridge.reconnectTimer)
+    bridge.reconnectTimer = null
+    const watcher = bridge.endpointWatcher
+    bridge.endpointWatcher = null
+    try { watcher?.close() } catch {}
+  }
+
+  function scheduleReconnect(bridge) {
+    if (bridge.closed || bridge.socket || bridge.reconnectTimer || bridge.state === 'incompatible') return false
+    const target = endpoint()
+    const previous = bridge.endpointIdentity
+    const arm = (delay) => {
+      const timer = bridge.reconnectTimer = timers.setTimeout(() => {
+        if (bridge.reconnectTimer !== timer || bridge.closed) return
+        cancelReconnect(bridge)
+        bridge.endpointCheck = null
+        bridge.ensure()
+      }, delay)
+      timer.unref?.()
+    }
+    // A pathname surviving the server is not evidence of a listener. Watch
+    // only its private IPC directory. Notifications never grant trust.
+    let watcher
+    const reschedule = (delay) => {
+      if (!watcher || bridge.endpointWatcher !== watcher || bridge.closed) return
+      cancelReconnect(bridge)
+      arm(delay)
+    }
+    const changed = () => {
+      if (!watcher || bridge.endpointWatcher !== watcher || bridge.closed) return
+      const current = socketIdentity(endpoint())
+      // Coalesce bind/rename/chmod. The next ensure checks trust afresh.
+      if (current && current !== previous) reschedule(ENDPOINT_SETTLE_MS)
+      else if (!current && !trustedDirectory(target)) reschedule(RETRY_MAX_MS)
+    }
+    if (host.platform === 'darwin' && trustedDirectory(target)) {
+      try {
+        watcher = bridge.endpointWatcher = fs.watch(path.dirname(target), { persistent: false }, changed)
+        watcher.on('error', () => reschedule(RETRY_MAX_MS))
+        watcher.on('close', () => reschedule(RETRY_MAX_MS))
+      } catch { cancelReconnect(bridge) }
+    }
+    const watched = Boolean(bridge.endpointWatcher)
+    const cold = watched && (bridge.lastSocketError === 'ECONNREFUSED' || !previous)
+    const delay = (cold ? 1_000 : 250) * (2 ** Math.min(bridge.reconnectAttempt, 7))
+    bridge.reconnectAttempt += 1
+    arm(Math.min(watched ? WATCHED_RETRY_MAX_MS : RETRY_MAX_MS, delay))
+    // Close the race between the failed attempt and watcher registration.
+    if (watched) changed()
+    return true
   }
 
   async function ensure(bridge) {
@@ -48,10 +105,12 @@ function createCodexDesktopIpcConnection(dependencies = {}) {
       secure = result?.secure === true
       bridge.endpointReason = result?.reason || 'security-unavailable'
     } else {
-      secure = isSecure(target)
+      bridge.endpointIdentity = socketIdentity(target)
+      secure = Boolean(bridge.endpointIdentity)
       bridge.endpointReason = secure ? '' : target && !fs.existsSync(target) ? 'not-running' : 'endpoint-untrusted'
     }
     if (!secure) {
+      bridge.lastSocketError = ''
       await bridge.reconnectAfterUnavailable(bridge.endpointReason === 'not-running')
       return
     }
@@ -61,39 +120,50 @@ function createCodexDesktopIpcConnection(dependencies = {}) {
     let socket
     try { socket = net.connect(target) } catch (error) {
       bridge.lastSocketError = String(error?.code || 'other')
-      bridge.setState('failed')
-      bridge.scheduleReconnect()
+      await bridge.reconnectAfterUnavailable(['ENOENT', 'ECONNREFUSED'].includes(bridge.lastSocketError))
       return
     }
     bridge.socket = socket
     // initialize() owns the handshake deadline, but cannot run while the
     // transport is stuck connecting. Let close drive the existing backoff.
-    let connecting = true
-    const deadline = setTimeout(() => {
-      if (!connecting || bridge.closed || bridge.socket !== socket) return
+    let connecting = true, ready = false, ended = false
+    const current = () => !ended && !bridge.closed && bridge.socket === socket
+    const deadline = timers.setTimeout(() => {
+      if (!connecting || !current()) return
       connecting = false
       bridge.lastSocketError = 'ETIMEDOUT'
       socket.destroy()
     }, CONNECT_TIMEOUT_MS)
     deadline.unref?.()
     socket.on('connect', () => {
-      if (!connecting) return
+      if (!connecting || !current() || socket.destroyed) return
       connecting = false
-      clearTimeout(deadline)
-      if (!bridge.closed && bridge.socket === socket) bridge.initialize()
+      timers.clearTimeout(deadline)
+      if (target !== endpoint() || (host.platform === 'darwin' && socketIdentity(target) !== bridge.endpointIdentity)) {
+        socket.destroy()
+        return
+      }
+      ready = true
+      bridge.initialize()
     })
-    socket.on('data', (chunk) => { if (!bridge.closed && bridge.socket === socket) bridge.handleData(chunk) })
+    socket.on('data', (chunk) => {
+      if (current() && ready && !socket.destroyed && bridge.state !== 'incompatible') bridge.handleData(chunk)
+    })
     socket.on('error', (error) => {
-      if (!bridge.closed && bridge.socket === socket) bridge.lastSocketError = String(error?.code || '')
+      if (!current()) return
+      connecting = ready = false
+      bridge.lastSocketError = String(error?.code || '')
+      if (!socket.destroyed) socket.destroy()
     })
     socket.on('close', () => {
-      connecting = false
-      clearTimeout(deadline)
-      bridge.handleClose(socket)
+      if (ended) return
+      ended = true
+      timers.clearTimeout(deadline)
+      if (!bridge.closed && bridge.socket === socket) bridge.handleClose(socket)
     })
   }
 
-  return { ensure, noteState }
+  return { ensure, noteState, scheduleReconnect, cancelReconnect }
 }
 
 module.exports = { createCodexDesktopIpcConnection }

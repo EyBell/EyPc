@@ -1,5 +1,9 @@
 # EyPc Project Status Hub
 
+<a id="sync-preview-261223"></a>
+
+- 2026/12/23 11:59:53，北京时间。隔离核验 [L-桌面直连与离线同步](../../docs/worktree-control/261223-eypc-sync.md)。EyPc V7，插件版本 `1.2.7`，Host `host-92aa4130cd0579b9bf0e`，Renderer `renderer-e898d14103f4a3e80623`，构建时间 `2026-12-23T03:59:53.599Z`。拒连时启用退避，回读保持原时机。Orca 离线保留任务和未读。隔离目录的 283 个文件已逐一核对，未打包或加载。
+
 <a id="worktree-inventory-261223"></a>
 
 - 2026/12/23 11:16:21，北京时间。EyPc V7，插件版本 `1.2.7`，Host `host-0649c18d374bc93ffc6f`，Renderer `renderer-6b2d119a68b3db5456c2`，构建时间 `2026-12-23T03:16:21.367Z`。本次从 12 月 17 日实验中采纳未变行延迟分配的思路，保留现行清单完整性检查。主目录 [L-发布清单](../../build/plugin.json) 所在的完整 `build/` 与同次 `dist/` 共 283 个文件逐一一致。由用户打包发布，实机验证从下方两项验收入口接续。

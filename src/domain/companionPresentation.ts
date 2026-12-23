@@ -1230,6 +1230,10 @@ export function orcaSourceStatusText(input: {
   if (!input.enabled) return '关闭时不读取任何 Orca 数据'
   if (!input.available) {
     if (input.reason === 'missing-cli') return '未找到 Orca CLI'
+    if (input.reason === 'not-running') return 'Orca 未运行，启动后自动恢复同步'
+    if (input.reason === 'starting') return 'Orca 正在启动，等待任务列表'
+    if (input.reason === 'schema-mismatch') return 'Orca 返回的任务格式不兼容'
+    if (input.reason === 'truncated') return 'Orca 任务列表不完整'
     if (input.reason === 'app-unavailable') return 'Orca 未运行或无法读取任务'
     if (input.reason === 'timeout') return '读取 Orca 任务超时'
     return '本机 Orca 任务不可读'

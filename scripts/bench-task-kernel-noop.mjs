@@ -124,6 +124,13 @@ function compareEveryRevision() {
           checkpoints: Array.from({ length: size }, (_, n) => kernel.getActivityCheckpoint('bench-' + n))
         }
       })
+      // publishEvidence alone does not verify a provider's membership cache.
+      // Older kernels predate this field. Require it on the candidate and
+      // keep the comparison of all existing fields (including checkpoints).
+      assert.deepStrictEqual(snapshots[1].pkg.usableProviders, [], 'unexpected provider admission at step ' + i)
+      if (!Object.hasOwn(snapshots[0].pkg, 'usableProviders')) {
+        snapshots[0].pkg = { ...snapshots[0].pkg, usableProviders: [] }
+      }
       assert.deepStrictEqual(snapshots[1], snapshots[0], 'task synchronization diverged at step ' + i)
     }
     return 1201

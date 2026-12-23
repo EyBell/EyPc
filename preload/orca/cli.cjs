@@ -54,6 +54,12 @@ function parseEnvelope(raw) {
   }
 }
 
+function executionFailure(error) {
+  if (error?.code === 'ENOENT') return { code: 'missing-cli', message: '未找到 Orca CLI' }
+  if (error?.killed || error?.code === 'ETIMEDOUT') return { code: 'timeout', message: 'Orca CLI 调用超时' }
+  return null
+}
+
 function createOrcaCli(dependencies = {}) {
   const execFile = dependencies.execFile
   const timeoutMs = Number(dependencies.timeoutMs) > 0 ? Math.trunc(Number(dependencies.timeoutMs)) : DEFAULT_TIMEOUT_MS
@@ -76,6 +82,8 @@ function createOrcaCli(dependencies = {}) {
           maxBuffer: DEFAULT_MAX_BUFFER,
           encoding: 'utf8'
         }, (error, stdout, stderr) => {
+          const failure = executionFailure(error)
+          if (failure) return resolve({ ok: false, error: failure })
           const envelope = parseEnvelope(stdout)
           if (envelope.ok === true) {
             resolve(envelope)
@@ -90,7 +98,7 @@ function createOrcaCli(dependencies = {}) {
             error: envelope.error && envelope.error.code
               ? envelope.error
               : {
-                  code: error && error.killed ? 'timeout' : (error ? 'exec-failed' : (envelope.error && envelope.error.code) || 'failed'),
+                  code: error ? 'exec-failed' : 'failed',
                   message: textOf(envelope.error && envelope.error.message)
                     || textOf(stderr)
                     || (error && error.message ? String(error.message) : 'Orca CLI 调用失败')
@@ -100,7 +108,7 @@ function createOrcaCli(dependencies = {}) {
       } catch (error) {
         resolve({
           ok: false,
-          error: { code: 'exec-failed', message: error && error.message ? String(error.message) : 'Orca CLI 调用失败' }
+          error: executionFailure(error) || { code: 'exec-failed', message: error && error.message ? String(error.message) : 'Orca CLI 调用失败' }
         })
       }
     })

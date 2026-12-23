@@ -824,6 +824,7 @@ function emptyPackage(providers = providerShape({})) {
     enabled: false,
     providers: { ...providers },
     complete: false,
+    usableProviders: [],
     freshness: 'verifying',
     focusedKey: '',
     sourceGenerations: Object.fromEntries(PROVIDERS.map((provider) => [provider, 0])),
@@ -1107,6 +1108,7 @@ function semanticPackage(packageValue, previous) {
     enabled: packageValue.enabled,
     providers: packageValue.providers,
     complete: packageValue.complete,
+    usableProviders: packageValue.usableProviders,
     freshness: packageValue.freshness,
     topologyRevision: packageValue.topologyRevision,
     // Health generations order evidence internally; advancing them without a
@@ -2855,6 +2857,10 @@ function createCompanionTaskKernel(dependencies = {}) {
   function publishTaskPackage(next, { evidenceDraft, reusedProjection = false, sameOpenIdentity = false, rescheduleNoop = false,
     reorder = false, targetsChanged = false, onChanged } = {}) {
     const previous = currentPackage
+    // Partial delivery is independent of global completeness and mutation
+    // readiness. Only a verified membership snapshot can admit a source.
+    next.usableProviders = PROVIDERS.filter(provider => next.enabled && next.providers[provider]
+      && next.providerHealth[provider]?.status === 'ready' && providerCacheStates.get(provider) === 'cached')
     // configureConsumer can move focus without updating lastSemantic. An attach
     // also starts a new lease even if its retained tasks are identical.
     const sameViews = reuseKernelResources && !targetsChanged && activeLease === semanticLease
@@ -2864,6 +2870,8 @@ function createCompanionTaskKernel(dependencies = {}) {
       && next.topologyRevision === previous.topologyRevision && next.freshness === previous.freshness
     const stablePackage = (reuseKernelResources ? sameViews : reusedProjection)
       && next.complete === previous.complete && next.focusedKey === previous.focusedKey
+      && next.usableProviders.length === previous.usableProviders.length
+      && next.usableProviders.every((id, index) => previous.usableProviders[index] === id)
       && PROVIDERS.every(provider => next.providerHealth[provider].status === previous.providerHealth[provider].status
         && next.providerHealth[provider].errorCode === previous.providerHealth[provider].errorCode)
     // Skip only a proven no-op. Health, focus and lease changes still
@@ -3694,7 +3702,8 @@ function createCompanionTaskKernel(dependencies = {}) {
       && isDeepStrictEqual(lastReducedEvidence.batches, batches)
     const cacheHealth = cacheProvider ? draft.providerHealth?.[cacheProvider]?.status : ''
     const cacheAdmitted = Boolean(cacheProvider && providerCoverageAdmitted(batches[cacheProvider], cacheHealth))
-    const cacheWasVerified = Boolean(cacheProvider && providerCacheStates.get(cacheProvider) === 'cached')
+    const priorCache = providerCacheStates.get(cacheProvider)
+    const cacheWasVerified = priorCache === 'cached' || priorCache === 'retained'
     if (cacheProvider && !cacheAdmitted) disarmUnverifiedProviderBatch(batches[cacheProvider])
     const replayPending = !unavailableSnapshots.has('codex') && (!cacheProvider || cacheAdmitted
       || cacheProvider === 'codex' && (cacheHealth === 'ready' || cacheHealth === 'degraded'))
@@ -3749,13 +3758,16 @@ function createCompanionTaskKernel(dependencies = {}) {
     if (cacheProvider) {
       const recovering = currentPackage.providerHealth[cacheProvider]?.status !== 'ready' && cacheHealth === 'ready'
       if (cacheAdmitted) providerCacheStates.set(cacheProvider, 'cached')
+      // Orca may stop and restart with an entirely different set of panes.
+      // Its old graph still owns unread state, never current coverage.
+      else if (cacheProvider === 'orca' && cacheWasVerified) providerCacheStates.set(cacheProvider, 'retained')
       else if (!cacheWasVerified) providerCacheStates.set(cacheProvider, 'unavailable')
       reorder = cacheAdmitted && (!cacheWasVerified || recovering) || !currentPackage.complete && cacheComplete()
     }
-    const nextComplete = cacheProvider
+    const nextComplete = providerCacheStates.get('orca') !== 'retained' && (cacheProvider
       ? cacheWasVerified && !cacheAdmitted ? currentPackage.complete : cacheComplete()
       : draft.complete === true
-      && (currentPackage.complete || pending !== false && !unavailableSnapshots.size && observedProviders.length === enabledProviders.size)
+        && (currentPackage.complete || pending !== false && !unavailableSnapshots.size && observedProviders.length === enabledProviders.size))
     const continueReadinessChanged = packageContinueReady !== nextComplete
     packageContinueReady = nextComplete
     const reusedProjection = hostEvidence && Boolean(topologyFingerprint) && !refreshPauses && !graphChanged

@@ -27,4 +27,98 @@ function createLineReader() {
 function createRolloutLines() {
   return { reader: createLineReader }
 }
-module.exports = { createLineReader, createRolloutLines }
+
+// A growing JSONL file repeatedly exposes the same large tool output to the
+// input, plan and runtime reducers. Store only byte offsets inside validated
+// JSON strings. Never memoize parsed payloads, calls or state across samples.
+const opaqueFields = new Map([
+  ['function_call_output', 'output'], ['custom_tool_call_output', 'output'],
+  ['function_call', 'arguments'], ['custom_tool_call', 'input'], ['reasoning', 'encrypted_content']
+])
+const MIN_OPAQUE_BYTES = 4096
+
+function opaqueRange(bytes, start, end) {
+  // Preserve both line-length guards (UTF-16 units with/without CR). Even
+  // malformed or over-limit records must remain ignored by the same readers.
+  if (end - start > 1_000_000) return
+  const line = bytes.toString('utf8', start, end)
+  if (!line.includes('"response_item"') || line.includes('<send_user_message_question_reply>')) return
+  let row
+  try { row = JSON.parse(line) } catch { return }
+  if (row?.type !== 'response_item') return
+  const field = opaqueFields.get(row.payload?.type)
+  if (!field || typeof row.payload[field] !== 'string') return
+  // A literal unescaped key in a valid JSON document cannot occur inside
+  // another string. Leave other encodings and duplicate names untouched.
+  const key = '"' + field + '"'
+  const head = key + ':"'
+  const at = line.indexOf(head)
+  if (at < 0 || line.indexOf(key) !== at || line.lastIndexOf(key) !== at) return
+  if (line.includes('\ufffd')) return
+  const from = start + Buffer.byteLength(line.slice(0, at + head.length))
+  // Locate the first unescaped closing quote. Do not swallow later fields
+  // (e.g. a call_id after output). Bound work on escape-heavy tool output.
+  let quote = at + head.length - 1
+  for (let count = 0; ; count++) {
+    if (count >= 256) return
+    quote = line.indexOf('"', quote + 1)
+    if (quote < 0) return
+    let back = quote
+    while (line[back - 1] === '\\') back--
+    if ((quote - back) % 2 === 0) break
+  }
+  const to = end - Buffer.byteLength(line.slice(quote))
+  if (to - from < MIN_OPAQUE_BYTES || bytes[to] !== 34) return
+  return { start, end, from, to }
+}
+
+function indexOpaqueRanges(entry, prior) {
+  const ranges = []
+  const { buffer, size } = entry
+  const shift = prior ? size - buffer.length - (prior.size - prior.buffer.length) : 0
+  const old = prior?.ranges || []
+  let pos = 0
+  let start = size === buffer.length ? 0 : buffer.indexOf(10) + 1
+  if (!start && size > buffer.length) return ranges
+  // Linear bounded walk. The final unterminated line is never shortened.
+  for (let end; start < buffer.length && ranges.length < 512; start = end + 1) {
+    end = buffer.indexOf(10, start)
+    if (end < 0) break
+    if (end - start < MIN_OPAQUE_BYTES) continue
+    while (pos < old.length && old[pos].start < start + shift) pos++
+    const previous = old[pos]
+    if (previous?.start === start + shift && previous.end === end + shift &&
+        buffer.compare(prior.buffer, previous.start, previous.end, start, end) === 0) {
+      ranges.push({ start, end, from: previous.from - shift, to: previous.to - shift })
+    } else {
+      const range = opaqueRange(buffer, start, end)
+      if (range) ranges.push(range)
+    }
+  }
+  return ranges
+}
+
+function decisionTailText(entry, start, appended, prior) {
+  const { buffer } = entry
+  if (buffer.length - start < MIN_OPAQUE_BYTES || process.env?.EYPC_RESOURCE_PARSE === '0') {
+    return buffer.toString('utf8', start)
+  }
+  const ranges = entry.ranges ||= indexOpaqueRanges(entry, prior)
+  const parts = []
+  let offset = start, elided = 0
+  for (const range of ranges) {
+    if (range.start < start) continue
+    // The runtime reducer locates new edges by byte distance from EOF. Keep
+    // the whole append and any line straddling its boundary exactly as read.
+    if (range.end >= buffer.length - appended) break
+    parts.push(buffer.toString('utf8', offset, range.from))
+    elided += range.to - range.from
+    offset = range.to
+  }
+  if (!parts.length) return buffer.toString('utf8', start)
+  parts.push(buffer.toString('utf8', offset))
+  usage.count('elidedBytes', elided)
+  return parts.join('')
+}
+
+module.exports = { createLineReader, createRolloutLines, decisionTailText }

@@ -189,9 +189,12 @@ function projectPackage(value, taskRef, membersByRoot, activeBadgeKeys) {
     publishedAt: revision(value.publishedAt),
     enabled: value.enabled === true,
     complete: value.complete === true,
+    usableProviders: value.usableProviders || [],
     freshness: freshness(value.freshness),
     providers: Object.fromEntries(Object.entries(value.providers).map(([provider, enabled]) => [
-      provider, { enabled, status: value.providerHealth[provider]?.status || 'unavailable' }
+      provider, { enabled, status: value.providerHealth[provider]?.status || 'unavailable',
+        ...(provider === 'orca' && /^orca-(not-running|starting|missing-cli|timeout|schema-mismatch|app-unavailable|truncated)$/.test(value.providerHealth.orca?.errorCode)
+          ? { errorCode: value.providerHealth.orca.errorCode } : {}) }
     ])),
     tasks,
     views: {
@@ -455,6 +458,23 @@ function acceptInventory(event, observedAt) {
   return sample
 }
 
+// Freeze each receipt at its actual publication, including events queued
+// before the remaining providers recover.
+function packageMilestones(previous, value) {
+  if (!value.enabled || (previous.firstUsable && previous.firstComplete)) return previous
+  const sources = value.usableProviders
+  const firstUsable = previous.firstUsable || (sources?.length ? {
+    packageRevision: value.packageRevision,
+    providers: sources,
+    taskCount: value.tasks.filter(task => sources.includes(task.provider)).length,
+    observedAt: Date.now()
+  } : null)
+  const firstComplete = previous.firstComplete || (value.complete ? {
+    packageRevision: value.packageRevision, taskCount: value.tasks.length, observedAt: Date.now()
+  } : null)
+  return { firstUsable, firstComplete }
+}
+
 function startCompanionTaskStateBridge({
   kernel, artifact, sessionId, taskRef, codexHome, onCodexCompletion, openCodexTarget,
   directory = taskStateDirectory(), report = () => {}
@@ -474,7 +494,7 @@ function startCompanionTaskStateBridge({
   const sourceOperations = new Map()
   const inventorySegments = []
   let sequence = 0
-  let firstComplete = null
+  let milestones = { firstUsable: null, firstComplete: null }
   const projectionByPackage = new WeakMap()
   let latestInventory = null
   let firstReadbackAt = 0
@@ -529,7 +549,7 @@ function startCompanionTaskStateBridge({
     const packaged = Number.isSafeInteger(capturedAt) && capturedAt > 0 ? { ...projected, capturedAt } : projected
     const inventory = inventoryView()
     return {
-      type: 'snapshot', host: runtime, firstComplete: first, package: packaged, consumerWindowGenerations: generations,
+      type: 'snapshot', host: runtime, ...first, package: packaged, consumerWindowGenerations: generations,
       ...(inventory ? { inventory } : {}),
       ...(includeReceipts ? { consumerReceipts: [...recent.values(), ...recentRows.values(), ...firstFrames.values()] } : {})
     }
@@ -731,7 +751,7 @@ function startCompanionTaskStateBridge({
 
   function publish(packageValue) {
     const runtime = host
-    const first = firstComplete
+    const first = milestones
     const members = watchers.size && !(packageValue && projectionByPackage.has(packageValue))
       ? kernel.getCodexDiagnosticMembers?.(packageValue) : null
     const generations = { ...windowGenerations }
@@ -906,7 +926,7 @@ function startCompanionTaskStateBridge({
       return
     }
     let current
-    try { current = encode(snapshot(kernel.getLatest(), host, firstComplete, true), sequence) } catch (error) {
+    try { current = encode(snapshot(kernel.getLatest(), host, milestones, true), sequence) } catch (error) {
       unavailable(error)
       return
     }
@@ -961,13 +981,7 @@ function startCompanionTaskStateBridge({
   server.on('error', unavailable)
   unsubscribe = kernel.onPackage((packageValue) => {
     if (captureArmed) rememberCapture(packageValue)
-    if (!firstComplete && packageValue.enabled && packageValue.complete) {
-      firstComplete = {
-        packageRevision: packageValue.packageRevision,
-        taskCount: packageValue.tasks.length,
-        observedAt: Date.now()
-      }
-    }
+    milestones = packageMilestones(milestones, packageValue)
     publish(packageValue)
   })
   captureArmed = true
@@ -993,5 +1007,5 @@ function startCompanionTaskStateBridge({
 
 module.exports = {
   SCHEMA, HOST, SNAPSHOT_PATH, WATCH_PATH, SOURCE_SNAPSHOT_PATH, SOURCE_OPEN_PATH, SOURCE_STATUS_PATH,
-  readTaskStateEndpoint, startCompanionTaskStateBridge
+  readTaskStateEndpoint, startCompanionTaskStateBridge, packageMilestones
 }

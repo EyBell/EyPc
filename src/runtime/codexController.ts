@@ -4187,6 +4187,10 @@ export function createCodexController(options: CodexControllerOptions) {
       const displayId = settings.position.displayId || settings.expandedSizes[0]?.displayId || ''
       const preferred = settings.expandedSizes.find((entry) => entry.displayId === displayId) || (!settings.position.displayId ? settings.expandedSizes[0] : undefined)
       const workspaceVisibility = options.platform.float?.diagnostics?.()
+      const orcaHealth = taskSnapshot.providerHealth?.orca
+      const orcaVerified = taskSnapshot.usableProviders?.includes('orca') === true
+      const orcaFailure = orcaHealth?.status !== 'ready' && orcaHealth?.errorCode?.startsWith('orca-')
+        ? orcaHealth.errorCode.slice(5) : ''
       return {
         settings,
         environment,
@@ -4215,11 +4219,11 @@ export function createCodexController(options: CodexControllerOptions) {
         cursorAvailable,
         cursorInventoryReason,
         cursorHooks,
-        orcaSessionCount: taskSnapshot.complete
+        orcaSessionCount: orcaVerified || taskSnapshot.complete
           ? taskSnapshot.tasks.filter((task) => task.provider === 'orca').length
           : 0,
-        orcaAvailable,
-        orcaInventoryReason,
+        orcaAvailable: orcaVerified || (!orcaFailure && orcaAvailable),
+        orcaInventoryReason: orcaVerified ? 'ready' : orcaFailure || orcaInventoryReason,
         claudeQuota,
         refreshing,
         companion: companionPresentationSlice(),

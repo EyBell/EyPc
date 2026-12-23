@@ -3375,6 +3375,63 @@ describe('CompanionTaskKernel', () => {
     kernel.close()
   })
 
+  it.each([true, false])('publishes a usable first source independently of offline Orca (Orca first=%s)', orcaFirst => {
+    const providers = { codex: true, claude: false, cursor: false, orca: true }
+    const kernel = createCompanionTaskKernel({ initialConfiguration: { enabled: true, providers } })
+    const history: any[] = []
+    const { packageMilestones } = require('../../preload/companion/task-state-bridge.cjs')
+    let milestones: any = { firstUsable: null, firstComplete: null }
+    const stop = kernel.onPackage((pkg: any) => {
+      history.push(pkg)
+      milestones = packageMilestones(milestones, pkg)
+    })
+    let revision = 0
+    const read = (provider: 'orca' | 'codex', rows: unknown[], failure = '', complete = true) => {
+      const value = draft(rows, ++revision, {
+        producer: 'host-preflight', providers, complete: false, sourceGenerations: { codex: revision, orca: revision }
+      })
+      value.evidenceBatches[provider].channels.membership.complete = complete
+      if (failure) Object.assign(value.providerHealth[provider], { status: 'unavailable', generation: 0, errorCode: failure })
+      return kernel.publishEvidence(value, { provider, epoch: kernel.providerEpoch(provider) })
+    }
+    const codex = task({ key: 'codex-first' })
+    const pane = task({ key: 'orca:done', provider: 'orca', kind: 'orca-session', phase: 'completed',
+      unread: true, unreadKnown: true, terminalAt: 100, actionAlias: 'done' })
+    try {
+      if (orcaFirst) expect(read('orca', [], 'orca-not-running').usableProviders).toEqual([])
+      expect(read('codex', [codex], '', false).usableProviders).toEqual([])
+      const first = read('codex', [codex])
+      if (!orcaFirst) read('orca', [], 'orca-not-running')
+      expect(history.find(pkg => pkg.usableProviders.length)).toBe(first)
+      const cold = milestones
+      expect(cold).toMatchObject({ firstComplete: null, firstUsable: {
+        packageRevision: first.packageRevision, providers: ['codex'], taskCount: 1
+      } })
+      expect(kernel.getLatest()).toMatchObject({
+        complete: false, usableProviders: ['codex'], freshness: 'fresh',
+        providerHealth: { codex: { status: 'ready' }, orca: { status: 'unavailable', errorCode: 'orca-not-running' } },
+        views: { cycleKeys: ['codex-first'] }
+      })
+      expect(kernel.isProviderCached('orca')).toBe(false)
+      expect(kernel.diagnostics().ready).toBe(false)
+      expect(read('orca', [pane])).toMatchObject({ complete: true, usableProviders: ['codex', 'orca'] })
+      expect(milestones.firstComplete.packageRevision).toBe(kernel.getLatest().packageRevision)
+      expect(milestones.firstUsable).toBe(cold.firstUsable)
+      expect(cold.firstComplete).toBeNull()
+      const lanes = kernel.getLatest().sourceLaneGenerations.orca
+      for (const reason of ['not-running', 'timeout', 'missing-cli', 'starting', 'schema-mismatch']) {
+        const failed = read('orca', [], 'orca-' + reason)
+        expect(failed).toMatchObject({ complete: false, usableProviders: ['codex'],
+          providerHealth: { orca: { status: 'degraded', errorCode: 'orca-' + reason } } })
+        expect(failed.sourceLaneGenerations.orca).toEqual(lanes)
+        expect(failed.tasks.find((row: any) => row.provider === 'orca')).toMatchObject({ unread: true })
+        expect(read('codex', [codex]).complete).toBe(false)
+      }
+      expect(read('orca', [pane])).toMatchObject({ complete: true, providerHealth: { orca: { status: 'ready' } } })
+      expect(read('orca', []).tasks.map((row: any) => row.key)).toEqual(['codex-first'])
+    } finally { stop(); kernel.close() }
+  })
+
   it('requires verified membership coverage before completing the first provider cache', () => {
     const configuration = { enabled: true, providers: { codex: true, claude: false, cursor: false, orca: false } }
     const kernel = createCompanionTaskKernel({ initialConfiguration: configuration })
