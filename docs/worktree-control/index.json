@@ -1,5 +1,49 @@
 {
   "schema": "worktree-control-observation/v1",
   "control_branch": "main",
-  "records": []
+  "records": [
+    {
+      "task_id": "261223-eypc-sync",
+      "branch": "codex/261223-eypc-sync",
+      "target_branch": "main",
+      "source_owner": "docs/worktree-control/261223-eypc-sync.md",
+      "source_documents": [
+        "docs/worktree-control/261223-eypc-sync.md"
+      ],
+      "control_record": "docs/worktree-control/261223-eypc-sync.md",
+      "progress": "已合入主线并重新构建",
+      "core_plan": "端点恢复、低开销回读、离线保留任务和未读",
+      "verification": "隔离回归通过，实机待验",
+      "integration": "本地 main 已快进合入 78e95c38cf4b",
+      "next_action": "用户用主目录 build 打包",
+      "retention": "retained",
+      "resume_condition": "安装后核对实载身份、同步与 CPU",
+      "cache_refs": [],
+      "observed_at": "2026-12-23T12:12:01+08:00",
+      "observed": {
+        "branch": "codex/261223-eypc-sync",
+        "head": "78e95c38cf4bca6b14bd7b97409662f344ef5710",
+        "target_head": "78e95c38cf4bca6b14bd7b97409662f344ef5710",
+        "worktree": "clean",
+        "status_digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "dirty_metadata_digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+        "source_documents": {
+          "docs/worktree-control/261223-eypc-sync.md": "e02f742b7aaa1ed32fb528700cfc86fb21df1656f8cbe04fb08b674505d2c762"
+        },
+        "control_documents": {},
+        "control_record_digest": "ea55dae5ad9ea0c187a9abec9949ab00bbce98166cd02966a2f20506aabcbf63",
+        "cache_refs": [],
+        "upstream": null,
+        "upstream_head": null,
+        "remote_observation": "no-upstream",
+        "target_only_commits": 0,
+        "source_only_commits": 0,
+        "lifecycle": {
+          "state": "managed",
+          "digest": "551b5b73157d62cf5bab90324abf871ecdf26ad92d4d183fdfe36911d405d472"
+        }
+      },
+      "marker": "4d3b3c362bad20fd"
+    }
+  ]
 }
