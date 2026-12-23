@@ -1,5 +1,9 @@
 # EyPc Project Status Hub
 
+<a id="worktree-inventory-261223"></a>
+
+- 2026/12/23 11:16:21，北京时间。EyPc V7，插件版本 `1.2.7`，Host `host-0649c18d374bc93ffc6f`，Renderer `renderer-6b2d119a68b3db5456c2`，构建时间 `2026-12-23T03:16:21.367Z`。本次从 12 月 17 日实验中采纳未变行延迟分配的思路，保留现行清单完整性检查。主目录 [L-发布清单](../../build/plugin.json) 所在的完整 `build/` 与同次 `dist/` 共 283 个文件逐一一致。由用户打包发布，实机验证从下方两项验收入口接续。
+
 <a id="worktree-handoff-261223"></a>
 
 - 2026/12/23 11:08:23，北京时间。EyPc V7，插件版本 `1.2.7`，Host `host-52b21d6c5b66b6966040`，Renderer `renderer-b8da367fc85ea5557eb0`，构建时间 `2026-12-23T03:08:23.990Z`。本地归并补入首轮调度回归和性能对照脚本修正。主目录 `build/` 与 `dist/` 的 283 个文件相同。相较 09:55 构建，只有运行身份文件的两个时间字段变化。未打包或加载。实机核验从主目录接续，见 [L-浮窗](../../docs/worktree-control/261120-eypc-float-card-compact.md#主目录实机验收) 与 [L-快捷键](../../docs/worktree-control/261120-eypc-shortcut-optimization.md#主目录实机验收)。

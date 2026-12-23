@@ -21,8 +21,8 @@ Truth status: `single-owner / current-resolved / deterministic-freshness-gated`
 | 原始来源 | 71 documents / 356 ordered / 230 RAW-parent / 126 source-only |
 | 当前核心版本 | `EyPc V7`（`V7`） |
 | 当前统一运行合同 | `task-state-v12 / companion-provider-registry-v1 / companion-task-topology-v2 / companion-task-kernel-v7 / companion-task-snapshot-v7 / companion-task-command-v1 / companion-task-subscribe-v1 / companion-task-ack-v2` |
-| 当前构建产物 | `host-52b21d6c5b66b6966040 / renderer-b8da367fc85ea5557eb0` · `artifact-ready` |
-| 当前构建时间 | `2026/12/23 11:08:23`（`2026-12-23T03:08:23.990Z`） |
+| 当前构建产物 | `host-0649c18d374bc93ffc6f / renderer-6b2d119a68b3db5456c2` · `artifact-ready` |
+| 当前构建时间 | `2026/12/23 11:16:21`（`2026-12-23T03:16:21.367Z`） |
 | 新鲜度合同 | `deterministic-current-inputs; mismatch-fails-validate-requirements` |
 
 <details>
@@ -62,11 +62,11 @@ Truth status: `single-owner / current-resolved / deterministic-freshness-gated`
     "command": "companion-task-command-v1",
     "subscribe": "companion-task-subscribe-v1",
     "ack": "companion-task-ack-v2",
-    "host_asset": "host-52b21d6c5b66b6966040",
-    "renderer_asset": "renderer-b8da367fc85ea5557eb0",
+    "host_asset": "host-0649c18d374bc93ffc6f",
+    "renderer_asset": "renderer-6b2d119a68b3db5456c2",
     "artifact_state": "artifact-ready",
-    "built_at": "2026-12-23T03:08:23.990Z",
-    "built_at_local": "2026/12/23 11:08:23",
+    "built_at": "2026-12-23T03:16:21.367Z",
+    "built_at_local": "2026/12/23 11:16:21",
     "package_version": "1.2.7"
   },
   "content_digests": {
@@ -75,7 +75,7 @@ Truth status: `single-owner / current-resolved / deterministic-freshness-gated`
     "source_anchor_catalog": "75c5993c90ec2d03f22beadfce4424c18d33f4f590ba75f33e4dffb6082a26cd",
     "product_body": "5c547b43de339a3d820d8441dbef259b57027e5389bcbbd3c61bcf0f16018dc1",
     "architecture": "d5572b26d0690c515071e5d9a22c6f13696935d1bd3b824f2fbb71c04ef0a901",
-    "runtime_contract": "bb3300e3e0673a67b97550d7963f4f0f180691bf79fcac12fff95b5385a2a8b5"
+    "runtime_contract": "f0ac9e5e60c71784725cf6bb2cf9c5f7fcd02f38c9b8f8a89780a3a9ca2d0391"
   }
 }
 ```

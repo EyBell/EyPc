@@ -1294,19 +1294,28 @@ function createCodexSubagentDiscovery(dependencies = {}) {
     const rows = new Map()
     const previousRows = request.previous?.identity === value.identity && request.previous.rows instanceof Map
       ? request.previous.rows : null
+    // Most refreshes change very few rows. Only materialize a replacement at
+    // the first differing field. Still check every column, even on a cache hit.
+    const idAlias = aliases[keys.indexOf('id')]
     for (const raw of value.rows.slice(0, INVENTORY_INDEX_LIMIT)) {
-      const row = {}
+      const previous = previousRows?.get(raw?.[idAlias])
+      let row = previous && Object.keys(previous).length === keys.length ? previous : {}
       for (let i = 0; i < keys.length; i++) {
         if (!raw || !Object.hasOwn(raw, aliases[i])) return { driver, issue: 'invalid-row', sample: null }
-        row[keys[i]] = raw[aliases[i]]
+        const key = keys[i]
+        const field = raw[aliases[i]]
+        if (row === previous) {
+          if (previous[key] === field) continue
+          // Copy only the verified prefix, never mutate an earlier snapshot.
+          row = {}
+          for (let j = 0; j < i; j++) row[keys[j]] = previous[keys[j]]
+        }
+        row[key] = field
       }
-      if (!NATIVE_THREAD_ID.test(row.id) || ![0, 1].includes(row.archived) || rows.has(row.id)) {
+      if (!NATIVE_THREAD_ID.test(row.id) || (row.archived !== 0 && row.archived !== 1) || rows.has(row.id)) {
         return { driver, issue: 'invalid-row', sample: null }
       }
-      const previous = previousRows?.get(row.id)
-      const sameShape = previous && Object.keys(previous).length === keys.length
-        && keys.every(key => previous[key] === row[key])
-      rows.set(row.id, sameShape ? previous : row)
+      rows.set(row.id, row)
     }
     const complete = value.rows.length <= INVENTORY_INDEX_LIMIT
     let baseline = null

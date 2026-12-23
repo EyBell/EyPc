@@ -111,6 +111,24 @@ describe('native inventory identity and freshness', () => {
     expect(restored.rows.get(id)).toEqual(previous.rows.get(id))
   })
 
+  it('only replaces changed rows and cannot leak a partial read into a prior snapshot', async () => {
+    const api = inventory()
+    const second = { ...baseRow, a: other }
+    const first = await api.read([baseRow, second])
+    const unchanged = Object.freeze(first.rows.get(id))
+    const prior = Object.freeze(first.rows.get(other))
+    const updated = { ...second, h: 9010, n: 1, o: 1 }
+    const incomplete: Partial<typeof baseRow> = { ...updated }
+    delete incomplete.o
+    expect(await api.read([baseRow, incomplete], first)).toBeNull()
+    const next = await api.read([{ ...baseRow }, updated], first)
+    expect(next.rows.get(id)).toBe(unchanged)
+    expect(next.rows.get(other)).not.toBe(prior)
+    expect(next.rows.get(other)).toEqual({ ...prior, updatedMs: 9010, unread: 1, pinned: 1 })
+    expect(prior).toMatchObject({ updatedMs: 4000, unread: 0, pinned: 0 })
+    expect(api.reads()).toBe(3)
+  })
+
   it('never accepts stale IDs, incomplete fields, over-limit coverage or witness path leakage', async () => {
     const api = inventory()
     const prev = await api.read([baseRow])
