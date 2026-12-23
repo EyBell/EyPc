@@ -12,10 +12,10 @@ const generated = new Set([
   ...UTOOLS_PRELOAD_MODULE_ASSETS.map((asset) => asset.public)
 ])
 
-function digest(root, names, exclusions = new Set()) {
+function digest(root, names, { exclusions = new Set(), skipDependencies = false } = {}) {
   const hash = crypto.createHash('sha256')
   function visit(name) {
-    if (exclusions.has(name) || name.split('/').includes('node_modules')) return
+    if (exclusions.has(name) || (skipDependencies && name.split('/').includes('node_modules'))) return
     const absolute = path.join(root, name)
     let entry
     try { entry = fs.lstatSync(absolute) } catch (error) {
@@ -44,12 +44,16 @@ export function inputDigest(root) {
     'src', 'preload', 'contracts', 'public', 'scripts', 'tests',
     'package.json', 'pnpm-lock.yaml', 'package-lock.json', 'tsconfig.json',
     'vite.config.ts', 'index.html', 'float.html', 'action.html'
-  ], generated)
+  ], { exclusions: generated, skipDependencies: true })
 }
 
 function artifactDigest(root) {
-  if (!fs.existsSync(path.join(root, 'dist/runtime-identity.cjs'))) return null
-  return digest(root, ['dist'])
+  if (!fs.existsSync(path.join(root, 'build/runtime-identity.cjs'))) return null
+  // `build/` is the user-facing uTools directory. Include the staging output
+  // and ignored root runtime entries so closeout cannot reuse a result while
+  // the directory selected for manual packaging is stale or missing.
+  // Unlike developer dependencies, files shipped under node_modules are part of the artifact.
+  return digest(root, ['dist', 'build', 'plugin.json', 'runtime-identity.cjs', 'public/runtime-identity.cjs'])
 }
 
 function readState(file) {
@@ -185,7 +189,7 @@ async function checkBuild(event, options) {
     const after = inputDigest(root)
     const artifact = artifactDigest(root)
     if (result.code === 0 && before === after && artifact !== null) {
-      const source = fs.readFileSync(path.join(root, 'dist/runtime-identity.cjs'), 'utf8')
+      const source = fs.readFileSync(path.join(root, 'build/runtime-identity.cjs'), 'utf8')
       const identity = Object.fromEntries(['coreVersion', 'hostAssetId', 'rendererAssetId', 'builtAt'].map((field) => {
         const match = source.match(new RegExp(`"${field}"\\s*:\\s*"([^"\\n]+)"`))
         return [field, match?.[1] || 'unavailable']

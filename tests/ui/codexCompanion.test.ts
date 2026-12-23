@@ -1604,6 +1604,9 @@ describe('Codex Companion V4 UI contract', () => {
       for (const init of [
         { key: 'Meta', metaKey: true }, { key: 'Shift', shiftKey: true, metaKey: true },
         { key: 'Alt', altKey: true }, { key: 'k', metaKey: true, altKey: true },
+        { key: 'Shift', code: 'ShiftLeft', shiftKey: true }, { key: 'Shift', code: 'ShiftRight', shiftKey: true },
+        { key: 'å', code: 'KeyA', altKey: true }, { key: 'a', code: 'KeyA', altKey: true },
+        { key: ' ', code: 'Space', altKey: true }, { key: '\u00a0', code: 'Space', altKey: true },
         { key: 'k', code: 'KeyK', isComposing: true, metaKey: true },
         { key: 'Process', code: 'KeyK', metaKey: true }
       ]) {
@@ -1613,7 +1616,7 @@ describe('Codex Companion V4 UI contract', () => {
           expect(event.defaultPrevented, init.key).toBe(false)
         }
       }
-      expect(listener).toHaveBeenCalledTimes(12)
+      expect(listener).toHaveBeenCalledTimes(24)
       const hit = new KeyboardEvent('keydown', { key: 'k', metaKey: true, bubbles: true, cancelable: true })
       card.dispatchEvent(hit)
       expect(hit.defaultPrevented).toBe(true)

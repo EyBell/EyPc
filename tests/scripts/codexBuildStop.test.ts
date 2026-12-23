@@ -1,4 +1,5 @@
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -21,9 +22,12 @@ function event(root: string, extra = {}) {
 
 function artifact(root: string) {
   mkdirSync(join(root, 'dist'), { recursive: true })
-  writeFileSync(join(root, 'dist/runtime-identity.cjs'), `module.exports = ${JSON.stringify({
+  mkdirSync(join(root, 'build'), { recursive: true })
+  const identity = `module.exports = ${JSON.stringify({
     coreVersion: 'V7', hostAssetId: 'fixture-host', rendererAssetId: 'fixture-renderer', builtAt: 'fixture-time'
-  })}`)
+  })}`
+  writeFileSync(join(root, 'dist/runtime-identity.cjs'), identity)
+  writeFileSync(join(root, 'build/runtime-identity.cjs'), identity)
 }
 
 function receipts(root: string) {
@@ -31,6 +35,37 @@ function receipts(root: string) {
   return readdirSync(directory).filter((name) => name.endsWith('.json'))
     .map((name) => JSON.parse(readFileSync(join(directory, name), 'utf8')))
 }
+
+describe('uTools publish directory', () => {
+  it('keeps development redirects and build metadata out of the last release', () => {
+    const root = fixture()
+    for (const file of [
+      'preload', 'public/plugin.json', 'index.html', 'float.html', 'action.html', 'package.json', 'vite.config.ts',
+      'scripts/prepare-utools-runtime.mjs', 'scripts/utools-runtime-identity.mjs',
+      'scripts/eypc-core-version.mjs', 'scripts/utools-preload-assets.mjs'
+    ]) cpSync(file, join(root, file), { recursive: true })
+    mkdirSync(join(root, 'node_modules/koffi'), { recursive: true })
+    writeFileSync(join(root, 'node_modules/koffi/package.json'), '{"name":"koffi"}')
+    // Vite also copies ignored public/node_modules from a developer checkout.
+    mkdirSync(join(root, 'dist/node_modules/stale'), { recursive: true })
+    writeFileSync(join(root, 'dist/node_modules/stale/package.json'), '{}')
+    for (const page of ['float.html', 'action.html']) writeFileSync(join(root, 'dist', page), 'production')
+    const prepare = (...args: string[]) => execFileSync(process.execPath, ['scripts/prepare-utools-runtime.mjs', ...args], { cwd: root })
+    prepare()
+    const release = (name: string) => readFileSync(join(root, 'build', name), 'utf8')
+    expect(readdirSync(join(root, 'build/node_modules'))).toEqual(['koffi'])
+    expect(JSON.parse(release('node_modules/koffi/package.json')).name).toBe('koffi')
+    const identity = release('runtime-identity.cjs')
+    writeFileSync(join(root, 'src/main.ts'), 'new development input')
+    prepare('--development')
+    for (const page of ['float.html', 'action.html']) {
+      expect(readFileSync(join(root, 'dist', page), 'utf8')).toContain('127.0.0.1:8092')
+      expect(release(page)).toBe('production')
+    }
+    expect(release('runtime-identity.cjs')).toBe(identity)
+    expect(readFileSync(join(root, 'dist/runtime-identity.cjs'), 'utf8')).not.toBe(identity)
+  })
+})
 
 describe('Codex build Stop hook', () => {
   it('records each rebuild and reuse with anonymous session, source, timing and artifact identity', async () => {
@@ -102,6 +137,34 @@ describe('Codex build Stop hook', () => {
     writeFileSync(join(root, 'dist/runtime-identity.cjs'), 'damaged')
     await handleStop(event(root), { root, build })
     expect(calls).toBe(3)
+    writeFileSync(join(root, 'plugin.json'), 'stale root manifest')
+    await handleStop(event(root), { root, build })
+    expect(calls).toBe(4)
+  })
+
+  it('rebuilds when the shipped dependencies or the public identity drift independently', async () => {
+    const root = fixture()
+    let calls = 0
+    const paths = ['build/node_modules/koffi/index.js', 'dist/node_modules/koffi/index.js', 'public/runtime-identity.cjs']
+    for (const dir of ['build/node_modules/koffi', 'dist/node_modules/koffi', 'public']) {
+      mkdirSync(join(root, dir), { recursive: true })
+    }
+    const build = async () => {
+      calls++
+      artifact(root)
+      for (const name of paths) writeFileSync(join(root, name), 'canonical')
+      return { code: 0 }
+    }
+    await handleStop(event(root), { root, build })
+    for (const name of paths) {
+      const before = calls
+      writeFileSync(join(root, name), 'modified')
+      await handleStop(event(root), { root, build })
+      expect(calls, name).toBe(before + 1)
+      expect(readFileSync(join(root, name), 'utf8')).toBe('canonical')
+      expect(await handleStop(event(root), { root, build })).toEqual({})
+      expect(calls).toBe(before + 1)
+    }
   })
 
   it('ignores generated mirrors in the input digest', async () => {

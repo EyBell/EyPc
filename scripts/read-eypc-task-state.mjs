@@ -236,7 +236,7 @@ async function checkLoadedVersion(readEndpoint) {
   const { event, reason } = await readSnapshot(readEndpoint)
   const { handshakeAt, windowGeneration } = event?.host ?? {}
   const loaded = loadedVersionIdentity(event?.host)
-  const artifact = readVersionIdentity(() => require('../dist/runtime-identity.cjs'))
+  const artifact = readVersionIdentity(() => require('../build/runtime-identity.cjs'))
   const lastSuccessfulBuild = readVersionIdentity(() => {
     const state = JSON.parse(readFileSync(new URL('../.codex/build-hook/state.json', import.meta.url), 'utf8'))
     return state.version === 1 ? state.success?.identity : null

@@ -245,7 +245,9 @@ const BUDGET = Object.freeze({
   // independent-root witness to full, targeted and live question reads.
   // 2026-12-17: -18 lines. Directory sharing and writer probes live
   // in rollout-observer. Sliced evidence preparation lives in inventory-work.
-  lines: 20213,
+  // 2026-12-22: +1 line for the guarded openCodexTarget handoff used by
+  // Companion target recovery. The target operation remains entry-owned.
+  lines: 20214,
   // Top-level `function` declarations whose name contains `odex` (case-sensitive
   // infix match, not a prefix: same-domain functions are commonly named by verb
   // first -- `activateCodexFloat`, `installCodexFloatIpc` -- and a prefix filter

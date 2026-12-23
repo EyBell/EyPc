@@ -56,6 +56,16 @@ Medium/larger feature or interaction tasks must list whether the matching `src/h
 
 EyPc **核心版本**（当前架构代际，如 `EyPc V7` / `V7`）由 [eypc-core-version.mjs](../../scripts/eypc-core-version.mjs#L1) 唯一声明；`hostAssetId` / `rendererAssetId`、运行合同 revision 链与 `builtAt` 由 [utools-runtime-identity.mjs](../../scripts/utools-runtime-identity.mjs#L1) 与 `public/runtime-identity.cjs` 生成。
 
+<a id="release-integration"></a>
+### EyPc 发布前自动合入本次变更
+
+2026-12-23 起，用户要求变更并进入最终交付时，由主控主动完成以下操作。逐项核验通过的本批工作树分支直接合入本地 `main`，无需用户再提醒。普通开发构建、日常批量同步、只读盘点和仅限隔离实验均不触发合并。用户当轮指定的停点优先。
+
+1. 以本次需求和验收结果列出交付清单。对照 [L-工作树索引](../../WORKTREE_TASKS.md)、实时 Git 工作树、各分支和远端，绑定每项的任务、源树、完整提交号及目标 `main`。检查暂存区、未暂存和新增文件，逐项核实提交范围、镜像、测试及文档。已在主线的提交查包含关系，另一次提交带入的内容查逐文件等价证据及后续改动，避免重复合并。分支已合入也要核未提交增量。
+2. 本次已核工作按 [L-工作树流程](../../../../../czz/CzzProj/CodeNote/AiRef/VibePractice/Skills/global/manage-worktree-task/SKILL.md) 形成已核提交。主控依次用主目录 [L-归并入口](../../.codex/integrate-release.py#L50) 预检，再以相同参数加 `--apply` 执行。位置参数依次为本任务的具名分支、已核源 SHA、已核主线 SHA。入口复用工作树合入前后核验，先检查冲突，线性历史快进，分叉保留双方提交。每合入一项后用新的主线重新核对下一项。主目录直接完成的任务核本次提交即可。
+3. 未核提交、他人改动、失联来源、冲突、远端领先或工作区漂移时，保留现场，隔离处理受影响项。不得自动收拢旧实验、暂存混合变更、覆盖文件或清理工作树。任何必需项尚未合入时不得把当前目录标成最终发布版。
+4. 合入后复核所有目标提交和实际内容，按受影响范围在主目录核验。仅从主目录的已核 `main` 按下节执行构建检查，核对构建前后的源码输入、回执、`public/plugin.json`、Runtime Identity、`dist/` 与 `build/` 的文件集和内容。区分新生成文件与未提交源码。交付时报告来源、合入结果、余项和 [L-发布目录](../../README.md#runtime)。操作止于 `build/`，用户自行用 uTools 开发者工具打包。普通 Build 与 Stop 不改 Git 历史。推送、安装、重载、发布均独立授权。
+
 ### 何时必须同步
 
 任何会改变 Runtime Identity 输入或生产/uTools 产物的迭代（`src/`、`preload/`、`contracts/`、`public/` 预加载镜像、`vite` 构建边界、Companion 合同生成）在收尾前必须完成版本同步，不得只改代码不更新真值。
@@ -65,7 +75,7 @@ EyPc **核心版本**（当前架构代际，如 `EyPc V7` / `V7`）由 [eypc-co
 用户于2026-11-16明确选择 F1：代码/规则完成后、最终回复前，显式运行 `node scripts/codex-build-stop.mjs --closeout`，等待完整构建链路结束，复核身份及当前输入对应产物，再同步真值。此授权替换2026-11-13方案中“仅允许自然 Stop、默认不手动运行检查器”的限制；自然 Stop 保持原定义作兜底，与前置入口共用一个检查器，无需逐轮另问。此处“打包核验”仅指项目 build 链路，不额外生成 asar、替换安装包、安装或加载插件、重启宿主、发布，也不扩到自动行为测试或实机验收。本次仅落实 F1，不代表原 `build-hook-lock-scope` 整个方案落地，不调整锁等待、范围登记或上传。
 
 1. 前置入口为 `node scripts/codex-build-stop.mjs --closeout`；[.codex/hooks.json](../../.codex/hooks.json#L1) 的同步 Stop command Hook 继续调用同一[构建检查器](../../scripts/codex-build-stop.mjs#L1)作兜底。两入口共用同锁、同摘要及输入/产物指纹，按检出根目录串行执行，初次建立成功基线；输入与产物未变时复用成功结果。纯文档或规则修改不影响这些输入时不重建。Stop 是回合结束事件，不能据此认定整个任务完成；closeout 是手动开发收尾，不是 Stop。
-2. 检查器从当前检出根目录运行 `npm run build`，沿用 [package.json](../../package.json#L12) 中的合同检查、类型检查、Vite 构建、uTools runtime 准备与 `validate:utools` 完整链路。不得以单独 prepare、语法检查或旧 dist 的校验代替当前源码构建，也不得删减门禁来取得成功。构建期间输入变化或产物缺失不计成功。
+2. 检查器从当前检出根目录运行 `npm run build`，沿用 [package.json](../../package.json#L12) 中的合同检查、类型检查、Vite 构建、uTools runtime 准备与 `validate:utools` 完整链路。准备阶段以 `public/` 为唯一正式 manifest 和 Runtime Identity 来源，`dist/` 只作内部暂存，完整可发布目录统一写入 `build/`，由用户在 uTools Developer Tools 中选择该目录完成打包。不得以单独 prepare、语法检查或旧 `build/` 的校验代替当前源码构建，也不得删减门禁来取得成功。构建期间输入变化或产物缺失不计成功。
 3. 前置 closeout 回传真实失败后，主控定向修复源码或入口接入原因，再调用同一 `--closeout` 入口重验，无需用户额外批准。保留失败记录，相同失败输入不重复构建。自然 Stop 仍以 block/reason 交回失败；Hook 已续接的回合不再无限 block，同会话最多两次自动续接。closeout 不是 Stop，不消耗此额度；两入口的失败都须明确报告。缓存只保存摘要、退出结果对应的状态和成功产物身份，不保存原始构建输出、聊天或凭据。缺失结果、锁占用、入口异常或未知不计构建通过，也不为此启动模型测试。
 4. 成功时回传 `core / host / renderer / builtAt`；主控核对当前输入及产物后才接受构建交付。最终核验仍调用同一 `--closeout` CLI，输入和产物未变应返回 `reused`，不另跑 build。此项授权不扩大到自动行为测试、全量测试套件、真实宿主操作或发布；构建成功不能替代真实任务执行与宿主验收。Hook 新定义仍须经 Codex 原生 Hook 审阅与信任，配置存在不等于事件已运行；closeout 成功也不证明自然 Stop 已触发。
 5. 本项目检查继续在 `.codex/build-hook/receipts/` 写独立回执，最多保留最近100份；记录开始与结束时间、匿名会话摘要、入口来源及 `running / rebuilt / reused / failed / locked` 状态，附构建是否尝试、退出码及成功产物身份。来源新增 `closeout`（`--closeout` / 手动开发收尾）；Stop command 来源保持 `hook`，手动直接调用 `handleStop` 默认仍为 `manual`。不得把 closeout 或 manual 冒称 Hook；入口来源不单独证明宿主确实发出了 Stop。中途退出保留 `running`，不能当作成功。回执不保存原始事件、聊天、命令或构建输出，写入失败须报告该入口检查未完成；范围外的事件不建回执。

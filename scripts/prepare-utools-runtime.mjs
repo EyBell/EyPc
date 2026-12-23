@@ -12,8 +12,13 @@ import {
 
 const root = resolve(import.meta.dirname, '..')
 const pluginSource = resolve(root, 'public/plugin.json')
+// Keep the ignored root runtime entries consistent for local development.
+// The release handoff uses only build/plugin.json.
+const rootPlugin = resolve(root, 'plugin.json')
+const rootRuntimeIdentity = resolve(root, 'runtime-identity.cjs')
 const publicPackageJson = resolve(root, 'public/package.json')
 const distDir = resolve(root, 'dist')
+const buildDir = resolve(root, 'build')
 const distPlugin = resolve(distDir, 'plugin.json')
 const distPackageJson = resolve(distDir, 'package.json')
 const commonJsPackageScope = `${JSON.stringify({ type: 'commonjs' }, null, 2)}\n`
@@ -21,9 +26,6 @@ const developmentMode = process.argv.includes('--development')
 // The shipped uTools package version is owned by plugin.json. The repository
 // package.json version describes the build workspace and may differ.
 const packageVersion = readUtoolsPackageVersion(root)
-const runtimeIdentity = buildUtoolsRuntimeIdentity(root)
-const artifactIdentity = withArtifactMetadata(runtimeIdentity, { packageVersion })
-const runtimeIdentitySource = runtimeIdentityCommonJs(artifactIdentity)
 const developmentFloatEntry = `<!doctype html>
 <html lang="zh-CN">
   <head><meta charset="UTF-8" /><title>EyPc Codex Float Development</title></head>
@@ -86,7 +88,14 @@ function copyRuntimeDependencies(pluginDir) {
 
 writeFileSync(publicPackageJson, commonJsPackageScope)
 syncUtoolsPreloads(root, 'public')
+// The Host fingerprint uses public/plugin.json and canonical preload sources.
+// Keep the mirrors used for execution in sync with those same sources.
+const runtimeIdentity = buildUtoolsRuntimeIdentity(root)
+const artifactIdentity = withArtifactMetadata(runtimeIdentity, { packageVersion })
+const runtimeIdentitySource = runtimeIdentityCommonJs(artifactIdentity)
 writeFileSync(resolve(root, 'public/runtime-identity.cjs'), runtimeIdentitySource)
+copyFileSync(pluginSource, rootPlugin)
+writeFileSync(rootRuntimeIdentity, runtimeIdentitySource)
 copyRuntimeDependencies(resolve(root, 'public'))
 
 if (existsSync(distDir)) {
@@ -95,10 +104,17 @@ if (existsSync(distDir)) {
   writeFileSync(distPackageJson, commonJsPackageScope)
   syncUtoolsPreloads(root, 'dist')
   writeFileSync(resolve(distDir, 'runtime-identity.cjs'), runtimeIdentitySource)
+  // Vite copies ignored public/node_modules too. Start the generated staging
+  // tree from the declared runtime dependencies, leaving local packages alone.
+  if (!developmentMode) rmSync(resolve(distDir, 'node_modules'), { recursive: true, force: true })
   copyRuntimeDependencies(distDir)
   if (developmentMode) {
     writeFileSync(resolve(distDir, 'float.html'), developmentFloatEntry)
     writeFileSync(resolve(distDir, 'action.html'), developmentActionEntry)
+  } else {
+    // Serve mutates dist for local redirects. Only production may replace build.
+    rmSync(buildDir, { recursive: true, force: true })
+    cpSync(distDir, buildDir, { recursive: true, dereference: true })
   }
 }
 

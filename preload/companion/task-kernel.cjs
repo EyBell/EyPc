@@ -2645,6 +2645,12 @@ function createCompanionTaskKernel(dependencies = {}) {
     // Incremental counts are safe only for the exact same set of roots.
     // Keep sorting global when any visible task changes (including ties).
     let counts = reuseTasks ? { ...currentPackage.views.counts } : null
+    // Prove only the identity used to publish a revision. Do not treat
+    // the cached diagnostic rows as current until a full collection.
+    let sameOpenIdentity = reuseTasks && eligibleGroups.length === shortcutReadInputs.size
+      && !disposed && diagnosticProjection?.identityInputs === shortcutReadInputs
+      && diagnosticProjection.enabled === enabled && diagnosticProjection.complete === currentPackage.complete
+      && diagnosticProjection.identity === lastOpenIdentity && diagnosticProjection.epoch === providerEpochs.codex
     let targetsChanged = false
     const projectedTasks = eligibleGroups.map(({ root, members }) => {
       const previousInputs = shortcutReadInputs.get(root.key)
@@ -2671,10 +2677,20 @@ function createCompanionTaskKernel(dependencies = {}) {
       const requestSetByChild = inputsSame ? previousInputs.requestSetByChild : new Map()
       const openByChild = inputsSame ? previousInputs.openByChild : new Map()
       if (!inputsSame) {
-        for (const member of members) {
+        if (!previousInputs || priorRoot.provider !== root.provider
+          || previousInputs.members.length !== members.length) sameOpenIdentity = false
+        for (let i = 0; i < members.length; i++) {
+          const member = members[i]
+          const open = taskOpenInteractions(member)
+          if (sameOpenIdentity && root.provider === 'codex') {
+            const prior = previousInputs.members[i]
+            if (prior.key !== member.key || prior.causalKey !== member.causalKey
+              || prior.requestCoverageIncomplete !== member.requestCoverageIncomplete
+              || !sameInteractionRefs(previousInputs.openByChild.get(member.key), open)) sameOpenIdentity = false
+          }
           relationByChild.set(member.key, admittedRelationsByChild.get(member.key) || null)
           requestSetByChild.set(member.key, completeCodexRequestSets.get(member.key) || 0)
-          openByChild.set(member.key, taskOpenInteractions(member))
+          openByChild.set(member.key, open)
         }
       }
       nextShortcutInputs.set(root.key, {
@@ -2764,6 +2780,7 @@ function createCompanionTaskKernel(dependencies = {}) {
       tasks,
       topologyRevision,
       counts,
+      sameOpenIdentity,
       targetsChanged,
       freshness: reuseTasks ? currentPackage.freshness : tasks.some((task) => task.freshness === 'verifying') ? 'verifying' : 'fresh'
     }
@@ -2835,11 +2852,9 @@ function createCompanionTaskKernel(dependencies = {}) {
     }) })
   }
 
-  function publishTaskPackage(next, { evidenceDraft, reusedProjection = false, rescheduleNoop = false,
+  function publishTaskPackage(next, { evidenceDraft, reusedProjection = false, sameOpenIdentity = false, rescheduleNoop = false,
     reorder = false, targetsChanged = false, onChanged } = {}) {
     const previous = currentPackage
-    const diagnosis = collectCodexDiagnostics(next)
-    const openIdentity = diagnosis.identity
     // configureConsumer can move focus without updating lastSemantic. An attach
     // also starts a new lease even if its retained tasks are identical.
     const sameViews = reuseKernelResources && !targetsChanged && activeLease === semanticLease
@@ -2847,10 +2862,16 @@ function createCompanionTaskKernel(dependencies = {}) {
       && (reusedProjection || next.focusedKey === semanticFocus)
       && next.enabled === previous.enabled && sameProviders(next.providers, previous.providers)
       && next.topologyRevision === previous.topologyRevision && next.freshness === previous.freshness
-    const unchanged = (reuseKernelResources ? sameViews : reusedProjection) && openIdentity === lastOpenIdentity
+    const stablePackage = (reuseKernelResources ? sameViews : reusedProjection)
       && next.complete === previous.complete && next.focusedKey === previous.focusedKey
       && PROVIDERS.every(provider => next.providerHealth[provider].status === previous.providerHealth[provider].status
         && next.providerHealth[provider].errorCode === previous.providerHealth[provider].errorCode)
+    // Skip only a proven no-op. Health, focus and lease changes still
+    // collect current private rows before any publication.
+    const diagnosis = stablePackage && sameOpenIdentity ? null : collectCodexDiagnostics(next)
+    if (!diagnosis) diagnosticProjection.identityInputs = shortcutReadInputs
+    const openIdentity = diagnosis ? diagnosis.identity : lastOpenIdentity
+    const unchanged = stablePackage && openIdentity === lastOpenIdentity
     const semantic = unchanged ? lastSemantic : semanticPackage(next)
     if (semantic === lastSemantic && openIdentity === lastOpenIdentity) {
       semanticLease = activeLease
@@ -3804,6 +3825,7 @@ function createCompanionTaskKernel(dependencies = {}) {
     } else lastDraftRevisionByProducer.set(producer, draftRevision)
     if (replayPending) pending?.acknowledge?.()
     const result = publishTaskPackage(next, { evidenceDraft: draft, reorder, reusedProjection,
+      sameOpenIdentity: !reusedProjection && materialized.sameOpenIdentity,
       targetsChanged: !reusedProjection && materialized.targetsChanged })
     if (result === currentPackage) {
       lastReducedEvidence = hostEvidence && !retryMigration && !before.length && !after.length
@@ -4150,14 +4172,14 @@ function createCompanionTaskKernel(dependencies = {}) {
     const byRoot = new Map()
     const identity = reuseKernelResources ? new Map() : []
     const roots = reuseKernelResources ? new Map() : null
-    const candidates = reuseKernelResources ? publicTaskIndex(candidate.tasks) : tasksByKey
+    const candidates = publicTaskIndex(candidate.tasks)
     let sameIdentity = reuseKernelResources
     for (const [key, inputs] of shortcutReadInputs) {
       const { task, members, openByChild } = inputs
       if (task.provider !== 'codex') continue
       const prior = cached && cached.epoch === providerEpochs.codex ? cached.roots.get(key) : null
-      const allowed = reuseKernelResources
-        ? canDispatchContinue(key, candidates.get(key), candidate.complete) : continueDispatchAllowed(key)
+      // The consumer index still points to the previous publication at this point.
+      const allowed = canDispatchContinue(key, candidates.get(key), candidate.complete)
       if (prior?.inputs === inputs && prior.rows.continueDispatchAllowed === allowed) {
         roots.set(key, prior)
         byRoot.set(key, prior.rows)
@@ -4210,10 +4232,10 @@ function createCompanionTaskKernel(dependencies = {}) {
       }
     }
     if (reuseKernelResources) {
-      // Keep one graph only. Published packages retain their own read-only rows
-      // through diagnosticByPackage, never the private inputs or a cache chain.
+      // Keep the last full collection and the current identity inputs only.
+      // Published packages retain rows, never private inputs or a cache chain.
       diagnosticProjection = {
-        inputs: shortcutReadInputs, tasks: candidate.tasks, complete: candidate.complete,
+        inputs: shortcutReadInputs, identityInputs: shortcutReadInputs, tasks: candidate.tasks, complete: candidate.complete,
         enabled, epoch: providerEpochs.codex, roots, byRoot,
         identity: sameIdentity && identity.size === lastOpenIdentity.size ? lastOpenIdentity : identity
       }

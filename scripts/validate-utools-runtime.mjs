@@ -17,6 +17,7 @@ import {
 
 const root = resolve(import.meta.dirname, '..')
 const distDir = resolve(root, 'dist')
+const buildDir = resolve(root, 'build')
 const maxJavaScriptChunkBytes = 500_000
 
 function assert(condition, message) {
@@ -32,6 +33,50 @@ function assertRelativeFile(pluginJson, field) {
   assert(typeof value === 'string' && value.length > 0, `plugin.json ${field} must be a non-empty string`)
   assert(!value.startsWith('/') && !value.includes('..'), `plugin.json ${field} must be a safe relative path`)
   assert(existsSync(resolve(distDir, value)), `plugin.json ${field} target is missing: ${value}`)
+}
+
+function listFiles(directory, prefix = '') {
+  return readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)).flatMap((entry) => {
+    if (['.DS_Store', 'Thumbs.db', 'desktop.ini'].includes(entry.name) || entry.name.startsWith('._')) return []
+    const absolute = resolve(directory, entry.name)
+    const name = prefix ? `${prefix}/${entry.name}` : entry.name
+    if (entry.isDirectory()) return listFiles(absolute, name)
+    assert(entry.isFile(), `publish directory contains unsupported entry: ${name}`)
+    return [name]
+  })
+}
+
+function assertPublishDirectory() {
+  assert(existsSync(buildDir), 'build publish directory is missing')
+  // Compare against the installed runtime dependency closure, since a stale
+  // public/node_modules can contaminate staging and release identically.
+  const expected = new Set()
+  const expectedFiles = new Set()
+  const lookup = createRequire(import.meta.url)
+  function includeDependency(name, base) {
+    if (expected.has(name)) return
+    expected.add(name)
+    const source = pathModule.dirname(lookup.resolve(`${name}/package.json`, { paths: [base] }))
+    for (const file of listFiles(source)) {
+      const relative = `node_modules/${name}/${file}`
+      expectedFiles.add(relative)
+      assert(readFileSync(resolve(distDir, relative)).equals(readFileSync(resolve(source, file))),
+        `unexpected runtime dependency content: ${relative}`)
+    }
+    const manifest = JSON.parse(readFileSync(resolve(source, 'package.json'), 'utf8'))
+    for (const dep of Object.keys(manifest.dependencies || {})) includeDependency(dep, source)
+  }
+  includeDependency('koffi', root)
+  const stagingFiles = listFiles(distDir)
+  assert(stagingFiles.every(file => !file.startsWith('node_modules/') || expectedFiles.has(file)),
+    'unexpected staged runtime dependencies')
+  const publishFiles = listFiles(buildDir)
+  assert(JSON.stringify(publishFiles) === JSON.stringify(stagingFiles), 'build publish directory inventory must match dist staging directory')
+  for (const file of stagingFiles) {
+    const staging = readFileSync(resolve(distDir, file))
+    const publish = readFileSync(resolve(buildDir, file))
+    assert(publish.equals(staging), `build/${file} must match dist/${file}`)
+  }
 }
 
 for (const file of ['index.html', 'float.html', 'action.html', 'plugin.json', 'package.json', 'preload.js', 'float-preload.js', 'action-preload.js', 'runtime-identity.cjs', 'logo.svg']) {
@@ -323,6 +368,9 @@ const floatHtml = readFileSync(resolve(distDir, 'float.html'), 'utf8')
 assert(!/\b(?:src|href)="\/assets\//.test(floatHtml), 'dist float.html must use relative asset paths for uTools packages')
 const actionHtml = readFileSync(resolve(distDir, 'action.html'), 'utf8')
 assert(!/\b(?:src|href)="\/assets\//.test(actionHtml), 'dist action.html must use relative asset paths for uTools packages')
+for (const page of [indexHtml, floatHtml, actionHtml]) {
+  assert(!page.includes('127.0.0.1:8092'), 'production entry points must not target the development server')
+}
 const rendererJavaScript = readdirSync(resolve(distDir, 'assets'))
   .filter((file) => file.endsWith('.js'))
   .map((file) => readFileSync(resolve(distDir, 'assets', file), 'utf8'))
@@ -342,6 +390,15 @@ const distPackageJson = readJson('package.json')
 assert(distPackageJson.type === 'commonjs', 'dist package.json type must be commonjs')
 assert(typeof pluginJson.version === 'string' && pluginJson.version.length > 0, 'plugin.json version must be a non-empty string')
 assert(actualRuntimeIdentity.packageVersion === pluginJson.version, 'runtime identity packageVersion must match plugin.json version')
+// The root entries are ignored Developer Tools runtime outputs. When present,
+// they must be byte-identical to the canonical dist entries so a root-based
+// uTools build cannot combine an old manifest with a current dist.
+for (const [relativePath, label] of [['plugin.json', 'root plugin.json'], ['runtime-identity.cjs', 'root runtime identity']]) {
+  const rootPath = resolve(root, relativePath)
+  if (existsSync(rootPath)) {
+    assert(readFileSync(rootPath).equals(readFileSync(resolve(distDir, relativePath))), `${label} must match dist/${relativePath}`)
+  }
+}
 assertRelativeFile(pluginJson, 'main')
 assertRelativeFile(pluginJson, 'logo')
 assertRelativeFile(pluginJson, 'preload')
@@ -634,5 +691,7 @@ for (const assetRoot of [resolve(root, 'preload'), distDir]) {
   console.log(`Companion lifecycle preservation passed: ${lifecycleChecks} checkpoints · ${assetRoot === distDir ? 'packaged' : 'source'}`)
   console.log(`Companion native unread preservation passed: ${checkCompanionNativeUnread(assetRoot)} checkpoints · ${assetRoot === distDir ? 'packaged' : 'source'}`)
 }
+
+assertPublishDirectory()
 
 console.log(`EyPc uTools validation passed · core ${actualRuntimeIdentity.coreVersionLabel} (${actualRuntimeIdentity.coreVersion}) · package ${actualRuntimeIdentity.packageVersion} · builtAt ${actualRuntimeIdentity.builtAtLocal} (${actualRuntimeIdentity.builtAt}) · ${actualRuntimeIdentity.hostAssetId} · ${actualRuntimeIdentity.rendererAssetId}`)

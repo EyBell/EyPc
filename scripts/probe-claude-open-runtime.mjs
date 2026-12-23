@@ -7,8 +7,8 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 
 const root = resolve(import.meta.dirname, '..')
-const codeModulePath = resolve(root, 'dist', 'claude', 'code-sessions.cjs')
-const openModulePath = resolve(root, 'dist', 'claude', 'open.cjs')
+const codeModulePath = resolve(root, 'build', 'claude', 'code-sessions.cjs')
+const openModulePath = resolve(root, 'build', 'claude', 'open.cjs')
 
 function finish(result, exitCode = 0) {
   process.stdout.write(`${JSON.stringify(result)}\n`)

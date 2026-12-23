@@ -317,6 +317,7 @@
     {"id":"runner-selection","occurred_at":"2026-11-20T12:46:09.643Z","recorded_at":"2026-11-24T10:02:00+08:00","summary":"用户选择 F 批次，四项未列页脚。","source_ref":"2026/11/261120-Runner页脚.md#L8","documents":["runner"],"supersedes":[]},
     {"id":"active-astra","occurred_at":"2026-11-22T03:28:16.297Z","recorded_at":"2026-11-24T10:02:00+08:00","summary":"用户要求粗案先由 Astra 统一核验，随后批准实施。","source_ref":"2026/11/261119-活跃长卷.md#L9","documents":["active"],"supersedes":[]},
     {"id":"runner-pause","occurred_at":"2026-11-23T07:14:01.964Z","recorded_at":"2026-11-24T10:02:00+08:00","summary":"窗后复核，用户继续暂停快捷键测试。","source_ref":"2026/11/261120-Runner页脚.md#L9","documents":["runner"],"supersedes":[]},
-    {"id":"pilot-record","occurred_at":null,"recorded_at":"2026-11-24T10:02:00+08:00","summary":"代次 2 同轮落盘并交 Root，恢复及双宿主原生定位待回。","source_ref":"index.md#本轮登记","documents":["index"],"supersedes":[]}
+    {"id":"pilot-record","occurred_at":null,"recorded_at":"2026-11-24T10:02:00+08:00","summary":"代次 2 同轮落盘并交 Root，恢复及双宿主原生定位待回。","source_ref":"index.md#本轮登记","documents":["index"],"supersedes":[]},
+    {"id":"eypc-release-261223","occurred_at":null,"recorded_at":"2026-12-23T09:14:39+08:00","summary":"用户确定发布前主控自动合入本批已核分支。已落项目要求，临时仓库验证通过，尚无真实发布回执。","source_ref":"index.md#eypc-release-261223","documents":["index"],"supersedes":[]}
   ]
 }

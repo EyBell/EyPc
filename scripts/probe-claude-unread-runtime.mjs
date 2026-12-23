@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 
 const root = resolve(import.meta.dirname, '..')
-const unreadModule = resolve(root, 'dist', 'claude', 'unread.cjs')
+const unreadModule = resolve(root, 'build', 'claude', 'unread.cjs')
 const utoolsExecutable = process.env.EYPC_UTOOLS_EXECUTABLE || '/Applications/uTools.app/Contents/MacOS/uTools'
 const attempts = 30
 

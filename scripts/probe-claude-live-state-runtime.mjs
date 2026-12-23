@@ -7,7 +7,7 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 
 const root = resolve(import.meta.dirname, '..')
-const moduleRoot = resolve(root, 'dist', 'claude')
+const moduleRoot = resolve(root, 'build', 'claude')
 const requiredModules = ['app-state.cjs', 'code-sessions.cjs', 'events.cjs', 'environment.cjs', 'scripts.cjs']
 
 function finish(result, exitCode = 0) {

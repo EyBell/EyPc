@@ -17783,6 +17783,7 @@ if (process.type === 'renderer' && globalThis.utools && companionTaskKernel) {
       artifact: runtimeIdentityArtifact,
       sessionId: runtimeDiagnostics.snapshot().sessionId,
       taskRef: companionDiagnosticTaskRef,
+      openCodexTarget: (target, request) => openCompanionCodexTarget(target, request),
       codexHome: () => codexNativeStatePaths().codexHome,
       onCodexCompletion: ({ threadId, turnId }, receivedAt) => {
         if (!queueCodexTargetedInventoryRead(threadId, undefined, receivedAt)) return false

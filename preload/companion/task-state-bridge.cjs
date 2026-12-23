@@ -13,6 +13,9 @@ const SCHEMA = 'eypc-task-state-v1'
 const HOST = '127.0.0.1'
 const SNAPSHOT_PATH = '/v1/task-state'
 const WATCH_PATH = `${SNAPSHOT_PATH}/watch`
+const SOURCE_SNAPSHOT_PATH = '/v1/task-source/snapshot'
+const SOURCE_OPEN_PATH = '/v1/task-source/open'
+const SOURCE_STATUS_PATH = '/v1/task-source/open-status'
 const DESCRIPTOR = 'host.json'
 const REF = /^h:[a-f0-9]{16}$/
 const HEARTBEAT_MS = 1_000
@@ -56,6 +59,12 @@ const MAX_INVENTORY_SEGMENTS = 8
 const MAX_SAMPLE_MEMBERS = 32
 const MAX_DURATION_MS = 3_600_000
 const MAX_CAPTURED_REVISIONS = 256
+const SOURCE_PAGE_SIZE = 256
+const SOURCE_MAX_TASKS = 10_000
+const SOURCE_MAX_OPERATIONS = 4_096
+const SOURCE_SNAPSHOT_TTL_MS = 5_000
+const OPERATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const SOURCE_INPUT_FIELDS = ['operationId', 'taskRef', 'packageRevision', 'topologyRevision', 'semanticRevision']
 const safeWhole = (value, max = 1_000_000) => Number.isSafeInteger(value) && value >= 0 && value <= max ? value : null
 const inventorySegmentKey = (sample) => `${Object.hasOwn(sample, 'sourceGeneration') ? sample.sourceGeneration : 'legacy'}:${sample.segment}:${sample.segmentIndex}`
 
@@ -447,7 +456,7 @@ function acceptInventory(event, observedAt) {
 }
 
 function startCompanionTaskStateBridge({
-  kernel, artifact, sessionId, taskRef, codexHome, onCodexCompletion,
+  kernel, artifact, sessionId, taskRef, codexHome, onCodexCompletion, openCodexTarget,
   directory = taskStateDirectory(), report = () => {}
 }) {
   const startedAt = Date.now()
@@ -461,6 +470,8 @@ function startCompanionTaskStateBridge({
   const firstFrames = new Map()
   const windowGenerations = { main: 0, float: 0 }
   const capturedByRevision = new Map()
+  const sourceSnapshots = new Map()
+  const sourceOperations = new Map()
   const inventorySegments = []
   let sequence = 0
   let firstComplete = null
@@ -524,6 +535,172 @@ function startCompanionTaskStateBridge({
     }
   }
 
+  function sourceTaskRef(task) {
+    if (typeof taskRef !== 'function' || !task || typeof task.key !== 'string') return ''
+    const value = taskRef(task.provider, task.key)
+    return REF.test(value) ? value : ''
+  }
+
+  function sourceSnapshotFor(workerGeneration) {
+    const packageValue = kernel.getLatest()
+    const providerStatus = packageValue?.providerHealth?.codex?.status
+    const sourceStatus = providerStatus === 'ready' || providerStatus === 'degraded'
+      ? providerStatus : 'unavailable'
+    const complete = sourceStatus === 'ready' && packageValue?.complete === true
+    const roots = sourceStatus === 'unavailable' ? [] : (Array.isArray(packageValue?.tasks) ? packageValue.tasks : [])
+      .filter(task => task?.provider === 'codex' && task.hidden !== true && task.role !== 'child')
+    if (roots.length > SOURCE_MAX_TASKS) return null
+    const tasks = roots.map(task => ({
+      taskRef: sourceTaskRef(task),
+      phase: phase(task.phase) || 'unknown',
+      unread: task.unreadKnown ? task.unread === true : null,
+      semanticRevision: revision(task.semanticRevision),
+      canOpen: complete && task.capabilities?.open === true
+    }))
+    if (tasks.some(task => !task.taskRef) || new Set(tasks.map(task => task.taskRef)).size !== tasks.length) return null
+    return {
+      workerGeneration,
+      packageRevision: revision(packageValue?.packageRevision),
+      topologyRevision: revision(packageValue?.topologyRevision),
+      sourceStatus,
+      complete,
+      tasks,
+      capturedAt: performance.now()
+    }
+  }
+
+  function sourcePage(input) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)
+      || typeof input.workerGeneration !== 'string' || !OPERATION_ID.test(input.workerGeneration)) return null
+    const request = input.request
+    const first = request && typeof request === 'object' && !Array.isArray(request)
+      && Object.keys(request).length === 0
+    let captured
+    let offset = 0
+    if (first) {
+      const now = performance.now()
+      for (const [key, snapshot] of sourceSnapshots) {
+        if (now - snapshot.capturedAt >= SOURCE_SNAPSHOT_TTL_MS) sourceSnapshots.delete(key)
+      }
+      sourceSnapshots.delete(input.workerGeneration)
+      captured = sourceSnapshotFor(input.workerGeneration)
+      if (!captured) return null
+      sourceSnapshots.set(input.workerGeneration, captured)
+      while (sourceSnapshots.size > 64) sourceSnapshots.delete(sourceSnapshots.keys().next().value)
+    } else if (request && typeof request === 'object' && !Array.isArray(request)
+      && Object.keys(request).length === 4
+      && request.workerGeneration === input.workerGeneration
+      && Number.isSafeInteger(request.packageRevision) && request.packageRevision >= 0
+      && Number.isSafeInteger(request.topologyRevision) && request.topologyRevision >= 0
+      && Number.isSafeInteger(request.offset) && request.offset >= 0 && request.offset % SOURCE_PAGE_SIZE === 0) {
+      captured = sourceSnapshots.get(input.workerGeneration)
+      if (!captured || performance.now() - captured.capturedAt >= SOURCE_SNAPSHOT_TTL_MS
+        || captured.packageRevision !== request.packageRevision
+        || captured.topologyRevision !== request.topologyRevision) return null
+      offset = request.offset
+    } else return null
+    if (offset > captured.tasks.length) return null
+    const page = captured.tasks.slice(offset, offset + SOURCE_PAGE_SIZE)
+    return {
+      workerGeneration: captured.workerGeneration,
+      bridgeGeneration: hostGeneration,
+      packageRevision: captured.packageRevision,
+      topologyRevision: captured.topologyRevision,
+      sourceStatus: captured.sourceStatus,
+      // Completeness belongs to the frozen source. A short page ends pagination.
+      complete: captured.complete,
+      tasks: page
+    }
+  }
+
+  function sourceTargetFields(input) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)
+      || Object.keys(input).length !== SOURCE_INPUT_FIELDS.length
+      || SOURCE_INPUT_FIELDS.some(field => !Object.hasOwn(input, field))
+      || typeof input.operationId !== 'string' || !OPERATION_ID.test(input.operationId)
+      || typeof input.taskRef !== 'string' || !REF.test(input.taskRef)
+      || ![input.packageRevision, input.topologyRevision, input.semanticRevision]
+        .every(value => Number.isSafeInteger(value) && value >= 0)) return null
+    return input
+  }
+
+  function sourceTaskForTarget(input, packageValue) {
+    const providerStatus = packageValue?.providerHealth?.codex?.status
+    if (providerStatus !== 'ready' || packageValue?.complete !== true
+      || revision(packageValue.packageRevision) !== input.packageRevision
+      || revision(packageValue.topologyRevision) !== input.topologyRevision) return null
+    return (Array.isArray(packageValue.tasks) ? packageValue.tasks : []).find(task => (
+      task?.provider === 'codex' && task.hidden !== true && task.role !== 'child'
+      && sourceTaskRef(task) === input.taskRef
+      && revision(task.semanticRevision) === input.semanticRevision
+      && task.capabilities?.open === true
+    )) || null
+  }
+
+  function sourceReceipt(entry) {
+    return { outcome: entry?.outcome || 'unknown' }
+  }
+
+  async function sourceOpen(input) {
+    const target = sourceTargetFields(input)
+    if (!target) return { outcome: 'rejected' }
+    const previous = sourceOperations.get(target.operationId)
+    if (previous) {
+      if (previous.taskRef !== target.taskRef || previous.packageRevision !== target.packageRevision
+        || previous.topologyRevision !== target.topologyRevision || previous.semanticRevision !== target.semanticRevision) {
+        return { outcome: 'rejected' }
+      }
+      return { outcome: previous.outcome === 'visible' ? 'dispatched' : previous.outcome }
+    }
+    const snapshot = kernel.getLatest()
+    const task = sourceTaskForTarget(target, snapshot)
+    if (!task || typeof openCodexTarget !== 'function') return { outcome: 'rejected' }
+    // Never evict a current operation and accidentally dispatch it twice.
+    if (sourceOperations.size >= SOURCE_MAX_OPERATIONS) {
+      for (const [id, prior] of sourceOperations) {
+        if (prior.packageRevision !== target.packageRevision) sourceOperations.delete(id)
+      }
+      if (sourceOperations.size >= SOURCE_MAX_OPERATIONS) return { outcome: 'rejected' }
+    }
+    const entry = { ...target, outcome: 'unknown' }
+    sourceOperations.set(target.operationId, entry)
+    try {
+      const result = await openCodexTarget({ key: task.key }, {
+        operationId: target.operationId,
+        source: 'ezagent-platform-source',
+        isCurrent: () => {
+          if (closed) return false
+          const latest = kernel.getLatest()
+          return latest === snapshot || sourceTaskForTarget(target, latest)?.key === task.key
+        }
+      })
+      if (entry.outcome === 'unknown') {
+        entry.outcome = ['opened', 'dispatched'].includes(result?.outcome)
+          ? 'dispatched' : ['unavailable', 'indeterminate'].includes(result?.outcome) ? 'unknown' : 'rejected'
+      }
+    } catch {
+      // Preserve a matching observation received while the open was pending.
+    }
+    return { outcome: entry.outcome === 'visible' ? 'dispatched' : entry.outcome }
+  }
+
+  function sourceStatus(input) {
+    const target = sourceTargetFields(input)
+    if (!target) return { outcome: 'rejected' }
+    const entry = sourceOperations.get(target.operationId)
+    if (!entry || SOURCE_INPUT_FIELDS.some(field => entry[field] !== target[field])) return { outcome: 'rejected' }
+    return sourceReceipt(entry)
+  }
+
+  function updateSourceOperation(event, ref) {
+    const operationId = typeof event?.operationId === 'string' ? event.operationId : ''
+    const entry = sourceOperations.get(operationId)
+    if (!entry || event.provider !== 'codex' || ref !== entry.taskRef || entry.outcome === 'rejected') return
+    if (event.event === 'codex-open-target-visible' && event.outcome === 'observed') entry.outcome = 'visible'
+    if (event.event === 'codex-open-target-visible' && event.outcome === 'wrong-target') entry.outcome = 'rejected'
+    // Native read confirmation is not proof that this target was visible.
+  }
+
   const encode = (event, cursor) => `${JSON.stringify({ schema: SCHEMA, hostGeneration, sequence: cursor, ...event })}\n`
 
   function send(response, data) {
@@ -563,6 +740,7 @@ function startCompanionTaskStateBridge({
 
   function recordReceipt(event, ref) {
     if (closed || !event || typeof event !== 'object') return
+    if (sourceOperations.size && event.operationId) updateSourceOperation(event, ref)
     if (event.event === 'shortcut-local-read' && event.provider === 'orca') {
       if (!watchers.size || !REF.test(ref) || !['applied', 'stale', 'unconfirmed'].includes(event.outcome)) return
       const details = event.details || {}
@@ -686,7 +864,8 @@ function startCompanionTaskStateBridge({
   const server = http.createServer({ maxHeaderSize: 4096, headersTimeout: 3000, requestTimeout: 3000 }, (request, response) => {
     const completion = receiveCompletion && request.method === 'POST' && request.url === CODEX_COMPLETION_NOTIFY_PATH
     const state = request.method === 'GET' && [SNAPSHOT_PATH, WATCH_PATH].includes(request.url)
-    if (closed || !completion && !state) {
+    const source = request.method === 'POST' && [SOURCE_SNAPSHOT_PATH, SOURCE_OPEN_PATH, SOURCE_STATUS_PATH].includes(request.url)
+    if (closed || !completion && !state && !source) {
       response.writeHead(404, { Connection: 'close' }).end()
       return
     }
@@ -697,6 +876,28 @@ function startCompanionTaskStateBridge({
     }
     if (completion) {
       void receiveCompletion(request, response)
+      return
+    }
+    if (source) {
+      const chunks = []
+      let size = 0
+      request.on('data', chunk => {
+        size += chunk.length
+        if (size > 16 * 1024) request.destroy()
+        else chunks.push(chunk)
+      })
+      request.on('end', () => {
+        let input
+        try { input = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { input = null }
+        void Promise.resolve().then(() => request.url === SOURCE_SNAPSHOT_PATH ? sourcePage(input)
+          : request.url === SOURCE_OPEN_PATH ? sourceOpen(input) : sourceStatus(input))
+          .then(result => {
+            if (!result) return response.writeHead(409, { Connection: 'close' }).end()
+            response.writeHead(200, { 'Cache-Control': 'no-store', 'Content-Type': 'application/json', Connection: 'close' })
+            response.end(JSON.stringify(result))
+          })
+          .catch(() => response.writeHead(503, { Connection: 'close' }).end())
+      })
       return
     }
     const watch = request.url === WATCH_PATH
@@ -748,6 +949,8 @@ function startCompanionTaskStateBridge({
     clearInterval(heartbeat)
     server.close()
     for (const socket of sockets) socket.destroy()
+    sourceSnapshots.clear()
+    sourceOperations.clear()
   }
 
   function unavailable(error) {
@@ -788,4 +991,7 @@ function startCompanionTaskStateBridge({
   return { close, acknowledgeHost, recordReceipt, isWatching: () => !closed && watchers.size > 0 }
 }
 
-module.exports = { SCHEMA, HOST, SNAPSHOT_PATH, WATCH_PATH, readTaskStateEndpoint, startCompanionTaskStateBridge }
+module.exports = {
+  SCHEMA, HOST, SNAPSHOT_PATH, WATCH_PATH, SOURCE_SNAPSHOT_PATH, SOURCE_OPEN_PATH, SOURCE_STATUS_PATH,
+  readTaskStateEndpoint, startCompanionTaskStateBridge
+}

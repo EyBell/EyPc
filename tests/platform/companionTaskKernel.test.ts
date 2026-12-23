@@ -6960,6 +6960,59 @@ describe('host no-op publication', () => {
     } finally { kernel.close() }
   })
 
+  it('reads continue permission from the incoming snapshot even when kernel reuse is disabled', () => {
+    vi.stubEnv('EYPC_RESOURCE_KERNEL', '0')
+    const kernel = createCompanionTaskKernel({ initialConfiguration: { enabled: true, providers } })
+    try {
+      const stopped = task({ phase: 'stopped', capabilities: { open: true, continueTask: true } })
+      const first = publishInitialHostSnapshot(kernel, [stopped])
+      const diagnostic = (pkg: any) => kernel.getCodexDiagnosticMembers(pkg).get(stopped.key)
+      expect(first.tasks[0].capabilities.continueTask).toBe(true)
+      expect(diagnostic(first).continueDispatchAllowed).toBe(true)
+      const running = kernel.publishEvidence(delta(task({ phase: 'running' }), 2, 2))
+      expect(running.tasks[0].phase).toBe('running')
+      expect(diagnostic(running).continueDispatchAllowed).toBe(false)
+      expect(diagnostic(first).continueDispatchAllowed).toBe(true)
+    } finally {
+      kernel.close()
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('keeps continuation diagnostics bound to the published revision across no-ops and input changes', () => {
+    vi.stubEnv('EYPC_RESOURCE_KERNEL', '1')
+    const kernel = createCompanionTaskKernel({ initialConfiguration: { enabled: true, providers } })
+    try {
+      const stopped = task({ phase: 'stopped', capabilities: { open: true, continueTask: true } })
+      const rows = (pkg: any) => kernel.getCodexDiagnosticMembers(pkg).get(stopped.key)
+      const first = publishInitialHostSnapshot(kernel, [stopped])
+      expect(first.tasks[0].capabilities.continueTask).toBe(true)
+      expect(rows(first).continueDispatchAllowed).toBe(true)
+      for (const generation of [2, 3]) {
+        const advanced = kernel.publishEvidence(delta(stopped, generation, generation))
+        expect(advanced.packageRevision).toBe(first.packageRevision)
+        expect(advanced.sourceLaneGenerations.codex.activity).toBe(generation)
+        expect(rows(advanced)).toBe(rows(first))
+      }
+      const send = (revision: number, state: string) => kernel.publishEvidence(draft([], revision, {
+        providers, interactions: [interaction({ state, sequence: 100 + revision, turnEpoch: 100 })]
+      }))
+      const waiting = send(4, 'opened')
+      expect(waiting.tasks[0].phase).toBe('waiting-input')
+      expect(rows(waiting).continueDispatchAllowed).toBe(false)
+      expect(rows(waiting)[0].openRequestRefs).toEqual([interaction().interactionRef])
+      const restored = send(5, 'resolved')
+      expect(restored.tasks[0].phase).toBe('stopped')
+      expect(rows(restored).continueDispatchAllowed).toBe(true)
+      expect(rows(restored)[0].openRequestRefs).toEqual([])
+      expect(rows(first).continueDispatchAllowed).toBe(true)
+      expect(rows(waiting).continueDispatchAllowed).toBe(false)
+    } finally {
+      kernel.close()
+      vi.unstubAllEnvs()
+    }
+  })
+
   it('publishes the first turn identity and handles request-only deltas on a cached member', () => {
     const kernel = createCompanionTaskKernel({ initialConfiguration: { enabled: true, providers },
       diagnosticTaskRef: (_provider: string, key: string) => key })

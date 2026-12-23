@@ -9,7 +9,7 @@ import * as https from 'node:https'
 import * as path from 'node:path'
 
 const root = resolve(import.meta.dirname, '..')
-const quotaModulePath = resolve(root, 'dist', 'claude', 'quota.cjs')
+const quotaModulePath = resolve(root, 'build', 'claude', 'quota.cjs')
 
 function finish(result, exitCode = 0) {
   process.stdout.write(`${JSON.stringify(result)}\n`)

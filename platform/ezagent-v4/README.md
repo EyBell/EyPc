@@ -1,9 +1,9 @@
 # EyPc 在 EzAgentPlatform v4 上的适配
 
-Worker 复用 EyPc 的 V7 Kernel，通过 `eypc.companion.snapshot` 向桌面 UI 提供当前 Worker 代次、任务包号、拓扑版本和有界匿名根任务。来源缺失时返回 `unavailable`，快照标为不完整。当前登记仍只有这一单页动作。已验证本机临时签名与正常 Core 调用。Shell 的 Main／Float 和隔离偏好冷启已用签名合成任务验收。真实 Codex 同实例来源、精确打开与旧宿主偏好交接待验。
+Worker 复用 EyPc 的 V7 Kernel，通过 `eypc.companion.snapshot` 向桌面 UI 提供当前 Worker 代次、任务包号、拓扑版本和有界匿名根任务。来源缺失时返回 `unavailable`，快照标为不完整。分页快照和精确打开见下文。已验证本机临时签名与正常 Core 调用。Shell 的 Main／Float 和隔离偏好冷启已用签名合成任务验收。真实 Codex 同实例来源、精确打开与旧宿主偏好交接待验。
 
 ```sh
-node --test platform/ezagent-v4/companion.test.cjs platform/ezagent-v4/worker.test.cjs
+node --test platform/ezagent-v4/*.test.cjs
 node platform/ezagent-v4/stage.mjs ABSOLUTE_NEW_PACKAGE_DIRECTORY [--platform macos|windows|linux-wayland]
 ```
 
@@ -28,6 +28,10 @@ node platform/ezagent-v4/float-presentation.cjs TWO_FIELD_JSON
 ## 分页快照
 
 `eypc.companion.snapshot` 仍只接受 `{}`，最多返回 256 条，超过则 `complete` 为 false。新增 UI-only 低风险动作 `eypc.companion.snapshot.page`，输出仍是 `ez.eypc.snapshot-output.v4`。输入 `ez.eypc.snapshot-page-input.v4` 只能是 `{}` 或精确的 `{workerGeneration,packageRevision,topologyRevision,offset}`。Shell 按 256 递增 offset；短页结束，恰好整页再取一次空尾页。各页的代次、包号、拓扑、来源状态和 `complete` 与首页一致。这里的 `complete` 只表示源已证实完整，不表示本页收齐。Worker 只冻结一份已匿名快照，最多 10000 条根；冻结区间按单调时钟计 5 秒，不混入新包。身份不符、过期或偏移错误会拒绝。超过 10000 条直接失败，不截断后假装完整。来源不可用时 `sourceStatus` 为 `unavailable`，`canOpen` 仍为 false。
+
+## 独立任务源
+
+`source-registration.json` 与 `source-worker.cjs` 供平台插件内部使用，单独维护，不放入 uTools 的 `build/`。通过已认证的本地任务桥提供 `eypc.source.snapshot`、`eypc.source.open` 与 `eypc.source.open.status`。宿主切换后重新读取快照。分页保留整份来源的完整性，仅同一代次和修订的目标能打开。查询沿用原操作号，只有同目标的可见回执可以确认打开。边界与隔离测试见 [L-主线核验](../../docs/worktree-control/261223-main-delivery.md)。
 
 ## 来源交接与关闭
 

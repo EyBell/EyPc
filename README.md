@@ -26,7 +26,9 @@ npm run serve
 
 ## Runtime
 
-Use [public/plugin.json](public/plugin.json#L1) in uTools Developer Tools during development. The build emits runtime files under `dist/`.
+最终交付前由主控按 [L-发布前自动归并](vibe/rules/documentation.md#release-integration) 核清本批来源，在主目录交付 `build/`。单独运行 Build 不改动分支。Serve 保留上次正式构建的 `build/` 目录。
+
+Use [public/plugin.json](public/plugin.json#L1) in uTools Developer Tools during development. `npm run build` emits the complete publishable plugin directory under `build/`. The internal Vite staging directory remains `dist/`.
 
 ## Loaded core version
 

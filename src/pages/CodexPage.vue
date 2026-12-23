@@ -447,7 +447,7 @@ const runtimeBuildPresentation = computed(() => {
     builtAt: identity?.builtAt || '',
     builtAtLocal,
     summary: `${packageVersion ? `v${packageVersion} · ` : ''}${loaded ? '宿主已加载此构建' : '运行身份不一致，需要重载'}`,
-    detail: '时间直接来自当前宿主产物的 runtime-identity.cjs。每次打包前执行 npm run build，并以 dist/runtime-identity.cjs 的 builtAt、builtAtLocal 与 Host/Renderer 指纹作为最新产物凭据。'
+    detail: '时间直接来自当前宿主产物的 runtime-identity.cjs。每次打包前执行 npm run build，并以 build/runtime-identity.cjs 的 builtAt、builtAtLocal 与 Host/Renderer 指纹作为最新产物凭据。'
   }
 })
 

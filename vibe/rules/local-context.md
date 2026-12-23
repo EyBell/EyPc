@@ -31,7 +31,7 @@ Hard constraints:
 
 Orientation (not restated elsewhere):
 - Verification commands are impact-selected candidates, not a fixed ladder. Build a provisional `VerificationImpactTrace` before verification commands enter an Agent-authored or Agent-expanded plan; use only the affected semantic/build boundary. The user's 2026-11-16 F1 choice authorizes the [pre-reply closeout CLI](documentation.md#build-and-core-version-sync-required): run `node scripts/codex-build-stop.mjs --closeout` after code/rules are complete, wait for its full build chain including existing typecheck and artifact checks, verify current input/artifact identity, then sync truth before replying. Natural Stop remains a fallback through the same checker. Do not separately run build or equivalent prepare. This authorization adds no automated behavior tests; other repository-wide suites need a matching escalation trigger, not approval or implementation of an Agent-authored plan.
-- Generated — regenerate, never hand-edit: `dist/`, `output/`, and generated outputs declared by [package scripts](<../../package.json#L1>).
+- Generated — regenerate, never hand-edit: `dist/`, `build/`, `output/`, and generated outputs declared by [package scripts](<../../package.json#L1>).
 - Deliberately absent: no `vibe/requirements/`, no `vibe/evals/`; [vibe/ai-db/](<../ai-db/README.md#L1>) is a pointer only. Do not create these on assumption.
 
 ## Cursor Cloud specific instructions
@@ -72,11 +72,12 @@ Repository-owned entry for Claude Code. **Mirror of [AGENTS.md](<../../AGENTS.md
 
 ## Project Rules
 
+- EyPc 最终交付前，主控按 [L-发布前自动归并](documentation.md#release-integration) 执行本次已核分支到本地 `main` 的合入。下条日常同步限制仍适用于向子树批量合并或变基。
 - Git worktree tasks follow the CodeNote [worktree lane layout](<../../../../../czz/CzzProj/CodeNote/AiRef/VibePractice/Skills/global/manage-worktree-task/references/worktree-lane-layout.md#L1>): branch `<lane>/yyMMdd-<functional-core>`, path `EyPc-worktrees/{lane}/{yyMMdd-<functional-core>}/`, same-round branch+worktree bootstrap, mandatory closeout ask (cleanup / park / continue), index-only batch sync unless the current message explicitly authorizes merge/rebase. Historical paths such as `EyPc-worktrees/260824-...` without a `{lane}/` segment remain adoptable; do not bulk-rename live worktrees.
 - EyPc is a uTools plugin, not a standalone Electron app.
 - Use Vue 3 + TypeScript + Vite for the UI and runtime.
 - Reusable uTools host/preload/window/HMR/packaging/Esc/`mainHide`/hotkey contracts and failure usage are owned by the CodeNote [uTools plugin development module](<../../../../../czz/CzzProj/CodeNote/DevelopRef/Multi-System-Use/uTools/README.md#L1>). EyPc does not maintain a second full technical archive; project tasks keep only raw/verify evidence and thin local pointers.
-- EyPc development uses `dist/plugin.json` as the complete plugin directory and `npm run serve` before re-connecting development. Child `createBrowserWindow` pages need their own Vite development proxy; details live in the CodeNote module.
+- EyPc development uses `build/plugin.json` as the complete publish directory after `npm run build`; `npm run serve` remains the development server path. Child `createBrowserWindow` pages need their own Vite development proxy; details live in the CodeNote module.
 - Any uTools host/preload bridge change must statically search for private synchronous IPC, prove the main entry has no synchronous host dependency, and keep [preload/index.js](<../../preload/index.js#L1>) and [public/preload.js](<../../public/preload.js#L1>) behaviorally mirrored. Consensus pointer: [utools-private-sync-ipc-entry-freeze.md](<../knowledge/error-memory/utools-private-sync-ipc-entry-freeze.md#L1>).
 - Keep domain logic pure and testable under `src/domain/`.
 - Put uTools, Node.js, shell, process, and file-system calls behind `src/platform/` or `preload/`.

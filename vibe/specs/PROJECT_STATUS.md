@@ -1,5 +1,19 @@
 # EyPc Project Status Hub
 
+<a id="main-delivery-261223"></a>
+
+- 2026/12/23 09:55:27，北京时间。EyPc V7，插件版本 `1.2.7`，Host `host-52b21d6c5b66b6966040`，Renderer `renderer-b8da367fc85ea5557eb0`，构建时间 `2026-12-23T01:55:27.385Z`。发布目录共 283 个文件，与同次暂存区逐字节一致。 本批只纳入经对照确认的内核优化及任务源修复。打包入口为主目录 `build/plugin.json`，由用户打包。实机同步、按键体验与发布另验。[L-本次主线取舍与验证](../../docs/worktree-control/261223-main-delivery.md)
+
+<a id="release-scope-261223"></a>
+
+- 2026/12/23 09:18:56，北京时间。主目录工作区重建与独立临时构建均为 283 个文件，逐文件对照只差生成时间。本机身份为 `EyPc V7` / `1.2.7` / `host-322d9cf0c68dab1cfbf7` / `renderer-28d380813c349ef4fae6` / `2026-12-23T01:18:56.420Z`。Serve 不再改写 `build/`。正式构建排除本机残留依赖。该次构建时的工作区改动尚未提交，旧目录仅供核验，未在 uTools 打包或安装。
+
+- 2026-12-23 工作树核对。主线 `e3a5a15` 已通过 `ef993fe` 纳入统一变更的业务内容。下列 00:19 的构建来自含未提交修改的本地目录，无法只凭远端提交复现。两份 CPU 实验保留独立评估。已用临时仓库核过 [L-发布前自动归并](../rules/documentation.md#release-integration)，本次未对实际分支执行合入。[L-各树差异与恢复](../../docs/worktree-control/261223-release-review.md)
+
+<a id="action-build-directory-261223"></a>
+
+- 2026-12-23 00:19:36，北京时间。Action Build 已修正为先同步 canonical 预加载镜像，再执行 Vite 构建，并在收尾阶段将完整 uTools 文件集写入工作目录 `build/`。当时目录含 326 个文件，已由上方记录取代，`dist/` 与 `build/` 逐文件一致，Runtime Identity 为 `EyPc V7` / `1.2.7` / `host-322d9cf0c68dab1cfbf7` / `renderer-28d380813c349ef4fae6` / `2026-12-22T16:19:36.673Z`。连续构建保持 Host、Renderer 不变。Action Build 不生成 ASAR，用户从 `build/` 交给 uTools Developer Tools 手动打包。未安装、替换或重载 EyPc。[L-构建入口](../../package.json#L12) · [L-运行时准备](../../scripts/prepare-utools-runtime.mjs#L1) · [L-产物校验](../../scripts/validate-utools-runtime.mjs#L1)
+
 - 2026-12-17 15:00:11.017，北京时间。常驻资源优化候选已构建，`V7` / `host-2373eb316d6ec920fd54` / `renderer-c7e626ca0a6524b1e47a` / `2026-12-17T07:00:11.017Z`。已核隔离查询、解析和日志成本。实载仍为 12 月 15 日版，常驻资源与功能待同机复测。[L-实施与验收范围](261114/codex-state-sync/delivery.md#eypc-resource-implementation-261217)
 
 <a id="codex-independent-question-261215"></a>
@@ -276,6 +290,7 @@
 
 | 主题 | 实现 | 发布 | 验收 |
 | --- | --- | --- | --- |
+| [L-12 月 23 日任务同步与性能优化](../../docs/worktree-control/261223-main-delivery.md) | 已纳入本地主线，含本批任务源修复、快捷键透传回归和目录校验 | 待用户从主目录 `build/` 打包发布，独立平台 Worker 不随插件发布 | 隔离同步与按键用例通过。同版实机运行与用户验收尚待核对 |
 | [Codex 状态与快捷导航重构](261114/codex-state-sync/delivery.md#native-pin-batches-261124) | B14–B16 源码在工作区，16:23 构建已核 | 待发布。`origin/main` 已回读包含上一批源码 `9438660` | 16:43 实载及 Float 置顶往返通过。WAL 慢库存和批量恢复隔离验证通过。F1 双端同包对账通过。F1 复测和快捷键实触按用户决定收口，后续按反馈处理。四来源实测待验 |
 
 <a id="shortcut-pair-pause-261123"></a>

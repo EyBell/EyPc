@@ -83,6 +83,7 @@ describe('main window Quick Jump', () => {
     visible(app.get<HTMLElement>('.tab-button').element)
     const listener = vi.fn()
     app.element.addEventListener('keydown', listener)
+    app.element.addEventListener('keyup', listener)
     for (const markers of [false, true]) {
       if (markers) await press(app.element, 'f')
       listener.mockClear()
@@ -90,8 +91,12 @@ describe('main window Quick Jump', () => {
         const event = await press(app.element, key, { code, altKey: true })
         expect(event.defaultPrevented, code).toBe(false)
         expect(listener).toHaveBeenLastCalledWith(event)
+        const up = new KeyboardEvent('keyup', { key, code, altKey: key !== 'Alt', bubbles: true, cancelable: true })
+        app.element.dispatchEvent(up)
+        expect(up.defaultPrevented, code).toBe(false)
+        expect(listener).toHaveBeenLastCalledWith(up)
       }
-      expect(listener).toHaveBeenCalledTimes(5)
+      expect(listener).toHaveBeenCalledTimes(10)
       expect(app.find('.quick-jump-top-layer').exists()).toBe(markers)
     }
   })

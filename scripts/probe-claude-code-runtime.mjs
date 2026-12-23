@@ -6,8 +6,8 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 
 const root = resolve(import.meta.dirname, '..')
-const codeModulePath = resolve(root, 'dist', 'claude', 'code-sessions.cjs')
-const eventModulePath = resolve(root, 'dist', 'claude', 'events.cjs')
+const codeModulePath = resolve(root, 'build', 'claude', 'code-sessions.cjs')
+const eventModulePath = resolve(root, 'build', 'claude', 'events.cjs')
 const attempts = 30
 const hookAttempts = 100
 
