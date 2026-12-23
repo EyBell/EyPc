@@ -38,6 +38,40 @@ const TEST_RUNTIME_IDENTITY = {
   ackRevision: 'companion-task-ack-v2'
 }
 
+describe('first-turn scheduling before bulk projection', () => {
+  it.each([
+    { label: 'a current first turn', current: true, lifetime: 100, wait: true },
+    { label: 'an obsolete scope', current: false, lifetime: 100, wait: false },
+    { label: 'an expired first turn', current: true, lifetime: 0, wait: false }
+  ])('checks queued reads for $label and respects the original deadline', async ({ current, lifetime, wait }) => {
+    vi.useFakeTimers()
+    const { createFirstTurnScheduling } = nodeRequire(resolve(TEST_PRELOAD_ROOT, 'codex/first-turn-scheduling.cjs'))
+    const reads = new Map<Promise<void>, Map<string, { scope: string; firstTurnUntil: number }>>()
+    const scheduler = createFirstTurnScheduling({
+      timers: { setTimeout, clearTimeout }, reads, scopeCurrent: (scope: string) => scope === 'current'
+    })
+    const deadline = Date.now() + lifetime
+    // Model an already queued native callback. A microtask-only yield can miss
+    // its foreground read and let a synchronous projection run ahead of it.
+    const events: string[] = []
+    setTimeout(() => {
+      events.push('queued')
+      reads.set(new Promise<void>(() => {}), new Map([
+        ['root', { scope: current ? 'current' : 'stale', firstTurnUntil: deadline }]
+      ]))
+    }, 0)
+    const bulk = scheduler.beforeBulkWork().then(() => events.push('bulk'))
+    await vi.advanceTimersByTimeAsync(0)
+    if (wait) {
+      await vi.advanceTimersByTimeAsync(lifetime - 1)
+      expect(events).toEqual(['queued'])
+      await vi.advanceTimersByTimeAsync(1)
+    }
+    expect(events).toEqual(['queued', 'bulk'])
+    await bulk
+  })
+})
+
 function storageForIsolatedPreload() {
   const data = new Map<string, unknown>()
   return { getItem: (key: string) => data.get(key), setItem: (key: string, value: unknown) => { data.set(key, value) } }

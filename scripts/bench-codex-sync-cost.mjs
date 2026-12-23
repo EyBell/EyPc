@@ -67,7 +67,11 @@ function subject(root, fixture = null) {
   const end = source.indexOf('function codexPrimeNativeInventory(', start)
   assert.ok(start > 0 && end > start)
   const events = []
+  // Include the checkout's own meter in the timed path. Older references
+  // predate it. Keep diagnostic output separate from task side effects.
   const hooks = {
+    resourceUsage: fileSystem.existsSync(resolve(root, 'preload/codex/resource-usage.cjs'))
+      ? require('./codex/resource-usage.cjs').createResourceUsage({ record() {} }) : null,
     codexVerifiedOfficialThreadIds: new Set(rows.map(r => r.a)),
     codexTargetedInventoryFences: new Map(), codexRetiredThreadIds: new Map(),
     codexActivityInventory: new Map(rows.map(r => [r.a, { key: r.a }])),
@@ -87,7 +91,11 @@ function subject(root, fixture = null) {
     async inventory(index) {
       events.length = 0
       payload = inputs[index % inputs.length]
-      const sample = await discovery.codexReadInventoryIndex(fixture?.dir || '/fixture', () => true, { previous })
+      // The stub only returns flat rows. A grouped query against that stub
+      // would inject a spurious fallback read. Real SQLite keeps its normal path.
+      const sample = await discovery.codexReadInventoryIndex(fixture?.dir || '/fixture', () => true, {
+        previous, forceFull: !fixture
+      })
       assert.ok(sample?.complete)
       const result = apply(sample, previous, 1)
       previous = sample
