@@ -72,7 +72,10 @@ function createCodexNativeStatePaths(dependencies = {}) {
     throw new TypeError('codex native state paths requires process, path, os and fs')
   }
   const tailSamples = new Map()
+  let lastTailKey
   let tailCacheBytes = 0
+  // At most one cleared read buffer, counted inside the existing LRU budget.
+  let clearedBuffer
 
   function codexNativeStatePaths() {
     const codexHome = typeof process.env.CODEX_HOME === 'string' && process.env.CODEX_HOME.trim()
@@ -121,13 +124,22 @@ function createCodexNativeStatePaths(dependencies = {}) {
     const cached = tailSamples.get(sampleKey)
     const current = cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs && cached.ctimeMs === stat.ctimeMs
     if (current && cached.buffer.length >= needed) {
+      // Promote only a matching version. A hot decision window should
+      // survive interleaved reads of other threads within the byte budget.
+      if (tailSamples.size > 1) {
+        tailSamples.delete(sampleKey)
+        tailSamples.set(sampleKey, cached)
+      }
+      lastTailKey = sampleKey
       usage.count('tailHit')
       return rolloutTailText(cached, maximumBytes, sample)
     }
     let descriptor
     let buffer
     try {
-      buffer = Buffer.alloc(needed)
+      buffer = clearedBuffer?.length === needed ? clearedBuffer : undefined
+      clearedBuffer = undefined
+      buffer ||= Buffer.alloc(needed)
       descriptor = fs.openSync(candidate, 'r')
       // Wider plan/question windows on the *same* file version only need
       // the uncovered prefix. Never assume a growing file is append-only.
@@ -149,6 +161,9 @@ function createCodexNativeStatePaths(dependencies = {}) {
     } finally {
       try { if (descriptor !== undefined) fs.closeSync(descriptor) } catch {}
     }
+    // Even after rotation the previous window can supply candidate offsets.
+    // Only use them against newly read, individually byte-verified lines.
+    const prior = cached || (lastTailKey?.startsWith(`${candidate}\0`) ? tailSamples.get(lastTailKey) : undefined)
     const entry = { buffer, size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs }
     if (buffer.length <= ROLLOUT_TAIL_CACHE_BYTES) {
       if (cached) {
@@ -160,13 +175,25 @@ function createCodexNativeStatePaths(dependencies = {}) {
         tailCacheBytes -= tailSamples.get(oldest).buffer.length
         tailSamples.delete(oldest)
       }
+      lastTailKey = sampleKey
       tailSamples.set(sampleKey, entry)
       tailCacheBytes += buffer.length
     }
-    return rolloutTailText(entry, maximumBytes, sample, cached)
+    const text = rolloutTailText(entry, maximumBytes, sample, prior)
+    // Only recycle a displaced window after all byte comparisons. For text
+    // with little opaque data, the extra full-buffer clear costs more than it saves.
+    if (cached && cached.buffer.length === needed && tailCacheBytes + needed <= ROLLOUT_TAIL_CACHE_BYTES
+      && entry.ranges?.length) {
+      let opaqueBytes = 0
+      for (const range of entry.ranges) if (range.from !== undefined) opaqueBytes += range.to - range.from
+      if (opaqueBytes >= needed / 2) clearedBuffer = cached.buffer.fill(0)
+    }
+    return text
   }
 
   function clearRolloutTailSamples() {
+    clearedBuffer = undefined
+    lastTailKey = undefined
     tailSamples.clear()
     tailCacheBytes = 0
   }

@@ -154,7 +154,7 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
       )
       return order === 'newer' || (order === 'older' && !usePreviousEnd) ? order : 'unknown'
     }
-    const lines = text.split('\n')
+    const lines = reader?.split ? reader.split(text, true) : text.split('\n')
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]
       lineEnd += line.length + 1

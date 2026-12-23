@@ -2649,13 +2649,15 @@ function createCompanionTaskKernel(dependencies = {}) {
     let counts = reuseTasks ? { ...currentPackage.views.counts } : null
     // Prove only the identity used to publish a revision. Do not treat
     // the cached diagnostic rows as current until a full collection.
-    let sameOpenIdentity = reuseTasks && eligibleGroups.length === shortcutReadInputs.size
+    let sameRootKeys = reuseTasks && eligibleGroups.length === shortcutReadInputs.size
+    let sameOpenIdentity = sameRootKeys
       && !disposed && diagnosticProjection?.identityInputs === shortcutReadInputs
       && diagnosticProjection.enabled === enabled && diagnosticProjection.complete === currentPackage.complete
       && diagnosticProjection.identity === lastOpenIdentity && diagnosticProjection.epoch === providerEpochs.codex
     let targetsChanged = false
     const projectedTasks = eligibleGroups.map(({ root, members }) => {
       const previousInputs = shortcutReadInputs.get(root.key)
+      if (!previousInputs) sameRootKeys = false
       const priorRoot = previousInputs?.root
       if (reuseKernelResources && priorRoot !== root && priorRoot && (
         priorRoot.actionAlias !== root.actionAlias || priorRoot.codexNativePin !== root.codexNativePin
@@ -2769,9 +2771,12 @@ function createCompanionTaskKernel(dependencies = {}) {
     })
     const tasks = reuseTasks ? currentPackage.tasks : projectedTasks.sort(compareByLatestQuestion)
     shortcutReadInputs = nextShortcutInputs
-    for (const key of diagnosticMemberSignatures.keys()) if (!nextShortcutInputs.has(key)) diagnosticMemberSignatures.delete(key)
-    for (const key of diagnosticStateSignatures.keys()) if (!nextShortcutInputs.has(key)) diagnosticStateSignatures.delete(key)
-    shortcutReads.retain(new Set(nextShortcutInputs.keys()))
+    // Equal size and a prior input for every root prove that no keys need retiring.
+    if (!sameRootKeys) {
+      for (const key of diagnosticMemberSignatures.keys()) if (!nextShortcutInputs.has(key)) diagnosticMemberSignatures.delete(key)
+      for (const key of diagnosticStateSignatures.keys()) if (!nextShortcutInputs.has(key)) diagnosticStateSignatures.delete(key)
+      shortcutReads.retain(new Set(nextShortcutInputs.keys()))
+    }
     let topologyRevision = currentPackage.topologyRevision
     const firstTopology = currentPackage.topologyRevision === 0
     if (firstTopology || fingerprint !== topologyFingerprint) {
@@ -3352,7 +3357,14 @@ function createCompanionTaskKernel(dependencies = {}) {
         }
       }
     }
-    const nextNodeStore = new Map(nodeStore)
+    // A delta over known keys cannot change membership unless it also
+    // removes keys or supplies a complete family. Stage just those updates.
+    const updatesOnly = reuseKernelResources && hostEvidence && producer === 'host-evidence' && observedProviders.every(provider => {
+      const batch = batches[provider]
+      return batch.channels.membership.mode === 'delta' && !batch.channels.membership.removedKeys.length
+        && !batch.nodes.some(node => node?.metadata?.topologyComplete === true)
+    }) && incomingNodes.every(node => nodeStore.has(node.key))
+    const nextNodeStore = updatesOnly ? new Map() : new Map(nodeStore)
     for (const provider of observedProviders) {
       const batch = batches[provider]
       const membershipGeneration = incomingLaneGenerations[provider].membership
@@ -3503,12 +3515,13 @@ function createCompanionTaskKernel(dependencies = {}) {
       if (nextRelationStore.has(key)) continue
       if (generation > finiteInteger(relationRevocations.get(key))) relationRevocations.set(key, generation)
     }
+    const members = updatesOnly ? nodeStore : nextNodeStore
     for (const [key, relation] of nextRelationStore) {
-      if (!nextNodeStore.has(relation.childKey) || !nextNodeStore.has(relation.parentKey)) {
+      if (!members.has(relation.childKey) || !members.has(relation.parentKey)) {
         nextRelationStore.delete(key)
       }
     }
-    let nodesChanged = nodeStore.size !== nextNodeStore.size
+    let nodesChanged = !updatesOnly && nodeStore.size !== nextNodeStore.size
     let structureChanged = nodesChanged
     for (const [key, task] of nextNodeStore) {
       const prior = nodeStore.get(key)
@@ -3525,7 +3538,7 @@ function createCompanionTaskKernel(dependencies = {}) {
     }
     if (nodesChanged) {
       if (structureChanged) nodeStructureFence += 1
-      nodeStore.clear()
+      if (!updatesOnly) nodeStore.clear()
       for (const [key, task] of nextNodeStore) nodeStore.set(key, task)
     }
     const relationsChanged = evidenceMapChanged(relationStore, nextRelationStore)

@@ -1,5 +1,6 @@
+import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { relative, resolve } from 'node:path'
 import { UTOOLS_PRELOAD_ASSETS, UTOOLS_PRELOAD_MODULE_ASSETS } from './utools-preload-assets.mjs'
@@ -152,4 +153,99 @@ export function buildUtoolsRuntimeIdentity(root) {
 
 export function runtimeIdentityCommonJs(identity) {
   return `'use strict'\n\nmodule.exports = Object.freeze(${JSON.stringify(identity, null, 2)})\n`
+}
+
+// Only the local source and its generated copies are evidence here. Developer
+// Tools supplies separate project metadata when the user packages this folder.
+const developerFields = ['author', 'description', 'platform', 'homepage']
+const semver = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
+
+function localFile(root, name) {
+  const parts = name.split('/')
+  assert(!/[\\:\0?#]/.test(name) && !parts.some(part => !part || part === '.' || part === '..'),
+    `plugin.json requires a safe relative file path: ${name}`)
+  let file = root
+  for (const [i, part] of parts.entries()) {
+    file = resolve(file, part)
+    const stat = lstatSync(file, { throwIfNoEntry: false })
+    assert(i === parts.length - 1 ? stat?.isFile() : stat?.isDirectory(),
+      `Missing file or unexpected path (no symlinks): ${name}`)
+  }
+  return file
+}
+
+function fieldValue(manifest, key) {
+  return Object.hasOwn(manifest, key) ? JSON.stringify(manifest[key]) : '<缺失>'
+}
+
+function parseManifest(bytes, name) {
+  let manifest
+  try {
+    manifest = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes))
+  } catch {
+    throw new Error(`${name} must be valid UTF-8 JSON`)
+  }
+  assert(manifest && typeof manifest === 'object' && !Array.isArray(manifest), `${name} must be an object`)
+  return manifest
+}
+
+function readCopies(root, filename) {
+  const source = readFileSync(localFile(root, `public/${filename}`))
+  for (const prefix of ['', 'dist/', 'build/']) {
+    const name = prefix + filename
+    const copy = readFileSync(localFile(root, name))
+    if (copy.equals(source)) continue
+    const mismatch = `${name} must match public/${filename} byte for byte`
+    if (filename !== 'plugin.json') throw new Error(mismatch)
+    const expected = parseManifest(source, 'public/plugin.json')
+    const actual = parseManifest(copy, name)
+    const keys = new Set([...Object.keys(expected), ...Object.keys(actual)])
+    const differences = [...keys].filter(key => fieldValue(expected, key) !== fieldValue(actual, key))
+      .map(key => developerFields.includes(key) ? `${key} ${fieldValue(expected, key)} → ${fieldValue(actual, key)}` : key)
+    throw new Error(`${mismatch} (${differences.join(', ') || 'JSON formatting or key order'})`)
+  }
+  return source
+}
+
+export function verifyUtoolsBuildManifest(root) {
+  const bytes = readCopies(root, 'plugin.json')
+  const manifest = parseManifest(bytes, 'public/plugin.json')
+  for (const field of ['name', 'pluginName', 'version', 'author', 'description', 'main', 'preload', 'logo']) {
+    const value = manifest[field]
+    assert(typeof value === 'string' && value.trim(),
+      `public/plugin.json ${field} must be a non-empty string (${fieldValue(manifest, field)})`)
+  }
+  if (Object.hasOwn(manifest, 'platform')) {
+    const values = manifest.platform
+    assert(Array.isArray(values) && values.length > 0 && values.every(value => typeof value === 'string' && value.trim()),
+      `public/plugin.json platform must be a non-empty string array (${fieldValue(manifest, 'platform')})`)
+  }
+  if (manifest.homepage != null) assert(typeof manifest.homepage === 'string', 'public/plugin.json homepage must be a string or null')
+  const version = semver.exec(manifest.version)
+  assert(version && !version[1]?.split('.').some(part => /^0\d+$/.test(part)),
+    'public/plugin.json version must be a semantic version (MAJOR.MINOR.PATCH)')
+  assert(manifest.pluginSetting?.single === true, 'public/plugin.json pluginSetting.single must be true')
+  assert(Array.isArray(manifest.features) && manifest.features.length, 'public/plugin.json features must be non-empty')
+  for (const field of ['main', 'preload', 'logo']) {
+    for (const dir of ['dist', 'build']) localFile(root, `${dir}/${manifest[field]}`)
+  }
+
+  // Read the timestamp as data. Never execute a cached CommonJS artifact.
+  // Regenerating the exact module checks packageVersion, both source-derived
+  // asset IDs, all protocol revisions and the local/ISO timestamp pair.
+  const source = readCopies(root, 'runtime-identity.cjs')
+  const builtAt = new Date(/"builtAt": "([^"]+)"/.exec(source.toString())?.[1])
+  assert(Number.isFinite(builtAt.getTime()), 'runtime-identity.cjs builtAt is missing or invalid')
+  const identity = withArtifactMetadata(buildUtoolsRuntimeIdentity(root), { builtAt, packageVersion: manifest.version })
+  assert(source.equals(Buffer.from(runtimeIdentityCommonJs(identity))),
+    'runtime-identity.cjs is stale or invalid for this source and plugin.json packageVersion')
+
+  const fields = developerFields.map(key => `${key}=${fieldValue(manifest, key)}`)
+  const summary = [
+    `EyPc 本地清单一致 · ${manifest.pluginName} (${manifest.name}) v${manifest.version} · SHA-256 ${crypto.createHash('sha256').update(bytes).digest('hex')}`,
+    `发布只选本次 build/，清单为 ${resolve(root, 'build/plugin.json')}。核对开发者工具记住的路径，勿选根目录、public、dist 或同版本旧目录。`,
+    `本地 public/plugin.json · ${fields.join(' · ')}`,
+    '开发者工具的项目资料可能覆盖这四项。请逐项比对，并核对项目 ID、名称和构建版本。外部资料及最终安装包均未核验。'
+  ].join('\n')
+  return { identity, summary }
 }

@@ -40,3 +40,8 @@ export function printEyPcBuildSummary(
 ): void
 export function buildUtoolsRuntimeIdentity(root: string): UtoolsRuntimeIdentityV1
 export function runtimeIdentityCommonJs(identity: UtoolsRuntimeIdentityV1 | UtoolsRuntimeIdentityArtifactV1): string
+
+export function verifyUtoolsBuildManifest(root: string): {
+  identity: UtoolsRuntimeIdentityArtifactV1
+  summary: string
+}

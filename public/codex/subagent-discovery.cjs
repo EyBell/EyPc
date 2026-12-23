@@ -1,7 +1,7 @@
 'use strict'
 
 const { resolveSqliteBin, querySqliteCli } = require('../sqlite-readonly.cjs')
-const { createInventoryReader } = require('./inventory-reader.cjs')
+const { createInventoryReader, ATTACHED_SIDES_SQL } = require('./inventory-reader.cjs')
 const usage = require('./resource-usage.cjs')
 const SPAWN_EDGE_BATCH_SIZE = 128
 // The ancestry query sends only one UUID per row. Keep the query below
@@ -185,6 +185,30 @@ async function readSpawnEdgeBatch(query, pairs, requireCoverage) {
 const INDEX_GROUP_ROWS = 64
 const INDEX_RECHECK_MS = 60_000
 
+// Use direct property access only for this exact non-roster projection.
+// Missing aliases must fail even if an inherited value happens to match.
+const INDEX_ORDER = 'id archived kind provider project visible updatedSecond updatedMs recency '
+  + 'attachedParent spawnParent spawnStatus readRevision unread pinned'
+
+function sameIndexRow(row, raw) {
+  return row.id === raw.a && row.archived === raw.b && row.kind === raw.c
+    && row.provider === raw.d && row.project === raw.e && row.visible === raw.f
+    && row.updatedSecond === raw.g && row.updatedMs === raw.h && row.recency === raw.i
+    && row.attachedParent === raw.j && row.spawnParent === raw.k && row.spawnStatus === raw.l
+    && row.readRevision === raw.m && row.unread === raw.n && row.pinned === raw.o
+    && Object.hasOwn(raw, 'a') && Object.hasOwn(raw, 'b') && Object.hasOwn(raw, 'c')
+    && Object.hasOwn(raw, 'd') && Object.hasOwn(raw, 'e') && Object.hasOwn(raw, 'f')
+    && Object.hasOwn(raw, 'g') && Object.hasOwn(raw, 'h') && Object.hasOwn(raw, 'i')
+    && Object.hasOwn(raw, 'j') && Object.hasOwn(raw, 'k') && Object.hasOwn(raw, 'l')
+    && Object.hasOwn(raw, 'm') && Object.hasOwn(raw, 'n') && Object.hasOwn(raw, 'o')
+}
+
+function indexValues(row) {
+  return [row.id, row.archived, row.kind, row.provider, row.project, row.visible, row.updatedSecond,
+    row.updatedMs, row.recency, row.attachedParent, row.spawnParent, row.spawnStatus,
+    row.readRevision, row.unread, row.pinned]
+}
+
 // Use the SQL text verbatim after the initial full read. Different JSON
 // escaping on the first comparison can only cause an extra group to return.
 // A bounded full refresh remains independent of the digest comparison.
@@ -196,16 +220,16 @@ function inventoryGroup(rows, body) {
   return { rows, digest }
 }
 
-function inventoryGroupQuery(select, aliases, groups) {
+function inventoryGroupQuery(source, columns, groups) {
   // Only local integer slots and fixed-width hex digests enter the query.
-  // The LIMIT precedes the window. Re-rank on every snapshot so inserts,
-  // deletes and group boundary shifts require no timestamp assumptions.
+  // Carry just id + JSON through the bounded window and order each group by
+  // its fresh integer position. Each item is already one complete JSON array.
   const prior = groups.map(({ digest }, i) => digest ? `(${i},X'${digest}')` : `(${i},NULL)`).join(',')
   return `WITH prior(slot,digest) AS (VALUES ${prior}),
-    bounded AS (${select}),
-    ranked AS (SELECT *, (row_number() OVER (ORDER BY a) - 1) / ${INDEX_GROUP_ROWS} AS slot FROM bounded),
-    packed AS (SELECT slot, count(*) AS n, json_group_array(json_array(${aliases.join(',')}) ORDER BY a) AS body
-      FROM ranked GROUP BY slot),
+    bounded AS (SELECT t.id AS a, json_array(${Object.values(columns).join(',')}) AS item ${source}),
+    ranked AS (SELECT item, row_number() OVER (ORDER BY a) - 1 AS pos FROM bounded),
+    packed AS (SELECT pos / ${INDEX_GROUP_ROWS} AS slot, count(*) AS n,
+      '[' || group_concat(item ORDER BY pos) || ']' AS body FROM ranked GROUP BY slot),
     hashed AS MATERIALIZED (SELECT slot, n, body, sha3(body, 256) AS digest FROM packed)
     SELECT p.slot AS slot, p.n AS n, sum(p.n) OVER () AS total,
       CASE WHEN p.digest = prior.digest THEN NULL ELSE p.body END AS body,
@@ -1004,7 +1028,7 @@ function createCodexSubagentDiscovery(dependencies = {}) {
             return database.prepare(sql).all()
           }
       driver = bin ? 'cli' : 'builtin'
-      return { outcome: 'read', driver, value: await operation(query, databaseFile, driver) }
+      return { outcome: 'read', driver, value: await operation(query, databaseFile, driver, bin) }
     } catch (error) {
       // Never forward the SQLite exception. A CLI error may include the SQL
       // and the local database path. A cancellation alone is not a timeout.
@@ -1024,19 +1048,32 @@ function createCodexSubagentDiscovery(dependencies = {}) {
     const generation = scopeGeneration
     const readSequence = ++attachedSideReadSequence
     const requestedAt = Date.now()
-    const { value } = await readNativeState(directory, async query => {
+    const maxBuffer = 1024 * 1024
+    const { value } = await readNativeState(directory, async (query, file, driver, bin) => {
+      const deadline = Date.now() + 1500
+      let database
+      const pending = driver === 'cli' && indexReader.readAttached(bin, file, identity => {
+        try { database = spawnDatabaseIdentity(file) } catch { return false }
+        return database === identity
+      }, deadline, maxBuffer)
+      const stable = () => !pending || (generation === scopeGeneration && isCurrent?.() !== false
+        && nativeStateFile(directory) === file && spawnDatabaseIdentity(file) === database)
+      let rows, readsAvailable = true
       try {
-        const rows = await query(`SELECT threads.id, attached_thread_parent_id AS parent, archived,
-          receipt.last_published_turn AS turnId, receipt.first_unread_turn IS NOT NULL AS unread
-          FROM threads LEFT JOIN thread_read_receipts AS receipt ON receipt.thread_id = threads.id
-          WHERE threads.thread_source = 'user' AND attached_thread_parent_id IS NOT NULL ORDER BY threads.id`)
-        return { rows, readsAvailable: true }
+        // A pipe failure alone is not evidence that receipts are unavailable.
+        rows = await (pending ? pending.catch(error => {
+          const remaining = deadline - Date.now()
+          if (error.code === 'ETIMEDOUT' || remaining <= 0 || !stable()) throw error
+          return query(ATTACHED_SIDES_SQL, remaining)
+        }) : query(ATTACHED_SIDES_SQL))
       } catch {
-        const rows = await query(`SELECT id, attached_thread_parent_id AS parent, archived
+        if (!stable()) return null
+        rows = await query(`SELECT id, attached_thread_parent_id AS parent, archived
           FROM threads WHERE thread_source = 'user' AND attached_thread_parent_id IS NOT NULL ORDER BY id`)
-        return { rows, readsAvailable: false }
+        readsAvailable = false
       }
-    }, 1024 * 1024)
+      return stable() ? { rows, readsAvailable } : null
+    }, maxBuffer)
     if (generation !== scopeGeneration || isCurrent?.() === false) return null
     const previous = attachedSideSample?.directory === directory ? attachedSideSample : null
     if (!value || previous?.readSequence > readSequence) {
@@ -1224,11 +1261,11 @@ function createCodexSubagentDiscovery(dependencies = {}) {
     const keys = Object.keys(columns)
     const aliases = keys.map((_, i) => String.fromCharCode(97 + i))
     const select = keys.map((key, i) => columns[key] + ' AS ' + aliases[i]).join(', ')
-    const sql = `SELECT ${select}
-        FROM threads AS t LEFT JOIN thread_spawn_edges AS e ON e.child_thread_id = t.id
+    const source = `FROM threads AS t LEFT JOIN thread_spawn_edges AS e ON e.child_thread_id = t.id
         LEFT JOIN thread_read_receipts AS r ON r.thread_id = t.id
         ${rosterWitness ? "WHERE EXISTS (SELECT 1 FROM backfill_state WHERE id = 1 AND status = 'complete')" : ''}
         ORDER BY t.id LIMIT ${INVENTORY_INDEX_LIMIT + 1}`
+    const sql = `SELECT ${select} ${source}`
     const { value, driver, issue, outcome } = await readNativeState(directory, async (query, file, driver) => {
       const before = fs.statSync(file)
       const identity = `${file}\0${before.dev}\0${before.ino}`
@@ -1246,7 +1283,7 @@ function createCodexSubagentDiscovery(dependencies = {}) {
       if (driver === 'cli' && request.database && request.database === base?.database && identity === base.identity
         && age >= 0 && age < INDEX_RECHECK_MS) {
         try {
-          const groupedSql = inventoryGroupQuery(sql, aliases, base.groups)
+          const groupedSql = inventoryGroupQuery(source, columns, base.groups)
           progress.indexInputBytes = Buffer.byteLength(groupedSql)
           const shared = await indexReader.read({
             bin: resolveSqliteBin(fs, dependencies.sqliteBin), file, database: request.database,
@@ -1296,21 +1333,27 @@ function createCodexSubagentDiscovery(dependencies = {}) {
       ? request.previous.rows : null
     // Most refreshes change very few rows. Only materialize a replacement at
     // the first differing field. Still check every column, even on a cache hit.
+    const direct = keys.join(' ') === INDEX_ORDER
     const idAlias = aliases[keys.indexOf('id')]
-    for (const raw of value.rows.slice(0, INVENTORY_INDEX_LIMIT)) {
+    const limit = Math.min(value.rows.length, INVENTORY_INDEX_LIMIT)
+    for (let offset = 0; offset < limit; offset++) {
+      const raw = value.rows[offset]
       const previous = previousRows?.get(raw?.[idAlias])
       let row = previous && Object.keys(previous).length === keys.length ? previous : {}
-      for (let i = 0; i < keys.length; i++) {
-        if (!raw || !Object.hasOwn(raw, aliases[i])) return { driver, issue: 'invalid-row', sample: null }
-        const key = keys[i]
-        const field = raw[aliases[i]]
-        if (row === previous) {
-          if (previous[key] === field) continue
-          // Copy only the verified prefix, never mutate an earlier snapshot.
-          row = {}
-          for (let j = 0; j < i; j++) row[keys[j]] = previous[keys[j]]
+      const same = direct && raw && row === previous && sameIndexRow(row, raw)
+      if (!same) {
+        for (let i = 0; i < keys.length; i++) {
+          if (!raw || !Object.hasOwn(raw, aliases[i])) return { driver, issue: 'invalid-row', sample: null }
+          const key = keys[i]
+          const field = raw[aliases[i]]
+          if (row === previous) {
+            if (previous[key] === field) continue
+            // Copy only the verified prefix, never mutate an earlier snapshot.
+            row = {}
+            for (let j = 0; j < i; j++) row[keys[j]] = previous[keys[j]]
+          }
+          row[key] = field
         }
-        row[key] = field
       }
       if (!NATIVE_THREAD_ID.test(row.id) || (row.archived !== 0 && row.archived !== 1) || rows.has(row.id)) {
         return { driver, issue: 'invalid-row', sample: null }
@@ -1322,13 +1365,22 @@ function createCodexSubagentDiscovery(dependencies = {}) {
     if (enabled && !rosterWitness && complete && driver === 'cli' && request.database && rows.size >= INDEX_GROUP_ROWS
       && !progress.indexFallback && Date.now() >= retryGroupsAt) {
       try {
+        // Reuse only the digest of an identical, freshly serialized group.
+        // Keep at most one seed set. The first grouped result drops it.
+        const prior = previousRows && request.previous === inventoryBaseline?.sample
+          && request.database === inventoryBaseline.database ? inventoryBaseline : null
+        const project = direct ? indexValues : row => keys.map(key => row[key])
         const ordered = [...rows.values()]
-        const groups = []
+        const groups = [], seeds = []
         for (let i = 0; i < ordered.length; i += INDEX_GROUP_ROWS) {
           const batch = ordered.slice(i, i + INDEX_GROUP_ROWS)
-          groups.push(inventoryGroup(batch, JSON.stringify(batch.map(row => keys.map(key => row[key])))))
+          const body = JSON.stringify(batch.map(project))
+          const slot = groups.length
+          groups.push(prior?.seeds?.[slot] === body
+            ? { rows: batch, digest: prior.groups[slot].digest } : inventoryGroup(batch, body))
+          seeds.push(body)
         }
-        baseline = { identity: value.identity, database: request.database, seededAt: Date.now(), rows, groups }
+        baseline = { identity: value.identity, database: request.database, seededAt: Date.now(), rows, groups, seeds }
       } catch {
         // Host crypto may not implement SHA3. The complete sample stands.
         progress.indexFallback = true

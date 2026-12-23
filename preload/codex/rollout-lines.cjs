@@ -5,11 +5,24 @@
 // same position from the end, never just equal file length or timestamp.
 // No line, request or parsed object survives into another sample.
 const usage = require('./resource-usage.cjs')
+const { isUtf8 } = require('node:buffer')
+const canValidateUtf8 = typeof isUtf8 === 'function'
+
 function createLineReader() {
   if (process.env?.EYPC_RESOURCE_PARSE === '0') return undefined
   const cache = []
+  let input, rows
   let hits = 0
   return {
+    // Input and runtime share the exact same text in one reduction. Keep
+    // the runtime CR for its length/byte offsets, just as in the raw reader.
+    split(text, keepCR = false) {
+      if (text === input && rows) return rows
+      if (text.includes('\r')) return keepCR ? text.split('\n') : text.split(/\r?\n/)
+      const result = text.split('\n')
+      if (!rows) { input = text; rows = result }
+      return result
+    },
     parse(line, fromEnd) {
       if (fromEnd > 8192) return JSON.parse(line)
       const prior = cache[fromEnd]
@@ -41,7 +54,11 @@ function opaqueRange(bytes, start, end) {
   // Preserve both line-length guards (UTF-16 units with/without CR). Even
   // malformed or over-limit records must remain ignored by the same readers.
   if (end - start > 1_000_000) return
-  const line = bytes.toString('utf8', start, end)
+  // A valid UTF-8 line has identical JSON punctuation, escapes and ASCII
+  // names in a one-byte view. Only those tokens and byte offsets are used
+  // here. Reducers always receive UTF-8, including ids after the omitted span.
+  if (canValidateUtf8 && !isUtf8(bytes.subarray(start, end))) return
+  const line = bytes.toString(canValidateUtf8 ? 'latin1' : 'utf8', start, end)
   if (!line.includes('"response_item"') || line.includes('<send_user_message_question_reply>')) return
   let row
   try { row = JSON.parse(line) } catch { return }
@@ -53,9 +70,9 @@ function opaqueRange(bytes, start, end) {
   const key = '"' + field + '"'
   const head = key + ':"'
   const at = line.indexOf(head)
-  if (at < 0 || line.indexOf(key) !== at || line.lastIndexOf(key) !== at) return
-  if (line.includes('\ufffd')) return
-  const from = start + Buffer.byteLength(line.slice(0, at + head.length))
+  if (at < 0 || line.indexOf(key) !== at || line.indexOf(key, at + 1) >= 0) return
+  if (line.includes(canValidateUtf8 ? '\xef\xbf\xbd' : '\ufffd')) return
+  const from = start + (canValidateUtf8 ? at + head.length : Buffer.byteLength(line.slice(0, at + head.length)))
   // Locate the first unescaped closing quote. Do not swallow later fields
   // (e.g. a call_id after output). Bound work on escape-heavy tool output.
   let quote = at + head.length - 1
@@ -67,7 +84,7 @@ function opaqueRange(bytes, start, end) {
     while (line[back - 1] === '\\') back--
     if ((quote - back) % 2 === 0) break
   }
-  const to = end - Buffer.byteLength(line.slice(quote))
+  const to = canValidateUtf8 ? start + quote : end - Buffer.byteLength(line.slice(quote))
   if (to - from < MIN_OPAQUE_BYTES || bytes[to] !== 34) return
   return { start, end, from, to }
 }
@@ -77,22 +94,37 @@ function indexOpaqueRanges(entry, prior) {
   const { buffer, size } = entry
   const shift = prior ? size - buffer.length - (prior.size - prior.buffer.length) : 0
   const old = prior?.ranges || []
-  let pos = 0
+  let pos = 0, hits = 0, misses = 0
   let start = size === buffer.length ? 0 : buffer.indexOf(10) + 1
   if (!start && size > buffer.length) return ranges
   // Linear bounded walk. The final unterminated line is never shortened.
-  for (let end; start < buffer.length && ranges.length < 512; start = end + 1) {
+  for (let end; start < buffer.length && hits < 512; start = end + 1) {
+    while (pos < old.length && old[pos].start < start + shift) pos++
+    const previous = old[pos]
+    // Prove the complete line and its terminating LF together. Only then
+    // can the checked range replace a second search for the next newline.
+    if (previous?.start === start + shift && previous.end - shift < buffer.length &&
+        buffer.compare(prior.buffer, previous.start, previous.end + 1, start, previous.end - shift + 1) === 0) {
+      end = previous.end - shift
+      if (previous.from === undefined) {
+        if (misses++ < 512) ranges.push({ start, end })
+        continue
+      }
+      ranges.push({ start, end, from: previous.from - shift, to: previous.to - shift })
+      hits++
+      continue
+    }
     end = buffer.indexOf(10, start)
     if (end < 0) break
     if (end - start < MIN_OPAQUE_BYTES) continue
-    while (pos < old.length && old[pos].start < start + shift) pos++
-    const previous = old[pos]
-    if (previous?.start === start + shift && previous.end === end + shift &&
-        buffer.compare(prior.buffer, previous.start, previous.end, start, end) === 0) {
-      ranges.push({ start, end, from: previous.from - shift, to: previous.to - shift })
-    } else {
-      const range = opaqueRange(buffer, start, end)
-      if (range) ranges.push(range)
+    const range = opaqueRange(buffer, start, end)
+    if (range) {
+      ranges.push(range)
+      hits++
+    } else if (misses++ < 512) {
+      // Remember only that these exact bytes could not be shortened. A
+      // changed, partial or newly appended record must be inspected afresh.
+      ranges.push({ start, end })
     }
   }
   return ranges
@@ -107,7 +139,7 @@ function decisionTailText(entry, start, appended, prior) {
   const parts = []
   let offset = start, elided = 0
   for (const range of ranges) {
-    if (range.start < start) continue
+    if (range.from === undefined || range.start < start) continue
     // The runtime reducer locates new edges by byte distance from EOF. Keep
     // the whole append and any line straddling its boundary exactly as read.
     if (range.end >= buffer.length - appended) break

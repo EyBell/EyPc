@@ -347,7 +347,7 @@ function createCodexRolloutEvidence(dependencies = {}) {
       settleOpenEdges()
     }
     if (knownTurnId) setQuestionTurn(knownTurnId)
-    const lines = typeof text === 'string' ? text.split(/\r?\n/) : []
+    const lines = typeof text === 'string' ? (reader?.split ? reader.split(text) : text.split(/\r?\n/)) : []
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]
       if (!line || line.length > MAX_ROLLOUT_LINE_BYTES) continue
@@ -586,7 +586,7 @@ function createCodexRolloutEvidence(dependencies = {}) {
         executionAt
       )
     }
-    const lines = text.split(/\r?\n/)
+    const lines = reader?.split ? reader.split(text) : text.split(/\r?\n/)
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]
       if (!line || line.length > MAX_ROLLOUT_LINE_BYTES) continue

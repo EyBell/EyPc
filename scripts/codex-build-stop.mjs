@@ -4,7 +4,9 @@ import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { UTOOLS_PRELOAD_ASSETS, UTOOLS_PRELOAD_MODULE_ASSETS } from './utools-preload-assets.mjs'
+import { verifyUtoolsBuildManifest } from './utools-runtime-identity.mjs'
 
+const identityFields = ['coreVersion', 'hostAssetId', 'rendererAssetId', 'builtAt']
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const generated = new Set([
   'public/runtime-identity.cjs', 'public/package.json',
@@ -54,6 +56,14 @@ function artifactDigest(root) {
   // the directory selected for manual packaging is stale or missing.
   // Unlike developer dependencies, files shipped under node_modules are part of the artifact.
   return digest(root, ['dist', 'build', 'plugin.json', 'runtime-identity.cjs', 'public/runtime-identity.cjs'])
+}
+
+function readBuilderIdentity(root) {
+  const source = fs.readFileSync(path.join(root, 'build/runtime-identity.cjs'), 'utf8')
+  return Object.fromEntries(identityFields.map((field) => {
+    const match = source.match(new RegExp(`"${field}"\\s*:\\s*"([^"\\n]+)"`))
+    return [field, match?.[1] || 'unavailable']
+  }))
 }
 
 function readState(file) {
@@ -163,6 +173,9 @@ async function checkBuild(event, options) {
     }
     return response
   }
+  // A custom Stop builder may only supply a receipt (no npm project).
+  // Explicit closeout and the production hook always verify the local files.
+  const verifyRelease = closeout || !options.build || fs.existsSync(path.join(root, 'package.json'))
   const lock = path.join(cache, 'lock')
   const stateFile = path.join(cache, 'state.json')
   try { fs.mkdirSync(lock) } catch (error) {
@@ -177,8 +190,28 @@ async function checkBuild(event, options) {
     const session = crypto.createHash('sha256').update(String(event.session_id || 'unknown')).digest('hex')
     const failure = state.failures.find((entry) => entry.session === session)
     const before = inputDigest(root)
+    const review = () => {
+      const { identity, summary } = verifyUtoolsBuildManifest(root)
+      return { identity: Object.fromEntries(identityFields.map(key => [key, identity[key]])), summary }
+    }
     if (state.success?.input === before && state.success.node === process.version
-      && state.success.artifact === artifactDigest(root)) return finish('reused', {}, 'successful-cache', state.success.identity)
+      && state.success.artifact && state.success.artifact === artifactDigest(root)) {
+      if (!verifyRelease) return finish('reused', {}, 'successful-cache', state.success.identity)
+      let checked
+      try {
+        checked = review()
+        if (identityFields.some(key => state.success.identity?.[key] !== checked.identity[key])) {
+          throw new Error('cached build identity does not match build/runtime-identity.cjs')
+        }
+      } catch (error) {
+        // A corrupt receipt is not a failed build. Drop it so the next check can rebuild.
+        delete state.success
+        writeState(stateFile, state)
+        const message = `EyPc 清单核验失败，不能复用 build/。\n${error.message}`
+        return finish('failed', closeout ? { systemMessage: message } : failureResult(event, message, 0), 'manifest-invalid')
+      }
+      return finish('reused', closeout ? { systemMessage: checked.summary } : {}, 'successful-cache', checked.identity)
+    }
     if (failure?.input === before) {
       return finish('failed', { systemMessage: 'EyPc 相同输入的构建已失败，未重复运行；修复原因后通过前置构建入口重新核验，Stop 保留兜底，不得报告构建通过。' }, 'unchanged-failed-input')
     }
@@ -188,18 +221,20 @@ async function checkBuild(event, options) {
     exitCode = typeof result.code === 'number' ? result.code : null
     const after = inputDigest(root)
     const artifact = artifactDigest(root)
-    if (result.code === 0 && before === after && artifact !== null) {
-      const source = fs.readFileSync(path.join(root, 'build/runtime-identity.cjs'), 'utf8')
-      const identity = Object.fromEntries(['coreVersion', 'hostAssetId', 'rendererAssetId', 'builtAt'].map((field) => {
-        const match = source.match(new RegExp(`"${field}"\\s*:\\s*"([^"\\n]+)"`))
-        return [field, match?.[1] || 'unavailable']
-      }))
+    const complete = result.code === 0 && before === after && artifact !== null
+    let manifestError
+    let checked
+    if (complete && verifyRelease) {
+      try { checked = review() } catch (error) { manifestError = error }
+    }
+    if (complete && !manifestError) {
+      const identity = checked?.identity ?? readBuilderIdentity(root)
       state.success = { input: after, artifact, node: process.version, identity }
       state.failures = state.failures.filter((entry) => entry.session !== session)
       writeState(stateFile, state)
-      return finish('rebuilt', { systemMessage: `EyPc npm run build 已通过：${Object.values(identity).join(' / ')}。安装加载和真实宿主验收未由 Hook 执行。` }, 'build-passed', identity)
+      return finish('rebuilt', { systemMessage: `EyPc npm run build 已通过：${Object.values(identity).join(' / ')}。安装加载和真实宿主验收未由 Hook 执行。${checked ? '\n' + checked.summary : ''}` }, 'build-passed', identity)
     }
-    const reason = result.code === 0
+    const reason = manifestError ? `清单核验失败，不能使用 build/。\n${manifestError.message}` : result.code === 0
       ? before !== after ? '构建期间输入发生变化，产物结果已失效' : '构建未生成完整产物'
       : `npm run build 失败（${result.reason}，exit=${result.code}）`
     const followups = failure?.followups || 0
@@ -209,7 +244,7 @@ async function checkBuild(event, options) {
       { session, input: before, followups: followups + (response.decision === 'block' ? 1 : 0) }].slice(-16)
     delete state.success
     writeState(stateFile, state)
-    return finish('failed', response, result.code === 0
+    return finish('failed', response, manifestError ? 'manifest-invalid' : result.code === 0
       ? before !== after ? 'inputs-changed' : 'artifact-missing'
       : 'build-failed')
   } catch (error) {

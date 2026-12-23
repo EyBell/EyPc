@@ -396,7 +396,7 @@ async function confirmCodexPinnedSection(request, isCurrent, deadlineAt) {
 }
 
 function createCodexPinStateWatcher({
-  watch, watchFile, unwatchFile, statInterval, readDirectory, onChange, onWake, schedule = setTimeout, cancel = clearTimeout
+  watch, watchFile, unwatchFile, statInterval, readDirectory, onChange, onWake, onSessionIndex, schedule = setTimeout, cancel = clearTimeout
 }) {
   const activeDirectories = new Map()
   const watchers = new Map()
@@ -493,6 +493,9 @@ function createCodexPinStateWatcher({
       if (!files) activeDirectories.set(directory, new Set())
       listen(directory, (event, filename) => {
         const name = filename ? String(filename) : ''
+        // The directory watcher already owns this handle. Never read the
+        // session index itself or turn its updates into pin/database reads.
+        if (name === 'session_index.jsonl' && (event === 'change' || event === 'rename')) return onSessionIndex?.(directory)
         if (name && !CODEX_PIN_STATE_FILE.test(name)) return
         const file = name ? join(directory, name) : ''
         if (file && event === 'rename') close(file)

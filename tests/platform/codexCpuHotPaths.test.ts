@@ -290,6 +290,60 @@ describe('bounded fallback evidence windows', () => {
     }
   }
 
+
+  it('promotes checked hits under pressure without increasing the two-window budget', () => {
+    const reads: string[] = []
+    const size = 4 * 1024 * 1024
+    const stat = { dev: 1, ino: 1, size, mtimeMs: 1, ctimeMs: 1 }
+    const reader = createCodexNativeStatePaths({
+      process, path: posix, os: {}, fs: {
+        openSync: (name: string) => name, closeSync() {}, fstatSync: () => stat,
+        readSync(name: string, target: Buffer) {
+          reads.push(name)
+          target.fill(10)
+          target.write(name, size - 2)
+          return size
+        }
+      }
+    })
+    for (const name of ['a', 'b', 'a', 'c', 'a', 'b']) {
+      expect(reader.readRolloutTail(name, stat, size).slice(-2)).toBe(name + '\n')
+    }
+    expect(reads).toEqual(['a', 'b', 'c', 'b'])
+    stat.ctimeMs++
+    reader.readRolloutTail('b', stat, size)
+    expect(reads.at(-1)).toBe('b')
+    expect(reads).toHaveLength(5)
+  })
+
+  it('keeps byte-checked misses separate from the 512 useful range slots', () => {
+    const miss = line('"'.repeat(2300)) + '\n'
+    const raw = miss.repeat(515)
+    const valid = line(huge) + '\n'
+    const v = sampleFile(raw + valid)
+    expect(v.read() === raw + line('') + '\n').toBe(true)
+    v.write(raw + valid + valid)
+    expect(v.read() === raw + (line('') + '\n').repeat(2)).toBe(true)
+    // Same number of bytes, same offset, different result.
+    const replacement = line('a'.repeat(4600)) + '\n'
+    expect(Buffer.byteLength(replacement)).toBe(Buffer.byteLength(miss))
+    v.write(replacement + miss + valid)
+    expect(v.read()).toBe(line('') + '\n' + miss + line('') + '\n')
+  })
+
+  it('shares only identical LF rows within a reduction and preserves the runtime CR', () => {
+    const { createLineReader } = require('../../preload/codex/rollout-lines.cjs')
+    const reader = createLineReader()
+    const batch = 'a\nb\n'
+    const rows = reader.split(batch)
+    expect(reader.split(batch, true)).toBe(rows)
+    for (const value of ['a\nc\n', 'a\r\nb\r\n', 'a\rb\r', '\r\n', '\n', '']) {
+      expect(reader.split(value)).toEqual(value.split(/\r?\n/))
+      expect(reader.split(value, true)).toEqual(value.split('\n'))
+    }
+    expect(reader.split(batch, true)).toBe(rows)
+  })
+
   it('only elides opaque contents, keeps later identifiers and unaltered raw reads', () => {
     const data = line(huge) + '\r\n'
     const view = sampleFile(data)

@@ -274,7 +274,90 @@ function codexDesktopStreamMessageDecision(message, context = {}) {
   })
 }
 
+function codexInventoryMembershipReason(value) {
+  return [
+    'watcher-event',
+    'index-candidate',
+    'state-file',
+    'stat-recovery',
+    'watcher-rebuilt',
+    'plugin-enter',
+    'desktop-ipc-connected',
+    'tasks-bootstrap'
+  ].includes(value) ? value : 'watcher-event'
+}
+
+// A storage hint is not an owner, an acknowledgement, or a task change.
+// Never forward the name, project, unread value or revision to the kernel.
+function inventorySignal(message) {
+  if (!plainRecord(message) || Object.hasOwn(message, 'id')) return ''
+  const params = plainRecord(message.params)
+  if (!params) return ''
+  switch (message.method) {
+    case 'thread/name/updated':
+      return params.threadName == null || typeof params.threadName === 'string' ? 'metadata' : ''
+    case 'thread/project/updated':
+      return params.projectId === null || ownedIdentity(params.projectId) ? 'metadata' : ''
+    case 'thread/readState/changed': {
+      const state = plainRecord(params.readState)
+      if (!state || !ownedIdentity(state.revision) || !state.revision.trim()) return ''
+      const first = state.firstUnread
+      if (first == null) return 'receipt'
+      return plainRecord(first) && (first.type === 'threadStart'
+        || first.type === 'turn' && ownedIdentity(first.turnId)) ? 'receipt' : ''
+    }
+    default:
+      return ''
+  }
+}
+
+function createCodexInventorySignals({
+  enabled, scope, current, accepts, receipt, refresh, schedule = setTimeout, cancel = clearTimeout, now = Date.now
+}) {
+  // Both an App Server frame and a file edge can refer to the same change.
+  // Keep the leading deadline fixed. Never starve refresh during a burst.
+  let pending = null
+  let lastRefresh = -Infinity
+
+  function reset() {
+    if (pending) cancel(pending.handle)
+    pending = null
+    lastRefresh = -Infinity
+  }
+
+  function metadata() {
+    if (!enabled()) return
+    if (pending && current(pending.scope)) return
+    if (pending) reset()
+    const event = { scope: scope() }
+    pending = event
+    event.handle = schedule(() => {
+      if (pending !== event) return
+      pending = null
+      if (!enabled() || !current(event.scope)) return
+      lastRefresh = now()
+      refresh()
+    }, Math.max(160, Math.min(1200, lastRefresh + 1200 - now())))
+    event.handle?.unref?.()
+  }
+
+  function receive(message) {
+    if (message.method !== 'thread/name/updated' && message.method !== 'thread/project/updated'
+      && message.method !== 'thread/readState/changed') return false
+    const kind = inventorySignal(message)
+    if (kind && enabled() && accepts(message.params.threadId)) {
+      if (kind === 'receipt') receipt()
+      else metadata()
+    }
+    return true
+  }
+
+  return { receive, metadata, reset }
+}
+
 module.exports = {
+  codexInventoryMembershipReason,
+  createCodexInventorySignals,
   CODEX_DESKTOP_IPC_VERSIONS,
   CODEX_DESKTOP_STREAM_MAX_ENTRIES,
   codexDesktopIpcVersionAccepted,

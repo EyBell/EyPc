@@ -1955,7 +1955,13 @@ async function checkVerifiedInventorySharing(require, source) {
   const accountEnd = source.indexOf('\nfunction onCodexProcessEnd(', accountStart)
   const sourceInvalidations = []
   const pinReconciliations = []
+  const inventorySignals = require('./codex/desktop-protocol.cjs').createCodexInventorySignals({
+    enabled: () => true, accepts: () => true,
+    receipt: () => assert.fail('account events must not trigger a receipt read'),
+    scope: () => assert.fail('account events must not trigger a metadata read')
+  })
   const notification = new Script(`${source.slice(accountStart, accountEnd)}\nhandleCodexServerMessage`).runInNewContext({
+    codexInventorySignals: inventorySignals,
     codexRecord: value => value ?? {},
     invalidateCompanionCodexSource: reason => sourceInvalidations.push(reason),
     requestCodexPinReconciliation: (reason, options) => pinReconciliations.push([reason, options?.fence])

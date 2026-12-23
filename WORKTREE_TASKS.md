@@ -4,7 +4,7 @@
 
 ## 主目录待验
 
-用户从主目录 [L-发布清单](build/plugin.json) 所在的完整 `build/` 打包。加载后先核对 [L-主目录构建身份](vibe/specs/PROJECT_STATUS.md#desktop-recovery-261223)，再按 [L-直连与离线同步](docs/worktree-control/261223-eypc-sync.md#主目录实机验收)、[L-浮窗](docs/worktree-control/261120-eypc-float-card-compact.md#主目录实机验收) 和 [L-快捷键](docs/worktree-control/261120-eypc-shortcut-optimization.md#主目录实机验收) 验收。三项均可从主目录接续。
+用户从主目录 [L-发布清单](build/plugin.json) 所在的完整 `build/` 打包。加载后先核对 [L-主目录构建身份](vibe/specs/PROJECT_STATUS.md#events-release-261223)，再按 [L-直连与离线同步](docs/worktree-control/261223-eypc-sync.md#主目录实机验收)、[L-浮窗](docs/worktree-control/261120-eypc-float-card-compact.md#主目录实机验收) 和 [L-快捷键](docs/worktree-control/261120-eypc-shortcut-optimization.md#主目录实机验收) 验收。三项均可从主目录接续。
 
 ## 历史盘点
 

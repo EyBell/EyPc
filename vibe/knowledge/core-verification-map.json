@@ -152,6 +152,7 @@
         "scripts/build-isolated-utools.sh",
         "scripts/codex-build-stop.mjs",
         "scripts/validate-utools-runtime.mjs",
+        "tests/scripts/utoolsBuildManifest.test.ts",
         "tests/scripts/codexBuildStop.test.ts"
       ],
       "checks": [
@@ -509,6 +510,10 @@
       "paths": [
         "scripts/bench-codex-sync-cost.mjs",
         "scripts/bench-task-kernel-noop.mjs",
+        "tests/platform/codexIndexReuse.test.ts",
+        "tests/platform/codexToolOutput.test.ts",
+        "tests/platform/codexInventorySignals.test.ts",
+        "tests/platform/codexSqlAttachment.test.ts",
         "tests/platform/codexCpuHotPaths.test.ts",
         "scripts/bench-codex-rollout-cost.mjs"
       ],
@@ -940,6 +945,7 @@
       "id": "build-directory",
       "kind": "vitest",
       "files": [
+        "tests/scripts/utoolsBuildManifest.test.ts",
         "tests/scripts/codexBuildStop.test.ts"
       ]
     },
@@ -1050,6 +1056,10 @@
       "id": "resource-performance",
       "kind": "vitest",
       "files": [
+        "tests/platform/codexIndexReuse.test.ts",
+        "tests/platform/codexToolOutput.test.ts",
+        "tests/platform/codexInventorySignals.test.ts",
+        "tests/platform/codexSqlAttachment.test.ts",
         "tests/platform/codexCpuHotPaths.test.ts"
       ]
     },

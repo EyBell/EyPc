@@ -5,7 +5,7 @@
 const { setTimeout } = require('node:timers')
 const enabled = process.env?.EYPC_RESOURCE_METER !== '0'
 const counters = new Set([
-  'file', 'directory', 'stat', 'watchError', 'rollout', 'rebuild', 'connected', 'replay', 'manual',
+  'file', 'directory', 'stat', 'watchError', 'rollout', 'rebuild', 'connected', 'replay', 'manual', 'readState',
   'mergedWake', 'mergedTarget', 'mergedSql', 'pendingPeak', 'dropped', 'expired', 'superseded',
   'connectionChange', 'connectionFailed', 'reconnect', 'verified', 'disconnected', 'uncertain',
   'recentReads', 'indexReads', 'indexError', 'indexRows', 'changed', 'targeted', 'missing',

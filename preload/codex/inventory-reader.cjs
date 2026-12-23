@@ -6,9 +6,14 @@ const END = '\n__eypc_index_end__\n'
 const MAX_AGE = 30_000
 const IDLE = 2_000
 
-// Only the two fixed discovery SELECTs and the version probe are submitted.
+const ATTACHED_SIDES_SQL = `SELECT threads.id, attached_thread_parent_id AS parent, archived,
+  receipt.last_published_turn AS turnId, receipt.first_unread_turn IS NOT NULL AS unread
+  FROM threads LEFT JOIN thread_read_receipts AS receipt ON receipt.thread_id = threads.id
+  WHERE threads.thread_source = 'user' AND attached_thread_parent_id IS NOT NULL ORDER BY threads.id`
+
+// Only fixed discovery SELECTs and the version probe are submitted.
 // One request at a time, no wait queue, no transaction across requests. Full
-// roster witnesses and all other readers keep independent CLI processes.
+// roster witnesses and spawn proofs keep independent CLI processes.
 function createInventoryReader(spawn) {
   let channel, retryAt = 0
   function stop(c = channel, error) {
@@ -119,7 +124,21 @@ function createInventoryReader(spawn) {
       if (c) c.busy = false
     }
   }
-  return { read, close: () => stop() }
+  // Borrow only an idle, already-open discovery connection. Never share a
+  // result or version token: a new SELECT is required on both sides of a Turn.
+  function readAttached(bin, file, matches, deadline, max) {
+    const c = channel
+    if (!c || c.busy || c.bin !== bin || c.file !== file || Date.now() >= c.until
+      || process.env?.EYPC_RESOURCE_READER === '0' || process.env?.EYPC_RESOURCE_INDEX === '0'
+      || !matches(c.database)) return null
+    c.busy = true
+    return (async () => {
+      try { return await query(c, ATTACHED_SIDES_SQL, deadline, max) }
+      catch (error) { stop(c, error); throw error }
+      finally { c.busy = false }
+    })()
+  }
+  return { read, readAttached, close: () => stop() }
 }
 
-module.exports = { createInventoryReader }
+module.exports = { createInventoryReader, ATTACHED_SIDES_SQL }

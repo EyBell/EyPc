@@ -11,7 +11,7 @@ import { checkCompanionDiagnosticPrivacy } from './check-companion-diagnostic-pr
 import { checkCompanionNativeUnread } from './check-companion-native-unread.mjs'
 import { UTOOLS_PRELOAD_ASSETS, UTOOLS_PRELOAD_MODULE_ASSETS, UTOOLS_PRELOAD_MODULE_GROUPS } from './utools-preload-assets.mjs'
 import {
-  buildUtoolsRuntimeIdentity,
+  verifyUtoolsBuildManifest,
   RUNTIME_IDENTITY_REVISION
 } from './utools-runtime-identity.mjs'
 
@@ -130,7 +130,7 @@ assert(win32WindowModuleSource.includes('WINDOWS_ENUM_SCRIPT'), 'Win32 window mo
 assert(win32WindowModuleSource.includes('WINDOWS_TOPMOST_SCRIPT'), 'Win32 window module must own foreground/topmost behavior')
 
 const distRequire = createRequire(resolve(distDir, 'preload.js'))
-const expectedRuntimeIdentity = buildUtoolsRuntimeIdentity(root)
+const { identity: expectedRuntimeIdentity, summary } = verifyUtoolsBuildManifest(root)
 const actualRuntimeIdentity = distRequire('./runtime-identity.cjs')
 assert(actualRuntimeIdentity.revision === RUNTIME_IDENTITY_REVISION, 'runtime identity revision must be current')
 for (const field of [
@@ -390,14 +390,10 @@ const distPackageJson = readJson('package.json')
 assert(distPackageJson.type === 'commonjs', 'dist package.json type must be commonjs')
 assert(typeof pluginJson.version === 'string' && pluginJson.version.length > 0, 'plugin.json version must be a non-empty string')
 assert(actualRuntimeIdentity.packageVersion === pluginJson.version, 'runtime identity packageVersion must match plugin.json version')
-// The root entries are ignored Developer Tools runtime outputs. When present,
-// they must be byte-identical to the canonical dist entries so a root-based
-// uTools build cannot combine an old manifest with a current dist.
+// These ignored files are mandatory outputs, even when using build/ for release.
 for (const [relativePath, label] of [['plugin.json', 'root plugin.json'], ['runtime-identity.cjs', 'root runtime identity']]) {
   const rootPath = resolve(root, relativePath)
-  if (existsSync(rootPath)) {
-    assert(readFileSync(rootPath).equals(readFileSync(resolve(distDir, relativePath))), `${label} must match dist/${relativePath}`)
-  }
+  assert(readFileSync(rootPath).equals(readFileSync(resolve(distDir, relativePath))), `${label} must match dist/${relativePath}`)
 }
 assertRelativeFile(pluginJson, 'main')
 assertRelativeFile(pluginJson, 'logo')
@@ -693,5 +689,6 @@ for (const assetRoot of [resolve(root, 'preload'), distDir]) {
 }
 
 assertPublishDirectory()
+console.log(summary)
 
 console.log(`EyPc uTools validation passed · core ${actualRuntimeIdentity.coreVersionLabel} (${actualRuntimeIdentity.coreVersion}) · package ${actualRuntimeIdentity.packageVersion} · builtAt ${actualRuntimeIdentity.builtAtLocal} (${actualRuntimeIdentity.builtAt}) · ${actualRuntimeIdentity.hostAssetId} · ${actualRuntimeIdentity.rendererAssetId}`)

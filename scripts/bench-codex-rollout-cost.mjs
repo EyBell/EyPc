@@ -8,12 +8,12 @@ import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { performance } from 'node:perf_hooks'
 
-const root = fileURLToPath(new URL('..', import.meta.url))
+const root = process.cwd()
 assert.ok(process.argv[2], 'Specify the reference checkout')
 const prior = resolve(process.argv[2])
 assert.notEqual(prior, resolve(root))
 const MiB = 1024 ** 2
-function subject(dir) {
+function subject(dir, targeted = false) {
   const require = createRequire(resolve(dir, 'preload/index.js'))
   let buffer, stat, reads = 0, readBytes = 0, sequence = 0
   const fs = {
@@ -49,10 +49,30 @@ function subject(dir) {
   assert.ok(start > 0 && end > start)
   const decide = compileFunction(src.slice(start, end) + '\nreturn codexRolloutDecisionState',
     Object.keys(vars))(...Object.values(vars))
+  let lastRuntime, terminal
+  if (targeted) {
+    const first = src.indexOf('function codexTargetedRootTerminal(')
+    const last = src.indexOf('function codexThreadPersistedPlanLifecycle(', first)
+    assert.ok(first > 0 && last > first)
+    const env = { ...vars, codexDesktopBridge: null, codexRolloutRuntimeState: runtime,
+      codexRolloutProof: () => stat, codexSameRolloutProof: (a, b) => a === b,
+      codexRolloutRuntimeStateText: (...args) => (lastRuntime = runtime.codexRolloutRuntimeStateText(...args)) }
+    terminal = compileFunction(src.slice(first, last) + '\nreturn codexTargetedRootTerminal',
+      Object.keys(env))(...Object.values(env))
+  }
   return {
     step(frame) {
       buffer = frame.data
-      stat = { size: buffer.length, mtimeMs: ++sequence, ctimeMs: sequence, dev: 1, ino: frame.ino }
+      const version = frame.version ?? ++sequence
+      stat = { size: buffer.length, mtimeMs: version, ctimeMs: version, dev: 1, ino: frame.ino }
+      if (targeted) {
+        stat.candidate = 'fixture'
+        lastRuntime = null
+        const result = terminal({ id: 'fixture' }, { id: frame.turn, status: 'completed', completedAt: ts + 9,
+          statusRequestedAt: ts + 10 })
+        assert.ok(lastRuntime)
+        return { result, runtime: lastRuntime }
+      }
       const prev = vars.codexThreadPendingInputCache.get('synthetic')
       const state = decide('synthetic', stat, prev?.correlations, frame.append, frame.turn, prev)
       assert.ok(state)
@@ -80,18 +100,37 @@ function frames(base) {
     return { data, append: Buffer.byteLength(line), turn: i < 5 ? 'a' : i < 8 ? 'b' : 'c', ino: 1 }
   })
 }
+const spread = Array.from({ length: 850 }, (_, i) =>
+  row('event_msg', { type: 'agent_message', turn_id: 'a', message: ('阶段' + i).repeat(52) }, i)
+  + row('response_item', { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '编号🌳'.repeat(104) }] }, i)
+  + row('response_item', { type: 'reasoning', encrypted_content: 'B'.repeat(2550) }, i)
+  + output(i, 'sample'.repeat(126))).join('')
+const plain = Array.from({ length: 4710 }, (_, i) => row('event_msg', {
+  type: 'agent_reasoning', turn_id: 'a', text: 't'.repeat(841)
+}, i)).join('')
+const escapes = Array.from({ length: 510 }, (_, i) => output(i, 'a"Z\\'.repeat(1600))).join('')
 const summary = {}
-for (const [kind, base] of Object.entries({ tools: bulk, rotation: bulk, small: output(2, 'ordinary').repeat(12) })) {
+const rounds = 12 // Equal numbers of reference-first and candidate-first samples.
+const changedBulk = Buffer.from(bulk.replaceAll('接口返回-', '工具数据-'))
+assert.equal(changedBulk.length, Buffer.byteLength(bulk))
+for (const [kind, base] of Object.entries({ spread, plain, escapes, tools: bulk, rotation: bulk,
+  changedRotation: bulk, terminal: bulk, small: output(2, 'ordinary').repeat(12) })) {
   const rows = frames(base)
-  if (kind === 'rotation') rows.forEach((frame, i) => { frame.ino = i + 1 })
-  const ref = subject(prior), next = subject(root)
+  if (kind === 'rotation' || kind === 'changedRotation') rows.forEach((frame, i) => {
+    frame.ino = i + 1
+    // Also force cold validation at identical offsets on every rotation.
+    if (kind === 'changedRotation' && i % 2) changedBulk.copy(frame.data)
+  })
+  const ref = subject(prior, kind === 'terminal'), next = subject(root, kind === 'terminal')
   for (const frame of rows) assert.deepStrictEqual(next.step(frame), ref.step(frame))
   const samples = { reference: [], candidate: [] }
   const latencies = { reference: [], candidate: [] }
-  for (let round = 0; round < 5; ++round) {
+  const thread = { reference: [], candidate: [] }
+  for (let round = 0; round < rounds; ++round) {
     const pair = [['reference', ref], ['candidate', next]]
     for (const [key, impl] of round % 2 ? pair.reverse() : pair) {
       const start = process.cpuUsage()
+      const main = process.threadCpuUsage?.()
       for (const row of rows) {
         const at = performance.now()
         impl.step(row)
@@ -99,12 +138,42 @@ for (const [kind, base] of Object.entries({ tools: bulk, rotation: bulk, small: 
       }
       const cpu = process.cpuUsage(start)
       samples[key].push((cpu.user + cpu.system) / 1000)
+      if (main) {
+        const delta = process.threadCpuUsage(main)
+        thread[key].push((delta.user + delta.system) / 1000)
+      }
     }
   }
   const quantile = (arr, q) => +[...arr].sort((a, b) => a - b)[Math.ceil(arr.length * q) - 1].toFixed(3)
-  summary[kind] = { frames: rows.length, firstBytes: rows[0].data.length,
-    medianCpuMs: Object.values(samples).map(v => quantile(v, 0.5)),
+  const medians = groups => Object.values(groups).map(values => {
+    values.sort((a, b) => a - b)
+    return +((values[rounds / 2 - 1] + values[rounds / 2]) / 2).toFixed(3)
+  })
+  summary[kind] = { frames: rows.length, rounds, firstBytes: rows[0].data.length,
+    medianCpuMs: medians(samples),
+    ...(thread.reference.length ? { medianThreadCpuMs: medians(thread) } : {}),
     p95StepMs: Object.values(latencies).map(v => quantile(v, 0.95)),
     io: [ref.counters(), next.counters()] }
 }
+
+// Several task windows alternate with a hot one. Exact 4 MiB files keep
+// the decision, narrower plan reads and raw LRU pressure reproducible.
+function interleaved(dir) {
+  const instance = subject(dir)
+  const states = []
+  const file = Buffer.alloc(4 * MiB, 32)
+  const tail = Buffer.from('\n' + event('task_started', 'a', 1))
+  tail.copy(file, file.length - tail.length)
+  const slots = [1, 2]
+  for (let next = 3; next <= 12; next++) slots.push(1, next)
+  slots.push(1)
+  for (const ino of slots) {
+    states.push(instance.step({ data: file, ino, version: ino, append: tail.length, turn: 'a' }))
+  }
+  return { states, io: instance.counters() }
+}
+const before = interleaved(prior)
+const after = interleaved(root)
+assert.deepStrictEqual(after.states, before.states)
+summary.interleaved = { frames: before.states.length, io: [before.io, after.io] }
 console.log(JSON.stringify(summary))

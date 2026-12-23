@@ -26,6 +26,8 @@ npm run serve
 
 ## Runtime
 
+[L-主目录待发布记录](vibe/specs/PROJECT_STATUS.md#events-release-261223) 记录本次备用同步与构建清单变更、构建身份和安装后验收范围。
+
 最终交付前由主控按 [L-发布前自动归并](vibe/rules/documentation.md#release-integration) 核清本批来源，在主目录交付 `build/`。单独运行 Build 不改动分支。Serve 保留上次正式构建的 `build/` 目录。
 
 Use [public/plugin.json](public/plugin.json#L1) in uTools Developer Tools during development. `npm run build` emits the complete publishable plugin directory under `build/`. The internal Vite staging directory remains `dist/`.

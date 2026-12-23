@@ -24,9 +24,11 @@ const kernels = new Map()
 if (process.argv[2]) kernels.set('reference', loadKernel(process.argv[2]))
 kernels.set('current', loadKernel(target))
 const providers = { codex: true, claude: false, cursor: false, orca: false }
-const roots = 240
+// --large models 57 visible changes in 902 commits without real records.
+const large = process.argv.includes('--large')
+const roots = large ? 960 : 240
 const warmup = 40
-const rounds = 5
+const rounds = large ? 7 : 5
 
 function node(index, partial, completed = false) {
   const key = 'bench-' + index
@@ -137,17 +139,69 @@ function compareEveryRevision() {
   } finally { for (const kernel of instances) kernel.close() }
 }
 
-const summary = { node: process.version, roots, warmup, rounds, equalSteps: kernels.size === 2 ? compareEveryRevision() : 0, scenarios: [] }
-for (const mode of ['advancing', 'replay', 'mixed']) {
-  // Model the observed ratio only. The 26 completions use distinct roots
+// Exercise endpoint retention, side revocation and return, a complete
+// family, equal-size replacement and whole-family removal outside timing.
+function compareMembership() {
+  const row = (key, complete = false) => createEvidenceNodeV7({
+    provider: 'codex', key, family: key === 's' ? 'codex:r' : 'codex:' + key, role: key === 's' ? 'child' : 'root',
+    standaloneEligible: key !== 's', causalKey: 'turn-' + key, causalDomain: 'fixture',
+    metadata: { kind: key === 's' ? 'topology-child' : 'codex-thread', topologyComplete: complete, revisionAt: 100 },
+    observation: { kind: 'turn-running', authority: 'live-turn', exact: true, sequence: 100, turnStartedAt: 100, statusEnteredAt: 100 }
+  })
+  const edge = (generation) => ({ childKey: 's', parentKey: 'r', provider: 'codex', family: 'codex:r',
+    relation: 'side-thread', authority: 'fixture', exact: true, generation })
+
+  const instances = [...kernels.values()].map(create => create({ initialConfiguration: { enabled: true, providers }, now: () => 1000,
+      setTimeout: () => null, clearTimeout() {}, diagnosticTaskRef: (_, k) => k }))
+  let n = 0
+  const step = (keys, extra = {}, complete = false) => {
+    ++n
+    const generations = Object.fromEntries(lanes.map((lane) => [lane, n]))
+    const snapshots = instances.map(kernel => {
+      const batch = createEvidenceBatchV7({ provider: 'codex', laneGenerations: generations, health: 'ready',
+        nodes: keys.map(k => row(k, complete)), snapshotLanes: n === 1 ? lanes : [], completeLanes: n === 1 ? lanes : [],
+        relationsComplete: n === 1, ...extra })
+      const pkg = kernel.publishEvidence({ schema: revisions.draft, sourceTaskStateRevision: revisions.taskState, draftRevision: n,
+        producer: n === 1 ? 'host-preflight' : 'host-evidence', enabled: true, complete: true, providers,
+        sourceGenerations: { codex: n }, sourceLaneGenerations: { codex: generations }, evidenceBatches: { codex: batch },
+        providerHealth: { codex: { status: 'ready', generation: n, errorCode: '' } } })
+      assert.ok(pkg)
+      return { pkg, diag: kernel.diagnostics(), members: kernel.getCodexDiagnosticMembers(pkg),
+        checkpoints: ['r','s','cold','new'].map(k => kernel.getActivityCheckpoint(k)) }
+    })
+    assert.deepStrictEqual(snapshots[1], snapshots[0], 'step ' + n)
+    return snapshots[1]
+  }
+  try {
+    const first = step(['r','s','cold'], { relations: [edge(1)] })
+    assert.equal(first.members.get('r').length, 2)
+    assert.equal(step(['cold']).pkg.packageRevision, first.pkg.packageRevision)
+    assert.equal(step(['s']).members.get('r').length, 2)
+    assert.equal(step([], { removedRelationChildKeys: ['s'] }).members.get('r').length, 1)
+    assert.equal(step([], { relations: [edge(5)] }).members.get('r').length, 2)
+    assert.equal(step(['r'], {}, true).checkpoints[1], null)
+    assert.equal(step(['s'], { relations: [edge(7)] }).members.get('r').length, 2)
+    const replaced = step(['new'], { removedKeys: { membership: ['cold'] } })
+    assert.equal(replaced.checkpoints[2], null)
+    assert.ok(replaced.checkpoints[3])
+    assert.deepEqual(step([], { removedKeys: { membership: ['r'] } }).checkpoints.slice(0, 2), [null, null])
+    assert.equal(first.members.get('r').length, 2)
+  } finally { for (const kernel of instances) kernel.close() }
+  return n
+}
+
+const summary = { membershipSteps: kernels.size === 2 ? compareMembership() : 0, node: process.version, roots, warmup, rounds, equalSteps: kernels.size === 2 ? compareEveryRevision() : 0, scenarios: [] }
+for (const mode of large ? ['mixed'] : ['advancing', 'replay', 'mixed']) {
+  // Model the observed ratio only. Completions use distinct roots
   // outside the eight hot running tasks, with no recordings or host data.
-  const commits = mode === 'mixed' ? 908 : 120
-  const changes = mode === 'mixed' ? 26 : 0
+  const commits = mode === 'mixed' ? (large ? 902 : 908) : mode === 'replay' ? 2400 : 120
+  const changes = mode === 'mixed' ? (large ? 57 : 26) : 0
+  const interval = large ? 16 : 35
   const inputs = Array.from({ length: commits + warmup }, (_, i) => {
     const offset = i - warmup
-    const completed = mode === 'mixed' && offset >= 0 && offset % 35 === 0
-    const index = completed ? 8 + offset / 35 : mode === 'replay' ? 0 : i % 8
-    return draft(i + 2, mode === 'replay' ? 2 : i + 2, [node(index, true, completed)])
+    const completed = mode === 'mixed' && offset >= 0 && offset % interval === 0
+    const index = completed ? 8 + offset / interval : mode === 'replay' ? 0 : i % 8
+    return draft(i + 2, mode === 'replay' ? 2 : i + 2, [node(index, !large, completed)])
   })
   const results = new Map([...kernels.keys()].map(name => [name, []]))
   for (let round = 0; round < rounds; round++) {

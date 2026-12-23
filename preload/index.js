@@ -6047,7 +6047,7 @@ class CodexDesktopCompanionBridge {
     const signature = `${stat.ino}:${stat.size}:${stat.mtimeMs}`
     let runtime = tracker.interruptionRead?.signature === signature ? tracker.interruptionRead.runtime : null
     if (!runtime) {
-      runtime = codexRolloutRuntimeStateText(codexReadRolloutTail(candidate, stat, CODEX_ROLLOUT_PENDING_INPUT_TAIL_BYTES))
+      runtime = codexRolloutRuntimeStateText(codexReadRolloutTail(candidate, stat, CODEX_ROLLOUT_PENDING_INPUT_TAIL_BYTES, { decisionAppend: 0 }))
       const current = codexThreadRolloutCandidate({ path: candidate })
       if (!current || current.candidate !== candidate
         || `${current.stat.ino}:${current.stat.size}:${current.stat.mtimeMs}` !== signature) return false
@@ -8582,6 +8582,7 @@ function resetCodexThreadSessionState(options = {}) {
   codexActivityBridgeFingerprint = ''
   codexInventoryRefreshPending = false
   codexInventoryMembershipGeneration += 1
+  codexInventorySignals?.reset()
   codexPinObserver?.reset()
   codexInventoryMembershipReconcileInFlight = null
   codexInventoryMembershipReconcilePending = false
@@ -8693,18 +8694,14 @@ function codexArchivedActivityKey(threadId) {
   return known.key
 }
 
-function codexInventoryMembershipReason(value) {
-  return [
-    'watcher-event',
-    'index-candidate',
-    'state-file',
-    'stat-recovery',
-    'watcher-rebuilt',
-    'plugin-enter',
-    'desktop-ipc-connected',
-    'tasks-bootstrap'
-  ].includes(value) ? value : 'watcher-event'
-}
+const codexInventorySignals = codexDesktopProtocol?.createCodexInventorySignals?.({
+  enabled: codexInventoryMembershipEnabled, current: codexSnapshotScopeCurrent,
+  scope: () => ({ ...currentCodexInventoryScope(), listVersion: null }),
+  accepts: id => validCodexThreadId(id) && !codexRetiredThreadIds.has(id)
+    && !codexSubagentDiscovery?.codexIsInternalReviewThread?.(id),
+  receipt: () => codexWakeNativeInventory('readState'),
+  refresh: () => requestCodexInventoryMembershipReconciliation('watcher-event', { forceTasksOnly: true })
+})
 
 function codexInventoryMembershipEnabled() {
   const current = companionTaskKernel?.getPackage?.()
@@ -9349,7 +9346,7 @@ async function reconcileCodexInventoryMembership(reason, forceTasksOnly, scope) 
 
 function requestCodexInventoryMembershipReconciliation(reasonValue, options = {}) {
   if (!codexInventoryMembershipEnabled()) return false
-  const reason = codexInventoryMembershipReason(reasonValue)
+  const reason = codexDesktopProtocol?.codexInventoryMembershipReason?.(reasonValue) || 'watcher-event'
   const forceTasksOnly = options.forceTasksOnly === true
   const watchedChange = reason === 'watcher-event' || reason === 'stat-recovery'
   if (codexInventoryMembershipReconcileInFlight) {
@@ -9769,6 +9766,7 @@ function registerCodexLiveThreadMembership(thread, registry, project, desktop = 
 
 function handleCodexServerMessage(message) {
   if (!message || typeof message !== 'object' || typeof message.method !== 'string') return false
+  if (codexInventorySignals?.receive(message)) return true
   const method = message.method
   const params = codexRecord(message.params)
   if (method === 'account/updated') {
@@ -11383,7 +11381,7 @@ function codexTargetedRootTerminal(thread, turn, known, bridge = codexDesktopBri
   const cached = rollout && codexThreadPendingInputCache.get(rollout.candidate)
   const runtime = cached?.runtime?.observedTurnId === turn.id && codexSameRolloutProof(rollout, { candidate: rollout.candidate, ...cached })
     ? cached.runtime : rollout && codexRolloutRuntimeStateText(
-      codexReadRolloutTail(rollout.candidate, rollout, CODEX_ROLLOUT_PENDING_INPUT_TAIL_BYTES), 0, undefined, turn.id)
+      codexReadRolloutTail(rollout.candidate, rollout, CODEX_ROLLOUT_PENDING_INPUT_TAIL_BYTES, { decisionAppend: 0 }), 0, undefined, turn.id)
   if (rollout && !codexSameRolloutProof(rollout, codexRolloutProof(thread))) return null
   const terminal = codexRolloutRuntimeState?.codexRolloutTerminalForInventory?.(runtime, turn)
   if (terminal) return { turn: terminal, evidence: 'turn-completed' }
@@ -13765,7 +13763,7 @@ async function readCodexThreadTurnStatuses(rows, dirtyThreadIds = new Set(), sid
     }
     if (parentThreadId && turn.id && observedProof
       && (turn.status === 'completed' && !turn.completedAt || turn.status === 'interrupted' && !turn.interruptedAt)) {
-      const text = codexReadRolloutTail(observedProof.candidate, observedProof, CODEX_ROLLOUT_PENDING_INPUT_TAIL_BYTES)
+      const text = codexReadRolloutTail(observedProof.candidate, observedProof, CODEX_ROLLOUT_PENDING_INPUT_TAIL_BYTES, { decisionAppend: 0 })
       const runtime = codexRolloutRuntimeStateText(text)
       if (!beforeWriteCurrent() || !codexSameRolloutProof(observedProof, codexRolloutProof(thread))) return false
       if (runtime.turnId === turn.id && !runtime.turnOrderUnclear) {
@@ -17920,6 +17918,7 @@ try {
         unwatchFile: fs.unwatchFile?.bind(fs),
         statInterval: CODEX_NATIVE_STATE_RECOVERY_INTERVAL_MS,
         readDirectory: fs.readdirSync.bind(fs),
+        onSessionIndex: dir => { if (dir === codexNativeStatePaths().codexHome) codexInventorySignals?.metadata() },
         onChange: () => requestCodexPinReconciliation('state-file', { fence: false }),
         onWake: source => {
           codexWakeWatchedRolloutCandidates()
