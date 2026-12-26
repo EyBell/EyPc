@@ -26,7 +26,7 @@ export type CodexConfigFileState = 'loaded' | 'detected' | 'missing' | 'unreadab
 export type CodexConnectionState = 'not-checked' | 'connected' | 'failed'
 export type CodexLaunchMode = 'manual' | 'automatic' | 'legacy-fallback' | 'unknown'
 export type CodexManualLaunchPathState = 'not-configured' | 'valid' | 'invalid' | 'unavailable'
-export type CodexStatusFeedMode = 'desktop-live' | 'connector-fallback' | 'unavailable'
+export type CodexStatusFeedMode = 'desktop-live' | 'local-incremental' | 'connector-fallback' | 'unavailable'
 export type CodexTaskAuthority = 'live' | 'mixed' | 'inventory-only'
 export type CodexTaskTab = 'all' | 'input' | 'ongoing' | 'completed' | 'hidden' | 'projects'
 export type CodexVisibleTaskTab = Exclude<CodexTaskTab, 'all' | 'input'>
@@ -229,7 +229,7 @@ export type CodexThreadStatus = 'active' | 'idle' | 'notLoaded' | 'systemError'
 export type CodexThreadActiveFlag = 'waitingOnApproval' | 'waitingOnUserInput'
 export type CodexTurnStatus = 'completed' | 'interrupted' | 'failed' | 'inProgress'
 export type CodexTurnMode = 'plan' | 'default' | 'unknown'
-export type CodexDesktopBridgeState = 'not-checked' | 'connecting' | 'connected' | 'not-running' | 'incompatible' | 'failed'
+export type CodexDesktopBridgeState = 'not-checked' | 'connecting' | 'connected' | 'paused' | 'not-running' | 'incompatible' | 'failed'
 export type CodexStatusAuthority = 'desktop-live' | 'app-server-live' | 'persisted-decision' | 'connector' | 'unavailable'
 export type CodexUnreadAuthority = 'desktop-live' | 'desktop-persisted' | 'unavailable'
 export type CodexActivityEvidenceOrigin = 'connector' | 'initial-snapshot' | 'activity-event'
@@ -1656,11 +1656,11 @@ export function normalizeCodexEnvironment(value: unknown): CodexEnvironmentSnaps
     processState: enumValue(source.processState, ['running', 'not-running', 'unknown'] as const, 'unknown'),
     configState: enumValue(source.configState, ['loaded', 'detected', 'missing', 'unreadable', 'unknown'] as const, 'unknown'),
     connectionState: enumValue(source.connectionState, ['not-checked', 'connected', 'failed'] as const, 'not-checked'),
-    desktopBridgeState: enumValue(source.desktopBridgeState, ['not-checked', 'connecting', 'connected', 'not-running', 'incompatible', 'failed'] as const, 'not-checked'),
+    desktopBridgeState: enumValue(source.desktopBridgeState, ['not-checked', 'connecting', 'connected', 'paused', 'not-running', 'incompatible', 'failed'] as const, 'not-checked'),
     launchMode: enumValue(source.launchMode, ['manual', 'automatic', 'legacy-fallback', 'unknown'] as const, 'unknown'),
     manualLaunchPathState: enumValue(source.manualLaunchPathState, ['not-configured', 'valid', 'invalid', 'unavailable'] as const, 'unavailable'),
     launchCandidates,
-    statusFeedMode: enumValue(source.statusFeedMode, ['desktop-live', 'connector-fallback', 'unavailable'] as const, 'unavailable'),
+    statusFeedMode: enumValue(source.statusFeedMode, ['desktop-live', 'local-incremental', 'connector-fallback', 'unavailable'] as const, 'unavailable'),
     checkedAt: numberValue(source.checkedAt, 0),
     ...(source.codexhost && typeof source.codexhost === 'object' ? { codexhost: normalizeCodexhostEnvironment(source.codexhost) } : {}),
     ...(typeof source.errorCode === 'string' ? { errorCode: enumValue(source.errorCode, ['unsupported', 'unavailable', 'runtime-unavailable', 'not-authenticated', 'timeout', 'protocol-error', 'process-exited', 'open-failed'] as const, 'unavailable') } : {})

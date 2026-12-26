@@ -904,6 +904,7 @@ function loadCodexBridge(
   nativeHarness: {
     platform?: 'darwin' | 'win32'
     fileSystem?: Record<string, unknown>
+    legacyTransport?: boolean
     desktopRunning?: () => boolean
     sideInventory?: null | Array<{ id: string; parent: string; archived: 0 | 1 }>
   } = {}
@@ -1197,6 +1198,12 @@ function loadCodexBridge(
       // in for the module system, so it resolves those from `preload/` the way
       // the real one does. Naming each module here would mean every future
       // extraction breaks the run before anyone notices.
+      if (name.endsWith('/codex/desktop-ipc-endpoint.cjs') && (nativeHarness.legacyTransport ?? Boolean(desktopSocket))) {
+        const ipc = nodeRequire(resolve(TEST_PRELOAD_ROOT, 'codex/desktop-ipc-endpoint.cjs'))
+        // Only fixtures exercising IPC explicitly construct the legacy transport.
+        return { ...ipc, createCodexDesktopIpcEndpoint: (deps: object) =>
+          ipc.createCodexDesktopIpcEndpoint({ ...deps, enableTransport: true }) }
+      }
       if (name.startsWith('.')) return nodeRequire(resolve(TEST_PRELOAD_ROOT, name))
       throw new Error(`unexpected require: ${name}`)
     }
@@ -1235,6 +1242,7 @@ function loadCodexBridge(
       eypcPlatform: {
         codex: {
           readSnapshot(options: Record<string, unknown>): Promise<Record<string, any>>
+          inspectEnvironment(): Promise<Record<string, unknown>>
           readActivitySnapshot(options?: { phaseOnly?: boolean }): Promise<Record<string, any>>
           onActivityChanged(listener: (delta: Record<string, any>) => void): () => void
           openThread(actionAlias: string): Promise<Record<string, any>>
@@ -1333,6 +1341,32 @@ function loadCodexBridge(
       .get(`/tmp/.codex/${root}`)?.interval || 0
   }
 }
+
+
+it('overlaps archive proof with the cold index and keeps the complete active fallback', async () => {
+  const child = new FakeCodexProcess()
+  child.heldMethods.add('thread/list')
+  const { bridge } = loadCodexBridge(child)
+  const pages = () => child.writes.filter(frame => frame.method === 'thread/list')
+  try {
+    const read = bridge.readSnapshot({ includeQuota: false, includeConfig: false, includeThreads: true })
+    await vi.waitFor(() => expect(pages()).toHaveLength(2), { timeout: 1500 })
+    const indexed = pages().find(frame => frame.params?.useStateDbOnly)
+    const archive = pages().find(frame => frame.params?.archived)
+    expect(indexed?.params?.archived).toBe(false)
+    expect(archive).toBeDefined()
+    child.heldMethods.delete('thread/list')
+    // Archive arrives before the index. The unproven index cannot replace the active list.
+    for (const frame of [archive!, indexed!]) {
+      child.stdout.emit('data', JSON.stringify({ id: frame.id, result: { data: [] } }) + '\n')
+    }
+    const result = await read
+    expect(result).toMatchObject({ ok: true, value: { completeness: 'verified' } })
+    expect(result.value.threads).toHaveLength(FIXED_THREAD_IDS.length)
+    expect(pages().filter(frame => frame.params?.archived)).toHaveLength(1)
+    expect(pages().filter(frame => !frame.params?.archived && !frame.params?.useStateDbOnly)).toHaveLength(1)
+  } finally { bridge.close() }
+})
 
 describe('targeted inventory expiry', () => {
   async function fixture() {
@@ -3258,7 +3292,11 @@ draft: v7EvidenceDraft({
 
   it('allows a later external archive after local verify-1 proved the task was still unarchived', async () => {
     const child = new FakeCodexProcess()
-    const context = loadCodexBridge(child)
+    // Exercise the post-write check on the independent path. The running
+    // desktop guard has a separate test proving that no write is issued.
+    const context = loadCodexBridge(child, undefined, null, false, true, null, false, undefined, null, {
+      desktopRunning: () => false
+    })
     const baseline = await context.bridge.readSnapshot({ includeQuota: false, includeConfig: false, includeThreads: true })
     const completed = baseline.value.threads[3]
     seedSingleCodexKernelTask(context, baseline, completed)
@@ -5147,6 +5185,53 @@ draft: v7EvidenceDraft({
     bridge.close()
   })
 
+  it.each(['file', 'stdio'])('keeps every incremental request edge after a %s start without repaging on duplicate stat notifications', async (source) => {
+    const child = new FakeCodexProcess()
+    const id = FIXED_THREAD_IDS[3]
+    child.statusOverrides.set(id, 'active')
+    child.inProgressTurnIds.add(id)
+    const turn_id = 'turn-' + id
+    const startedAt = source === 'file' ? 1_900_000_100 : 1_900_000_000
+    let text = JSON.stringify({ timestamp: new Date(startedAt * 1000).toISOString(), type: 'event_msg',
+      payload: { type: 'task_started', turn_id, started_at: startedAt } }) + '\n'
+    child.rolloutTexts.set(id, source === 'file' ? JSON.stringify({ type: 'turn_context', payload: { id: 'seed' } }) : text)
+    const context = loadCodexBridge(child)
+    const { bridge, triggerRolloutRecoveryCheck } = context
+    const key = crypto.createHash('sha256').update(id).digest('hex').slice(0, 32)
+    const kernel = context.platform.companionKernel
+    kernel.attach({ enabled: true, providers: { codex: true, claude: false } })
+    const current = () => kernel.getPackage().tasks.find((entry: Record<string, any>) => entry.key === key)
+    const pages = () => child.writes.filter((r) => r.method === 'thread/list').length
+    await waitForColdInventory(() => expect(current()).toMatchObject({ phase: 'unknown', freshness: 'verifying' }))
+    if (source === 'file') {
+      child.rolloutTexts.set(id, text)
+      triggerRolloutRecoveryCheck(id)
+    } else {
+      child.stdout.emit('data', JSON.stringify({
+        method: 'turn/started', params: { threadId: id, turn: { id: turn_id, status: 'inProgress', startedAt } }
+      }) + '\n')
+    }
+    await vi.waitFor(() => expect(current()?.phase).toBe('running'))
+    await vi.waitFor(() => expect(context.native.companionHostReconciliationPending()).toBe(false))
+    const start = pages()
+    try {
+      for (let edge = 0; edge < 40; edge++) {
+        const open = edge % 2 === 0
+        const call_id = 'edge-' + Math.floor(edge / 2)
+        const payload = open ? { type: 'function_call', name: 'request_user_input', call_id }
+          : { type: 'function_call_output', call_id, output: 'ok' }
+        text += JSON.stringify({ timestamp: new Date((startedAt + edge + 1) * 1000).toISOString(), type: 'response_item', payload: { ...payload, turn_id } }) + '\n'
+        child.rolloutTexts.set(id, text)
+        triggerRolloutRecoveryCheck(id)
+        const phase = open ? 'waiting-input' : 'running'
+        await vi.waitFor(() => expect(current()?.phase, 'edge ' + edge).toBe(phase), { timeout: 1000, interval: 5 })
+        for (let repeat = 0; repeat < 25; repeat++) triggerRolloutRecoveryCheck(id)
+        expect(current()?.phase, 'edge ' + edge).toBe(phase)
+      }
+      expect(pages()).toBe(start)
+    } finally { bridge.close() }
+  })
+
   it('recovers both rollout waiting edges through the Host stat watcher when the file callback is dropped', async () => {
     const child = new FakeCodexProcess()
     child.interruptedTurnIds.add(FIXED_THREAD_IDS[3])
@@ -5439,7 +5524,7 @@ draft: v7EvidenceDraft({
 
   it('uses the desktop bridge watchdog and confirms a payload-less completion with one targeted Turn read', async () => {
     const child = new FakeCodexProcess()
-    const { bridge } = loadCodexBridge(child)
+    const { bridge } = loadCodexBridge(child, undefined, null, false, true, null, false, undefined, null, { legacyTransport: true })
     const baseline = await bridge.readSnapshot({ includeQuota: false, includeConfig: false, includeThreads: true })
     expect(baseline).toMatchObject({ ok: true, value: { completeness: 'verified' } })
     const writesBeforeActivity = child.writes.length
@@ -10305,6 +10390,53 @@ draft: v7EvidenceDraft({
     context.bridge.close()
   })
 
+  it('uses local changes with a live stdio server and never dials a discoverable desktop socket by default', async () => {
+    const child = new FakeCodexProcess()
+    const socket = new FakeCodexDesktopSocket()
+    const opened = vi.spyOn(socket, 'open')
+    const { bridge } = loadCodexBridge(child, undefined, socket, false, true, null, false, undefined, null, {
+      legacyTransport: false, desktopRunning: () => true
+    })
+    try {
+      const baseline = await bridge.readSnapshot({ includeQuota: false, includeConfig: false, includeThreads: true })
+      expect(baseline.value.completeness).toBe('verified')
+      for (let pass = 0; pass < 3; pass++) {
+        expect(await bridge.inspectEnvironment()).toMatchObject({
+          connectionState: 'connected', desktopBridgeState: 'paused', statusFeedMode: 'local-incremental'
+        })
+        const fresh = await bridge.readActivitySnapshot()
+        expect(fresh.value.desktopBridgeState).toBe('paused')
+        expect(fresh.value.entries).toHaveLength(5)
+      }
+      const deltas: Array<Record<string, any>> = []
+      const stop = bridge.onActivityChanged((delta) => deltas.push(delta))
+      child.stdout.emit('data', JSON.stringify({ method: 'thread/status/changed', params: {
+        threadId: FIXED_THREAD_IDS[0], status: { type: 'active', activeFlags: [] }
+      } }) + '\n')
+      expect(deltas.at(-1)).toMatchObject({
+        desktopBridgeState: 'paused', inventoryChanged: false,
+        entries: [{ key: baseline.value.threads[0].key, statusAuthority: 'app-server-live', status: 'active' }]
+      })
+      stop()
+      const completed = baseline.value.threads[3]
+      child.archiveThreadId = FIXED_THREAD_IDS[3]
+      child.archiveThreadStatus = 'notLoaded'
+      child.archiveThreadRecency = completed.updatedAt
+      await expect(bridge.archiveThread(completed.actionAlias, {
+        expectedUpdatedAt: completed.updatedAt, expectedRevisionAt: completed.lastTurnCompletedAt,
+        expectedCompletionAt: completed.lastTurnCompletedAt, expectedLastTurnStartedAt: completed.lastTurnStartedAt,
+        expectedSourceFingerprint: baseline.value.sourceFingerprint, evidence: 'completed',
+        operationId: 'archive-local-guard-0001', source: 'archive-button'
+      })).resolves.toMatchObject({ outcome: 'failed', errorCode: 'archive-desktop-state-indeterminate' })
+      expect(child.writes.filter(frame => frame.method === 'thread/archive')).toEqual([])
+      expect(child.writes.some(frame => frame.method === 'thread/turns/list')).toBe(true)
+      expect(opened).not.toHaveBeenCalled()
+      expect(socket.writes).toEqual([])
+    } finally {
+      bridge.close()
+    }
+  })
+
   it('keeps the task when the delayed second server verification contradicts the first', async () => {
     const child = new FakeCodexProcess()
     const context = loadCodexBridge(child, undefined, null, false, true, null, false, undefined, null, {
@@ -12251,7 +12383,8 @@ draft: v7EvidenceDraft({
     const commands = execFile.mock.calls.map(call => call[0])
     expect(commands.filter(command => command !== '/usr/bin/pgrep')).toEqual(['/usr/sbin/scutil', '/usr/bin/curl', 'ps'])
     const desktop = execFile.mock.calls.filter(call => call[0] === '/usr/bin/pgrep')
-    expect(desktop.map(call => call[1])).toEqual(Array(3).fill([['-x', 'Codex'], ['-x', 'ChatGPT']]).flat())
+    // Normal reads never probe either desktop executable when IPC is paused.
+    expect(desktop).toEqual([])
     expect(child.writes.map((frame) => frame.method)).toEqual(expect.arrayContaining([
       'initialize',
       'initialized',

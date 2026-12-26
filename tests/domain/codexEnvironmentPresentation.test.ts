@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   emptyCodexEnvironment,
+  normalizeCodexEnvironment,
   type CodexActivityDecisionDiagnostics,
   type CodexEnvironmentSnapshotV1
 } from '../../src/domain/codex'
@@ -44,6 +45,21 @@ function environment(patch: Partial<CodexEnvironmentSnapshotV1> = {}): CodexEnvi
 }
 
 describe('Codex environment presentation', () => {
+  it('keeps a paused desktop transport distinct from an unavailable server and from live desktop evidence', () => {
+    const snapshot = normalizeCodexEnvironment(environment({
+      connectionState: 'connected', desktopBridgeState: 'paused', statusFeedMode: 'local-incremental'
+    }))
+    expect(snapshot).toMatchObject({ desktopBridgeState: 'paused', statusFeedMode: 'local-incremental' })
+    const presentation = buildCodexEnvironmentPresentation(snapshot, DECISIONS)
+    expect(presentation.diagnostic).toMatchObject({ tone: 'ready', title: 'Codex 本地增量同步已就绪', role: 'status' })
+    expect(Object.fromEntries(presentation.rows.map(row => [row.label, row.value]))).toMatchObject({
+      桌面实时桥: '已暂停 · 本地增量同步', 状态来源: '本地增量同步'
+    })
+    expect(codexConnectionStatusLabel({ ...snapshot, statusFeedMode: snapshot.statusFeedMode!, quotaStatus: 'ok', refreshing: false })).toBe('数据连接器已连接 · 本地增量同步')
+    expect(buildCodexEnvironmentPresentation({ ...snapshot, connectionState: 'failed', errorCode: 'timeout' }, DECISIONS)
+      .diagnostic.tone).toBe('warning')
+  })
+
   it.each([
     ['invalid manual path', { checking: true, manualLaunchPathState: 'invalid' }, 'error', '手动 Codex CLI 位置不可用'],
     ['checking', { checking: true, checkedAt: 0 }, 'checking', '正在核查 Codex 环境'],

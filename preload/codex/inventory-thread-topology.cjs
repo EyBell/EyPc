@@ -18,30 +18,362 @@ const { isSubAgentThreadSource, codexCoverageParent } = require('./subagent-disc
 
 const CODEX_INVENTORY_THREAD_TOPOLOGY_REVISION = 'codex-inventory-thread-topology-v1'
 
+function codexPrimeCandidates(sample, cutoff, limit) {
+  const priority = [...sample.rows.values()].filter(row => row.archived === 0 && row.kind !== 'guardian_review'
+    && (row.unread === 1 && row.kind !== 'subagent' || row.pinned === 1
+      || Math.max(row.updatedMs || row.updatedSecond * 1_000, row.recency || 0) >= cutoff))
+  priority.sort((left, right) => (right.updatedMs || right.updatedSecond * 1_000)
+    - (left.updatedMs || left.updatedSecond * 1_000))
+  return priority.slice(0, limit)
+}
+
 // Hints only control scheduling. The read still has to prove every edge
 // and the project before publishing. An unknown root gets its own lane.
-function codexTakeRootBatch(pending, limit, parentOf, index) {
+// Account for each complete family at dispatch. The maps stay independent:
+// a slow RPC in one family cannot hold a second family's publication.
+// With four lanes of four, each budget starts at 16. A verified foreground
+// batch costs its size in members and two operation units (normally 8 reads).
+// All charges live until settlement. Unverified work reserves a full lane.
+const batchCost = new WeakMap()
+function remainingCapacity(reads, lanes, limit) {
+  let members = limit * lanes
+  let operations = members
+  for (const targets of reads.values()) {
+    const cost = batchCost.get(targets)
+    members -= cost?.members ?? limit
+    operations -= cost?.operations ?? limit
+  }
+  return { members, operations }
+}
+
+// Extra operations share the existing member budget, never the background
+// reserve. Require a cluster of successful overlapping foreground replies
+// on this exact pipe and generation. A fast write alone proves nothing.
+const replyWindows = new WeakMap()
+function matchesScope(window, scope) {
+  return window && scope && window.domain === scope.domain && window.stream === scope.stream
+    && window.session === scope.session && window.epoch === scope.providerEpoch && window.bridge === scope.bridge
+}
+
+function codexObserveReply(input, targets, at) {
+  const cost = batchCost.get(targets)
+  if (!cost?.root || cost.observed || !input || cost.input !== input || targets.size !== 1) return
+  cost.observed = true
+  const target = targets.get(cost.root)
+  if (input.writableNeedDrain !== false || !target?.scope || !target.requestedAt || target.expired
+    || !Number.isFinite(at) || !Number.isFinite(target.requestedAt)
+    || !(target.requestedAt >= cost.start && at > target.requestedAt && at - cost.start <= 500)
+    || target.requestedAt - cost.start > 40) {
+    const previous = replyWindows.get(input)
+    if (previous) previous.proven = 0
+    return
+  }
+  const scope = target.scope
+  let window = replyWindows.get(input)
+  if (!matchesScope(window, scope) || at < window.last || at - window.last > 500) {
+    window = { domain: scope.domain, stream: scope.stream, session: scope.session, epoch: scope.providerEpoch, bridge: scope.bridge,
+      recent: [], times: [], last: at, checked: at, until: 0, proven: 0 }
+    replyWindows.set(input, window)
+  }
+  window.last = at
+  if (window.tail) window.tail.released = window.tail.wave.delete(targets)
+  const recent = window.recent
+  window.times.push(at - cost.start)
+  if (window.times.length > 12) window.times.shift()
+  window.proven = timedWrite(target, cost, at) ? Math.min(window.times.length, window.proven + 1) : 0
+  recent.push({ at, sent: target.requestedAt, start: cost.start })
+  if (recent.length > 4) recent.shift()
+  if (recent.length === 4 && at - recent[0].at <= 75 && recent.every(r => r.sent <= recent[0].at)) window.until = at + 350
+}
+
+// Submission and write completion are distinct. Only the latter is a
+// receipt. A missing submission timestamp never qualifies the higher tier.
+function timedWrite(target, cost, now) {
+  const { statusRequestedAt: submitted, requestedAt: sent } = target
+  return !target.expired && !target.cancelled && !target.settled
+    && !target.hint && !target.registryRetry && target.background === false
+    && Number.isFinite(submitted) && Number.isFinite(sent) && cost.start <= submitted
+    && Number.isFinite(target.queuedAt) && target.queuedAt <= cost.start && sent - target.queuedAt < 1000
+    && submitted <= sent && sent <= now && sent - cost.start <= 40
+}
+
+// Beyond the original eleven require recent independently acknowledged
+// completions, an actual backlog and multiple observed stragglers. Keep
+// two physical member slots free. Only this millisecond's submissions
+// may still be awaiting receipts, up to three including this grant.
+function denseRoom(reads, drain, window) {
+  const { recent, times } = window
+  if (!Number.isFinite(drain.now) || !window.bridge || window.bridge.streamGeneration !== window.stream
+    || typeof window.domain !== 'string' || !window.domain
+    || ![window.session, window.epoch, window.stream].every(n => Number.isSafeInteger(n) && n >= 0)
+    || recent.length !== 4 || window.proven < times.length || drain.now - window.last > 100
+    || recent[3].at - recent[1].at > 125 || recent[2].sent > recent[1].at || recent[3].sent > recent[1].at) return false
+  // A single abnormally short response must not make every other sample slow.
+  const fast = times.slice().sort((a, b) => a - b)[2]
+  if (!recent.some(r => drain.now - r.start <= fast * 1.5)) return false
+  let slow = times.filter(ms => ms >= fast * 2).length
+  let unsent = 0
+  for (const batch of reads.values()) {
+    const cost = batchCost.get(batch)
+    const target = batch.get(cost.root)
+    if (target.requestedAt === 0 && cost.start === drain.now && target.statusRequestedAt === undefined
+      && drain.now - target.queuedAt < 1000) unsent++
+    else if (!timedWrite(target, cost, drain.now)) return false
+    if (drain.now - cost.start >= fast * 2) slow++
+  }
+  // Four slow operations justify lane 12, five lane 13, six lane 14.
+  return unsent < 3 && slow >= reads.size - 7
+}
+
+function canLend(reads, drain) {
+  const { input, now, waiting } = drain
+  const window = replyWindows.get(input)
+  if (!window) return false
+  if (!Number.isFinite(now) || now < window.last
+    || input.writableNeedDrain !== false || input.destroyed || input.writable === false || input.writableEnded) {
+    window.proven = 0
+    return false
+  }
+  if (now < window.checked) window.proven = 0
+  window.checked = now
+  // A queue shorter than four cannot open a lane. Only replace a
+  // successful departure from the same previously full wave.
+  const refill = waiting > 0 && waiting < 4 && reads.size === 13 && window.tail?.released && waiting === window.tail.count
+  if (!(waiting >= 4 || refill) || !(reads.size >= 8 && reads.size < 14)
+    || now >= window.until || window.times.length < 6) return false
+  let sent = 0
+  for (const batch of reads.values()) {
+    const cost = batchCost.get(batch)
+    const target = cost?.root && batch.get(cost.root)
+    if (refill && !window.tail.wave.has(batch)) return false
+    if (!target || batch.size !== 1 || cost.input !== input || !matchesScope(window, target.scope) || target.expired
+      || !(now >= cost.start && now - cost.start <= 500)
+      || (target.requestedAt || now) - cost.start > 40
+      || target.requestedAt && !(target.requestedAt >= cost.start && target.requestedAt <= now)) return false
+    if (target.requestedAt) sent++
+  }
+  return sent >= 4 && (reads.size < 11 || denseRoom(reads, drain, window))
+}
+
+// Demand must justify the additional reader even after previous loans.
+// Include the current service wave and the delay of a pending straggler.
+function needsReader(pending, reads, index, parentOf, drain) {
+  if (index?.complete !== true) return false
+  const { now, input } = drain
+  const { times, tail } = replyWindows.get(input)
+  if (pending.length < 4 && (drain.waiting !== pending.length || !tail?.released
+    || pending.some(([id, target]) => tail.queued.get(target) !== id))) return false
+  const mean = times.reduce((total, ms) => total + ms, 0) / times.length
+  // Reserve one observed slow-response spread for a straggler in the tail.
+  let longest = Math.max(...times)
+  for (const batch of reads.values()) longest = Math.max(longest, now - batchCost.get(batch).start)
+  const spread = longest - Math.min(...times)
+  if (spread < mean / 4) return false
+  const ids = new Set()
+  function independent(id, target) {
+    const row = index.rows.get(id)
+    if (ids.has(id) || target.background !== false || target.hint || target.registryRetry
+      || target.expired || target.settled || target.cancelled
+      || !Number.isFinite(target.queuedAt) || target.queuedAt > now
+      || (target.firstTurnUntil && (!Number.isFinite(target.firstTurnUntil) || target.firstTurnUntil <= target.queuedAt))
+      || row?.archived !== 0 || (row.kind !== 'user' && row.kind !== 'agent_created_thread')
+      || (row.id !== undefined && row.id !== id) || row.spawnParent || row.attachedParent || parentOf(id)
+      || hasIndexedChild(id, index.rows, drain)) return false
+    ids.add(id)
+    return true
+  }
+  for (const batch of reads.values()) {
+    for (const [id, target] of batch) if (!independent(id, target)) return false
+  }
+  let atRisk = false
+  for (let i = 0; i < pending.length; i++) {
+    const [id, target] = pending[i]
+    if (reads.size >= 11 && (target.requestedAt !== 0 || target.statusRequestedAt !== undefined)) return false
+    if (target.requestedAt || !independent(id, target)) return false
+    const left = 1000 - (now - target.queuedAt)
+    if (left <= 0) return false
+    if (spread + mean * (1 + (i + 1) / reads.size) >= left) atRisk = true
+  }
+  return atRisk
+}
+
+function codexHasRoom(reads, lanes, limit, drain = {}) {
+  const free = remainingCapacity(reads, lanes, limit)
+  return free.members > 0 && (free.operations >= Math.ceil(limit / 2)
+    || (lanes === 4 && limit === 4 && canLend(reads, drain)))
+}
+
+// The extra flexibility applies only to an indexed foreground root and
+// unambiguous direct members. Keep the old charge for partial, conflicting
+// and indirect families, even when a scheduling hint found a common root.
+function directFamily(root, picks, pending, index, parentOf) {
+  const row = index?.complete === true && index.rows?.get(root)
+  if (row?.archived !== 0 || (row.kind !== 'user' && row.kind !== 'agent_created_thread')
+    || (row.id !== undefined && row.id !== root) || row.attachedParent || row.spawnParent || parentOf(root)) return false
+  for (const i of picks) {
+    const key = pending[i][0]
+    const member = index.rows.get(key)
+    if (!member || (member.id !== undefined && member.id !== key)) return false
+    if (key === root) continue
+    const live = parentOf(key)
+    if ((member.attachedParent || member.spawnParent) !== root
+      || (member.spawnParent && member.spawnParent !== root) || (live && live !== root)) return false
+  }
+  return true
+}
+
+// A first Turn without a file hint can borrow only for a standalone indexed
+// root. Recheck reverse edges, including live side links outside this priority
+// group. Neither the deadline nor any admission evidence is changed here.
+// The caller supplies a new object for each synchronous drain. Never
+// attach an inverse map to the index itself: the next drain must see
+// replacements and in-place repairs even if size and identity did not change.
+function hasIndexedChild(id, rows, drain) {
+  if (drain.rows !== rows) {
+    const parents = new Set()
+    for (const row of rows.values()) {
+      if (!row) return true
+      if (row.attachedParent) parents.add(row.attachedParent)
+      if (row.spawnParent) parents.add(row.spawnParent)
+    }
+    drain.parents = parents
+    drain.rows = rows
+  }
+  return drain.parents.has(id)
+}
+
+function standaloneFirstTurn(id, target, index, parentOf, pending, reads, drain) {
+  if (target.background !== false || target.hint || target.registryRetry || target.requestedAt
+    || !Number.isFinite(target.queuedAt) || !Number.isFinite(target.firstTurnUntil)
+    || target.firstTurnUntil <= target.queuedAt || index?.complete !== true) return false
+  if (hasIndexedChild(id, index.rows, drain)) return false
+  for (const [key] of pending) if (parentOf(key) === id) return false
+  for (const batch of reads.values()) {
+    for (const key of batch.keys()) if (key === id || parentOf(key) === id) return false
+  }
+  return true
+}
+
+// The priority sort ties old foreground work with first-turn wakes. Once
+// the head has actually missed dispatch, let one still-timely wake pass.
+// Charge the full four units and never displace the same head twice.
+const yieldedHeads = new WeakSet()
+function urgentPosition(pending, reads, index, parentOf, drain, backlog) {
+  const [old, head] = pending[0]
+  const { now, input } = drain
+  if (head.expired !== true || head.hint || head.firstTurnUntil || head.registryRetry
+    || head.cancelled || head.settled || head.requestedAt !== 0 || head.statusRequestedAt !== undefined || yieldedHeads.has(head)
+    || !Number.isFinite(now) || !Number.isFinite(head.queuedAt) || now - head.queuedAt < 1000
+    || index?.complete !== true || input?.writableNeedDrain !== false
+    || input.destroyed || input.writable === false || input.writableEnded) return 0
+  // One overdue item is not enough to hold an empty lane open. Require
+  // an expired prefix covering all but one lane of the member budget, or
+  // a same-pipe read already beyond the healthy service window.
+  const stalled = [...reads.values()].some(batch => {
+    const cost = batchCost.get(batch)
+    return cost?.input === input && now - cost.start >= 500
+  })
+  if (!stalled && (pending.length <= backlog || !pending.slice(0, backlog).every(([, t]) =>
+    t.expired === true && Number.isFinite(t.queuedAt) && now - t.queuedAt >= 1000))) return 0
+  const pos = pending.findIndex(([, t]) => t.hint)
+  if (pos < 1) return 0
+  const [id, target] = pending[pos]
+  const observed = target.hint.observedAt
+  if (!Number.isFinite(observed) || observed > now || now - observed >= 1000
+    || !Number.isFinite(target.firstTurnUntil) || target.firstTurnUntil <= target.queuedAt
+    || !Number.isFinite(target.queuedAt) || target.queuedAt > now || now - target.queuedAt >= 1000
+    || target.background !== false || target.registryRetry || target.expired
+    || target.requestedAt !== 0 || target.statusRequestedAt !== undefined || target.cancelled || target.settled || !directFamily(id, [pos], pending, index, parentOf)
+    || !directFamily(old, [0], pending, index, parentOf)
+    || hasIndexedChild(old, index.rows, drain) || hasIndexedChild(id, index.rows, drain)) return 0
+  const related = key => {
+    const parent = parentOf(key)
+    return parent === id || parent === old
+  }
+  for (const [key, t] of pending) if (related(key) || (key === id && t !== target)) return 0
+  for (const batch of reads.values()) {
+    if (batch.has(id) || batch.has(old)) return 0
+    for (const key of batch.keys()) if (related(key)) return 0
+  }
+  return pos
+}
+
+function codexTakeRootBatch(pending, limit, parentOf, index, reads = [], lanes = 4, drain = {}) {
+  const free = remainingCapacity(reads, lanes - (pending[0][1].background ? 2 : 0), limit)
+  const minimum = Math.ceil(limit / 2)
+  const extra = free.operations < minimum
+  if (free.members < 1 || extra && (lanes !== 4 || limit !== 4 || pending[0][1].background
+    || !canLend(reads, drain) || !needsReader(pending, reads, index, parentOf, drain))) return null
+  if (!extra && free.members >= limit && lanes === 4 && limit === 4
+    && pending.length > 1 && pending[0][1].background === false) {
+    const pos = urgentPosition(pending, reads, index, parentOf, drain, (lanes - 1) * limit)
+    if (pos) {
+      if (free.operations < limit) return null
+      yieldedHeads.add(pending[0][1])
+      const result = new Map(pending.splice(pos, 1))
+      batchCost.set(result, { members: limit, operations: limit })
+      return result
+    }
+  }
+  const known = ([key, target]) => {
+    const row = index?.complete === true && index.rows?.get(key)
+    return row && row.archived === 0 && ['user', 'agent_created_thread', 'subagent'].includes(row.kind)
+      && !target.hint && !target.registryRetry && !target.firstTurnUntil
+  }
+  let small = known(pending[0])
   const rootHint = (id) => {
-    const seen = new Set()
+    let seen
     let current = id
-    while (seen.size < 8 && !seen.has(current)) {
-      seen.add(current)
-      const row = index?.rows.get(current)
+    for (;;) {
+      const row = index?.rows?.get(current)
       const parent = row?.attachedParent || row?.spawnParent || parentOf(current)
       if (!parent) return current
+      // Standalone roots need no cycle tracking.
+      seen ??= new Set()
+      seen.add(current)
+      if (seen.size === 8 || seen.has(parent)) return id
       current = parent
     }
-    return id
   }
-  const [id, first] = pending.shift()
-  const root = rootHint(id)
-  const result = new Map([[id, first]])
-  for (let i = 0; i < pending.length && result.size < limit;) {
+  const [id, first] = pending[0]
+  // For a loan, needsReader just proved that all live and queued IDs are
+  // distinct standalone roots. Reuse that proof only within this call.
+  const root = extra ? id : rootHint(id)
+  const picks = [0]
+  for (let i = 1; !extra && i < pending.length && picks.length < limit; i++) {
     const [key, target] = pending[i]
     if (target.background !== first.background) break
-    if (rootHint(key) !== root) { i++; continue }
-    pending.splice(i, 1)
-    result.set(key, target)
+    if (rootHint(key) !== root) continue
+    picks.push(i)
+    small &&= known(pending[i])
+  }
+  const firstTurn = picks.length === 1 && first.firstTurnUntil && root === id
+  const direct = first.background === false && (small || firstTurn)
+    && directFamily(root, picks, pending, index, parentOf)
+  const borrow = direct && (small || extra || standaloneFirstTurn(id, first, index, parentOf, pending, reads, drain))
+  // Keep the original reservation for background or uncertain families.
+  // Only foreground batches with a proved index may use complementary slack.
+  const reserve = small ? Math.max(minimum, picks.length) : limit
+  const cost = borrow
+    ? { members: picks.length, operations: minimum }
+    : { members: reserve, operations: reserve }
+  // Never split or skip the head family to occupy the last few places.
+  if (cost.members > free.members || !extra && cost.operations > free.operations) return null
+  if (borrow && picks.length === 1 && root === id && !first.requestedAt && Number.isFinite(drain.now)) {
+    cost.root = id
+    cost.input = drain.input
+    cost.start = drain.now
+  }
+  if (extra && !cost.root) return null
+  const result = new Map(picks.map(i => pending[i]))
+  for (let i = picks.length - 1; i >= 0; i--) pending.splice(picks[i], 1)
+  batchCost.set(result, cost)
+  if (extra && reads.size === 13) {
+    // Do not retain targets after settlement or accept newly queued work.
+    replyWindows.get(drain.input).tail = pending.length && pending.length < 4
+      ? { wave: new WeakSet([...reads.values(), result]), released: false, count: pending.length,
+          queued: new WeakMap(pending.map(([id, target]) => [target, id])) }
+      : null
   }
   return result
 }
@@ -472,6 +804,9 @@ function createCodexInventoryThreadTopology(dependencies = {}) {
   return {
     revision: CODEX_INVENTORY_THREAD_TOPOLOGY_REVISION,
     codexRetainMissingRoots,
+    codexPrimeCandidates,
+    codexHasRoom,
+    codexObserveReply,
     codexTakeRootBatch,
     codexTargetedProjectConflicts,
     codexUnlistedRootIds,

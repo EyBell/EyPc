@@ -3,7 +3,7 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, posix } from 'node:path'
 import { runInNewContext } from 'node:vm'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 const require = createRequire(import.meta.url)
 const { createCodexSubagentDiscovery } = require('../../preload/codex/subagent-discovery.cjs')
@@ -149,22 +149,23 @@ describe('native inventory identity and freshness', () => {
 
 describe('native project snapshot reuse', () => {
   function setup() {
-    let stamp = 1
+    let stamp = 1, changed = 1, projections = 0
     let tableMissing = false
     let changes: Record<string, unknown> = {}
     let count = 0
-    const primary = '/fixture/root.json'
+    let primary = '/fixture/root.json'
+    let file = '', backup = ''
     const registry = createCodexNativeRegistry({
       fs: {
-        statSync: () => ({ isFile: () => true, dev: 3, ino: 2, birthtimeMs: 7, size: 10, mtimeMs: stamp, ctimeMs: stamp }),
-        readFileSync: () => JSON.stringify({
+        statSync: () => ({ isFile: () => true, dev: 3, ino: 2, birthtimeMs: 7, size: 10, mtimeMs: stamp, ctimeMs: changed }),
+        readFileSync: (name: string) => (name.endsWith('.bak') ? backup : file) || JSON.stringify({
           'local-projects': {}, 'thread-project-assignments': {}, 'project-order': [],
           'projectless-thread-ids': [id], 'pinned-thread-ids': [other]
         })
       },
       getPrimaryPath: () => primary, codexError: (code: string) => Object.assign(new Error(code), { code }),
       codexRecord: (x: unknown) => x || {}, codexNativeString: (x: unknown) => typeof x === 'string' ? x : '',
-      validCodexThreadId: Boolean, codexNormalizeNativeRoot: (s: string) => s,
+      validCodexThreadId: Boolean, codexNormalizeNativeRoot: (s: string) => { projections++; return s },
       DatabaseSync: class {
         prepare() {
           return { all() {
@@ -183,12 +184,73 @@ describe('native project snapshot reuse', () => {
     })
     return {
       count: () => count,
+      projections: () => projections,
+      settings(text: string, bak = '', path = primary) { file = text; backup = bak; primary = path },
+      replace(data: Record<string, unknown>) { changes = data; changed++ },
       setMissing(missing: boolean) { tableMissing = missing; stamp++ },
       change(data: Record<string, unknown>) { changes = data; stamp++ },
       read: (includeThreadPins = false) => registry.readCodexNativeRegistry({ refresh: true, includeThreadPins }),
       direct: () => registry.readCodexNativeRegistry()
     }
   }
+
+  it('checks the database on every change but only projects the same validated settings once', async () => {
+    const api = setup()
+    const first = await api.read()
+    const projections = api.projections()
+    first.projects[0].roots.length = 0
+    api.change({})
+    const next = await api.read()
+    expect(api.count()).toBe(2)
+    expect(next.projects[0].roots).toEqual(['/p'])
+    expect(api.projections()).toBe(projections)
+    api.replace({ 'local-projects': { p: { name: 'C', id: 'p', rootPaths: ['/z'] } } })
+    expect((await api.read()).projects[0].roots).toEqual(['/z'])
+    expect(api.count()).toBe(3)
+    api.replace({ 'project-order': 3 })
+    await expect(api.read()).rejects.toThrow('protocol-error')
+  })
+
+  it('rejects a same-length rewrite with preserved mtime even on a primed database', async () => {
+    const api = setup()
+    await api.read()
+    api.replace({ 'thread-project-assignments': { [other]: { projectId: 'p' } } })
+    const next = await api.read()
+    expect([...next.assignments.keys()]).toEqual([other])
+    expect(api.count()).toBe(2)
+  })
+
+  it('validates fallback text on every read and isolates backups, bindings, pins and mutable maps', async () => {
+    const api = setup()
+    api.setMissing(true)
+    const text = JSON.stringify({
+      'local-projects': { p: { name: 'A', id: 'p', rootPaths: ['/a'] } },
+      'thread-project-assignments': { [id]: { projectId: 'p' } },
+      'project-order': ['p'], 'pinned-thread-ids': [id], 'projectless-thread-ids': []
+    })
+    const replacement = text.replace('/a', '/b')
+    api.settings(text)
+    const first = await api.read()
+    const projected = api.projections()
+    first.projects[0].roots.push('/c')
+    first.assignments.clear()
+    expect(api.direct().projects[0].roots).toEqual(['/a'])
+    expect(api.direct().assignments.get(id)).toBe('p')
+    expect(api.projections()).toBe(projected)
+    expect([...((await api.read(true)).pinnedThreadOrder.keys())]).toEqual([id])
+    api.settings(replacement)
+    expect(api.direct().projects[0].roots).toEqual(['/b'])
+    api.settings('{', text)
+    expect(api.direct().projects[0].roots).toEqual(['/a'])
+    api.settings('{', '{')
+    expect(() => api.direct()).toThrow('protocol-error')
+    const count = api.projections()
+    api.settings(text, '', '/fixture/elsewhere.json')
+    expect((await api.read()).projects[0].roots).toEqual(['/a'])
+    expect(api.projections()).toBeGreaterThan(count)
+    api.setMissing(false)
+    expect((await api.read()).projects[0].roots).toEqual(['/p'])
+  })
 
   it('falls back to the file when the settings table disappears and recovers on replacement', async () => {
     const api = setup()
@@ -253,6 +315,102 @@ it('keeps cross-realm objects, cycles, shared members and revision isolation in 
   expect(copy.graph.get(copy.list[0]).getTime()).toBe(125)
   copy.list[0].status = 'completed'
   expect(original.list[0].status).toBe('pending')
+})
+
+describe('rollout decision filters', () => {
+  const { createRolloutLines } = require('../../preload/codex/rollout-lines.cjs')
+  const { createCodexRolloutEvidence } = require('../../preload/codex/rollout-evidence.cjs')
+  const { createCodexRolloutRuntimeState } = require('../../preload/codex/rollout-runtime-state.cjs')
+  const record = (value: unknown) => value && typeof value === 'object' ? value : {}
+  const evidence = createCodexRolloutEvidence({ record, timestampMs: Number })
+  const runtime = createCodexRolloutRuntimeState({ record, rolloutTimestampMs: evidence.codexRolloutTimestampMs })
+  const stamp = 1712345678000
+  const row = (type: string, payload: object, n = 0) => JSON.stringify({ timestamp: stamp + n, type, payload })
+  const event = (type: string, fields = {}, n = 0) => row('event_msg', { type, turn_id: 'a', ...fields }, n)
+  const pad = '样本🌿'.repeat(128)
+  const noise = event('token_count', { pad })
+  const start = event('task_started')
+  const call = row('response_item', { type: 'function_call', turn_id: 'a', call_id: 'q', name: 'request_user_input' }, 1)
+  const answer = row('response_item', { type: 'function_call_output', turn_id: 'a', call_id: 'q' }, 2)
+  const plan = event('item_completed', { item: { type: 'Plan', id: 'p' } }, 3)
+
+  function reduce(text: string, append: number, reader?: any) {
+    // Cold inventory asks for Plan before input. A negative result belongs
+    // only to its reducer unless the entire record is provably irrelevant.
+    const cold = evidence.codexRolloutPendingPlanStateText(text, reader)
+    const input = evidence.codexRolloutPendingUserInputStateText(text, undefined, 'a', undefined, undefined, false, undefined, undefined, reader)
+    const state = runtime.codexRolloutRuntimeStateText(text, append, undefined, 'a', reader)
+    const warm = evidence.codexRolloutPendingPlanStateText(text, reader)
+    reader?.finish()
+    return { cold, input, state, warm }
+  }
+
+  it('avoids parsing inert records without moving UTF-8 append edges or losing a blocking call after Plan', () => {
+    const tail = '\r\n' + noise + '\n' + row('turn_context', { pad })
+    const text = start + '\n' + call + tail
+    // Runtime keeps CR on the preceding row. Its suffix starts at LF.
+    const bytes = Buffer.byteLength(tail.slice(1))
+    const reader = createRolloutLines().reader()
+    const parse = vi.spyOn(JSON, 'parse')
+    let result, count
+    try {
+      result = reduce(text, bytes, reader)
+      count = parse.mock.calls.length
+    } finally { parse.mockRestore() }
+    expect(result).toEqual(reduce(text, bytes))
+    expect(count).toBe(2)
+    expect(result.input.pending).toBe(true)
+    expect(result.state.appended).toBeUndefined()
+    expect(reduce(text, bytes + 1, reader).state.appended).toBe(true)
+    expect(reduce(text + '\n' + answer, 1, reader).input.pending).toBe(false)
+  })
+
+  it('parses duplicate or escaped types, ignores malformed records and does not cache an equal-width replacement', () => {
+    const reader = createRolloutLines().reader()
+    const changed = noise.replace('token_count', 'task_started').replace('"pad"', '"id"')
+    const duplicate = noise.replace('"token_count"', '"token_count","type":"task_complete"')
+    const hidden = noise.replace('"token_count"', '"token_count","t\\u0079pe":"turn_\\u0061borted"')
+    const alternate = noise.replace('"token_count"', '"token_count","type":"item_completed","item":{"type":"Plan","id":"p"}')
+    expect(Buffer.byteLength(changed)).toBe(Buffer.byteLength(noise))
+    expect(reader.parse(noise, 1)).toBeUndefined()
+    expect(reader.parse(changed, 1)).toEqual(JSON.parse(changed))
+    for (const line of [noise, changed, duplicate, hidden, alternate, duplicate.slice(0, -1)]) {
+      const text = start + '\r\n' + line
+      expect(reduce(text, 1, reader)).toEqual(reduce(text, 1))
+    }
+    expect(reduce(start + '\n' + hidden, 1, reader).state.phase).toBe('interrupted')
+    expect(reduce(start + '\n' + duplicate, 1, reader).state.phase).toBe('completed')
+    expect(reduce(alternate, 1, reader).warm.planReady).toBe(true)
+  })
+
+  it('keeps the full parser for late metadata and picks up a following same-turn request', () => {
+    const prefix = event('agent_message', { message: 'x'.repeat(17000) })
+    const text = [start, prefix, noise, call].join('\n')
+    const result = reduce(text, 1, createRolloutLines().reader())
+    expect(result).toEqual(reduce(text, 1))
+    expect(result.input.pending).toBe(true)
+    expect(result.state.appended).toBe(true)
+  })
+
+  it('preserves old-prefix calls, user replies, Plan execution and late foreign terminals beyond the parse cache', () => {
+    const suffix = '\n'.repeat(16384)
+    const late = event('task_complete', { turn_id: 'older', started_at: stamp - 1000 }, 4)
+    const continuation = row('response_item', { type: 'message', role: 'user', content: [] }, 5)
+    const next = event('task_started', { turn_id: 'b', collaboration_mode_kind: 'default' }, 6)
+    const patch = event('patch_apply_begin', { turn_id: 'b' }, 7)
+    const cases = [[start, call, late], [start, call, answer], [start, call, continuation],
+      [start, call, continuation.replace('"user"', '"\\u0075ser"')], [start, plan, next, patch],
+      [start, plan, next, patch.replace('patch_apply_begin', 'patch_apply_end')]]
+    const results = cases.map(rows => {
+      const text = rows.join('\n') + suffix
+      const current = reduce(text, 1, createRolloutLines().reader())
+      expect(current).toEqual(reduce(text, 1))
+      return current
+    })
+    expect(results.map(r => r.input.pending)).toEqual([true, false, false, false, false, false])
+    expect(results[0].state.phase).toBe('active')
+    expect(results.slice(-2).every(r => r.warm.planClearReason === 'execution-start')).toBe(true)
+  })
 })
 
 describe('bounded fallback evidence windows', () => {
@@ -394,6 +552,36 @@ describe('bounded fallback evidence windows', () => {
     expect(reads).toHaveLength(5)
   })
 
+  it('evicts the old inode of an interleaved writer before an unrelated hot tail', () => {
+    const MiB = 1024 ** 2
+    const stat = { dev: 1, ino: 1, mtimeMs: 1, ctimeMs: 1, size: 0 }
+    const reads: string[] = []
+    const source = line(huge, 'b')
+    const changed = source.replace('response_item', 'different_tag')
+    const reader = createCodexNativeStatePaths({ process, path: posix, os: {}, fs: {
+      openSync: (key: string) => key, closeSync() {}, fstatSync: () => stat,
+      readSync(key: string, dst: Buffer, offset: number, length: number) {
+        reads.push(key)
+        const body = key === 'b' && stat.ino === 2 ? changed : line(huge, key)
+        const suffix = Buffer.from('\n' + body + '\n')
+        suffix.copy(dst, offset + length - suffix.length)
+        return length
+      }
+    } })
+    function read(key: string, ino = 1) {
+      const size = key === 'a' ? 4 * MiB : MiB
+      stat.size = size + 1
+      stat.ino = ino
+      return reader.readRolloutTail(key, stat, size, { decisionAppend: 0 })
+    }
+    for (const key of ['a', 'b', 'c', 'd', 'e']) expect(read(key)).toBe(line('', key) + '\n')
+    expect(read('b', 2) === changed + '\n').toBe(true)
+    expect(read('a')).toBe(line('', 'a') + '\n')
+    expect(reads).toEqual(['a', 'b', 'c', 'd', 'e', 'b'])
+    expect(read('b', 3)).toBe(line('', 'b') + '\n')
+    expect(reads).toHaveLength(7)
+  })
+
   it('keeps byte-checked misses separate from the 512 useful range slots', () => {
     const miss = line('"'.repeat(2300)) + '\n'
     const raw = miss.repeat(515)
@@ -489,5 +677,218 @@ describe('bounded fallback evidence windows', () => {
     v.write(text + '!\n')
     expect(v.read()).toBe(prefix + line('') + '\n!\n')
     expect(v.reads.at(-1)).toBe(Buffer.byteLength(text + '!\n'))
+  })
+})
+
+// Exercise the real pending map, drain and deadline paths without a live Host.
+describe('targeted inventory startup bursts', () => {
+  function queueFixture() {
+    const { createFirstTurnScheduling } = require('../../preload/codex/first-turn-scheduling.cjs')
+    const { createCodexInventoryThreadTopology } = require('../../preload/codex/inventory-thread-topology.cjs')
+    const source = fs.readFileSync('preload/index.js', 'utf8')
+    const code = (from: string, until: string) => source.slice(source.indexOf('function ' + from + '('), source.indexOf('function ' + until + '('))
+    const work: Array<() => void> = []
+    const pending = new Map<string, any>()
+    const inFlight = new Map()
+    const deadlines: Array<() => void> = []
+    const dispatched: string[][] = []
+    const releases: Array<() => void> = []
+    const expired: string[] = []
+    const parents = new Map<string, string>()
+    const scheduler = createFirstTurnScheduling({ reads: inFlight, scopeCurrent: () => true })
+    let checks = 0
+    const enqueue = (task: () => void) => work.push(task)
+    const context: any = {
+      validCodexThreadId: Boolean, codexInventoryMembershipEnabled: () => true,
+      codexTargetedInventoryPending: pending, codexTargetedInventoryReads: inFlight,
+      codexSnapshotScopeCurrent: () => true, currentCodexInventoryScope: () => ({}),
+      codexRetiredThreadIds: new Map(), codexSubagentDiscovery: null, resourceUsage: null,
+      codexEnsureDesktopBridge: () => { checks++ }, codexSideParentThreadId: (key: string) => parents.get(key),
+      codexNativeInventorySample: null, codexFirstTurns: scheduler, codexActivityInventory: new Map(),
+      codexWatchedRolloutCandidates: new Map(), codexTargetedInventoryFences: new Map(),
+      codexRolloutDecisionTrackers: new Map(), CODEX_WATCHED_ROLLOUT_LIMIT: 100,
+      CODEX_TARGETED_INVENTORY_BATCH_LIMIT: 4, CODEX_TARGETED_INVENTORY_BATCH_SIZE: 4,
+      CODEX_INVENTORY_RECHECK_DEADLINE_MS: 1000, queueMicrotask: enqueue,
+      setTimeout: (f: () => void) => { deadlines.push(f); return {} },
+      recordCodexTargetedInventoryDispatch: (key: string) => expired.push(key),
+      codexInventoryThreadTopologyModule: createCodexInventoryThreadTopology({
+        record: Object, validThreadId: Boolean, nativeString: String
+      }),
+      recoverCodexTargetedInventory: (batch: Map<string, any>) => {
+        dispatched.push([...batch.keys()])
+        for (const item of batch.values()) item.requestedAt = Date.now()
+        return new Promise<void>(resolve => releases.push(resolve))
+      }
+    }
+    runInNewContext(code('queueCodexTargetedInventoryRead', 'codexHotUpdateConnectionEvidence')
+      + code('drainCodexTargetedInventoryReads', 'codexForgetExternallyArchivedThread'), context)
+    return {
+      pending, dispatched, expired, parents, checks: () => checks, deadlines,
+      queue: (key: string, background = true) => context.queueCodexTargetedInventoryRead(key, undefined, Date.now(), background),
+      flush: () => { while (work.length) work.shift()!() },
+      finish: async () => { while (releases.length) { releases.shift()!(); await new Promise<void>(resolve => setImmediate(resolve)) } }
+    }
+  }
+
+  it('drains a burst once and retains all background deadlines and foreground slots', async () => {
+    const f = queueFixture()
+    for (let k = 0; k < 96; k++) {
+      f.parents.set('side' + k, 'root' + Math.floor(k / 24))
+      expect(f.queue('side' + k)).toBe(true)
+    }
+    f.flush()
+    expect(f.checks()).toBe(1)
+    expect(f.dispatched.map(batch => batch.length)).toEqual([4, 4])
+    expect(f.deadlines).toHaveLength(96)
+    expect(f.queue('hot', false)).toBe(true)
+    expect(f.queue('side95', false)).toBe(true)
+    f.flush()
+    expect(f.dispatched.slice(2).flat().sort()).toEqual(['hot', 'side95'])
+    expect(f.dispatched).toHaveLength(4)
+    for (const expire of f.deadlines) expire()
+    expect(f.expired).toHaveLength(87)
+    expect(f.expired).not.toContain('side95')
+    await f.finish()
+    expect(f.pending.size).toBe(0)
+    expect(f.dispatched.flat()).toHaveLength(97)
+    expect(new Set(f.dispatched.flat()).size).toBe(97)
+  })
+
+  it('clears the scheduled flag before draining, including after an empty or reset queue', async () => {
+    const f = queueFixture()
+    f.queue('old')
+    f.pending.clear()
+    f.flush()
+    f.queue('new', false)
+    f.flush()
+    expect(f.dispatched).toEqual([['new']])
+    await f.finish()
+  })
+})
+
+describe('targeted ancestry reads in one recovery', () => {
+  function setup() {
+    const parent = id
+    const ids = Array.from({ length: 12 }, (_, i) => id.slice(0, -4) + String(i + 20).padStart(4, '0'))
+    let inode = 1
+    const pending: Array<{ selected: string[]; timeout: number; complete: (err?: Error, raw?: string) => void }> = []
+    const subject = createCodexSubagentDiscovery({
+      path: posix, validThreadId: Boolean, sqliteBin: 'fixture',
+      fs: { readdirSync: () => ['state_5.sqlite'], statSync: () => ({ dev: 1, ino: inode }) },
+      execFile: (_bin: string, args: string[], options: { timeout: number }, cb: (err: Error | null, result: string) => void) => {
+        expect(args[0]).toBe('-readonly')
+        const selected = ids.filter(key => args[3].includes(key))
+        const raw = JSON.stringify(selected.map(key => ({ id: key, parent, childArchived: 0, parentArchived: 0 })))
+        pending.push({ selected, timeout: options.timeout, complete: (err, data) => cb(err || null, data ?? raw) })
+      }
+    })
+    const proofs = new Map()
+    const read = (i: number, valid = () => true, group = proofs, mayBatch = true) => subject.codexTargetedSpawnMember({
+      id: ids[i], parentThreadId: parent, threadSource: 'subagent'
+    }, '/synthetic', valid, group, mayBatch)
+    return {
+      parent, ids, pending, proofs, read, subject,
+      replace: () => { inode++ }, tick: () => new Promise<void>(resolve => setImmediate(resolve))
+    }
+  }
+
+  it('dispatches single-target recoveries immediately without a microtask', async () => {
+    const { read, pending, ids } = setup()
+    const work = read(0, () => true, new Map(), false)
+    expect(pending.map(p => p.selected)).toEqual([[ids[0]]])
+    pending[0].complete()
+    expect((await work).id).toBe(ids[0])
+  })
+
+  it('submits one initial lookup per synchronous group and a fresh independent closing proof', async () => {
+    const { read, pending, proofs, ids, tick, subject } = setup()
+    const work = [read(0), read(1), read(2), read(3)]
+    await tick()
+    expect(pending.map(p => p.selected)).toEqual([ids.slice(0, 4)])
+    const follow = read(0)
+    const otherGroup = read(4, () => true, new Map())
+    await tick()
+    expect(pending.map(p => p.selected)).toEqual([ids.slice(0, 4), [ids[0]], [ids[4]]])
+    for (const job of pending) job.complete()
+    expect((await Promise.all([...work, follow, otherGroup])).every(Boolean)).toBe(true)
+    expect([...proofs.keys()].sort()).toEqual(ids.slice(0, 4))
+    const verify = subject.codexTargetedSpawnEdges('/synthetic', ids.slice(0, 4), () => true)
+    await tick()
+    expect(pending).toHaveLength(4)
+    pending[3].complete(undefined, '[]')
+    expect([...(await verify).parents.values()]).toEqual([null, null, null, null])
+  })
+
+  it('keeps a revoked sibling out without suppressing a current member', async () => {
+    const { pending, read, proofs, ids, tick } = setup()
+    let current = true
+    const first = read(0, () => current)
+    const second = read(1)
+    current = false
+    await tick()
+    for (const job of pending) job.complete()
+    expect(await first).toBeNull()
+    expect((await second).id).toBe(ids[1])
+    expect([...proofs.keys()]).toEqual([ids[1]])
+  })
+
+  it.each(['rotate', 'reset'])('rejects stale shared reads after %s and starts independently', async mode => {
+    const { pending, read, proofs, ids, subject, replace, tick } = setup()
+    const old = [read(0), read(1)]
+    if (mode === 'reset') subject.codexResetSubagentDiscovery()
+    else replace()
+    const next = read(2)
+    await tick()
+    for (const job of pending) job.complete()
+    expect(await Promise.all(old)).toEqual([null, null])
+    expect((await next).id).toBe(ids[2])
+    expect([...proofs.keys()]).toEqual([ids[2]])
+  })
+
+  it('never reuses data across a database change during I/O or a late revocation', async () => {
+    const { read, pending, replace, proofs, tick, ids } = setup()
+    const stale = [read(0), read(1)]
+    await tick()
+    replace()
+    pending[0].complete()
+    expect(await Promise.all(stale)).toEqual([null, null])
+    let current = true
+    const next = [read(2, () => current), read(3)]
+    await tick()
+    current = false
+    pending[1].complete()
+    const result = await Promise.all(next)
+    expect(result[0]).toBeNull()
+    expect(result[1].id).toBe(ids[3])
+    expect([...proofs.keys()]).toEqual([ids[3]])
+  })
+
+  it('bounds a recovery group and never fans out after a timeout', async () => {
+    const { read, pending, proofs, tick, ids } = setup()
+    const work = ids.map((_, index) => read(index))
+    await tick()
+    expect(pending.map(p => p.selected.length)).toEqual([4, 4, 4])
+    for (const p of pending) p.complete(Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' }))
+    expect(await Promise.all(work)).toEqual(ids.map(() => null))
+    expect(pending).toHaveLength(3)
+    expect(proofs.size).toBe(0)
+  })
+
+  it('falls back independently within the same deadline for a malformed shared response', async () => {
+    const { pending, read, proofs, ids, tick } = setup()
+    const first = read(0), second = read(1)
+    await tick()
+    expect(pending).toHaveLength(1)
+    pending[0].complete(undefined, '[')
+    await tick()
+    expect(pending).toHaveLength(3)
+    for (const task of pending.slice(1)) {
+      expect(task.timeout).toBeGreaterThan(0)
+      expect(task.timeout).toBeLessThanOrEqual(1500)
+      task.complete(undefined, task.selected[0] === ids[0] ? 'not-json' : undefined)
+    }
+    expect(await first).toBeNull()
+    expect((await second).id).toBe(ids[1])
+    expect([...proofs.keys()]).toEqual([ids[1]])
   })
 })

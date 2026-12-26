@@ -332,13 +332,30 @@ function createCodexRuntimeDiagnostics(dependencies) {
     })
   }
 
+  // During an inventory wave several independent workers call start with
+  // the exact same live server. Share only a successful launch check for one
+  // projection slice. The weak key is the scan, never a thread or response.
+  const checkedLaunch = new WeakMap()
   async function request(method, params, timeoutMs, isCurrent, observation) {
     let phase = 'startup'
     try {
-      await startCodexServer()
-      if (isCurrent?.() === false) return null
+      const scope = observation?.coldScope
+      const ready = scope && typeof scope === 'object' && typeof isCurrent === 'function'
+        && typeof observation.coldCurrent === 'function'
+        && (method === 'thread/turns/list' || method === 'thread/goal/get')
+        && dependencies.inventoryReady?.()
+      const cached = ready && checkedLaunch.get(scope)
+      const at = ready && now()
+      const reuse = cached && cached.ready === ready && at >= cached.at && at - cached.at < 16
+      if (reuse) await ready
+      else {
+        if (cached) checkedLaunch.delete(scope)
+        await startCodexServer()
+      }
+      if (isCurrent?.() === false || (ready && dependencies.inventoryReady() !== ready)) return null
+      if (ready && !reuse) checkedLaunch.set(scope, { ready, at })
       phase = 'thread-list'
-      return await sendCodexRpc(method, params, timeoutMs, observation)
+      return await sendCodexRpc(method, params, timeoutMs, observation, isCurrent)
     } catch (error) {
       const failure = captureFailure(error, { stage: 'app-server', category: 'request-failed' })
       if (['thread/resume', 'turn/start', 'thread/goal/set'].includes(method)) {

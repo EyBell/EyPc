@@ -136,34 +136,58 @@ function createCodexNativeStatePaths(dependencies = {}) {
     }
     let descriptor
     let buffer
+    // One fixed reason per failed sample. Keep paths, errors and bytes out
+    // of the existing aggregate. A failed sample must not advance the cache.
+    let failure = 'tailBufferError'
     try {
       buffer = clearedBuffer?.length === needed ? clearedBuffer : undefined
       clearedBuffer = undefined
       buffer ||= Buffer.alloc(needed)
+      failure = 'tailOpenError'
       descriptor = fs.openSync(candidate, 'r')
+      failure = 'tailReadError'
       // Wider plan/question windows on the *same* file version only need
       // the uncovered prefix. Never assume a growing file is append-only.
       const reuse = current && Number.isFinite(stat.ctimeMs) ? cached.buffer.length : 0
       const bytesRead = fs.readSync(descriptor, buffer, 0, needed - reuse, stat.size - needed)
       usage.count('tailReads')
       usage.count('tailBytes', bytesRead)
-      if (bytesRead !== needed - reuse) { usage.count('tailErrors'); return '' }
+      if (bytesRead !== needed - reuse) {
+        usage.count('tailErrors')
+        usage.count('tailShort')
+        return ''
+      }
+      failure = 'tailStatError'
       const after = typeof fs.fstatSync === 'function' ? fs.fstatSync(descriptor) : fs.statSync(candidate)
       if (after?.dev !== stat.dev || after?.ino !== stat.ino || after?.size !== stat.size || after?.mtimeMs !== stat.mtimeMs
         || (Number.isFinite(stat.ctimeMs) && after.ctimeMs !== stat.ctimeMs)) {
         usage.count('tailErrors')
+        usage.count('tailChanged')
         return ''
       }
+      failure = 'tailBufferError'
       if (reuse) cached.buffer.copy(buffer, needed - reuse)
     } catch {
       usage.count('tailErrors')
+      usage.count(failure)
       return ''
     } finally {
       try { if (descriptor !== undefined) fs.closeSync(descriptor) } catch {}
     }
     // Even after rotation the previous window can supply candidate offsets.
     // Only use them against newly read, individually byte-verified lines.
-    const prior = cached || (lastTailKey?.startsWith(`${candidate}\0`) ? tailSamples.get(lastTailKey) : undefined)
+    const prefix = `${candidate}\0`
+    let previousKey = lastTailKey?.startsWith(prefix) ? lastTailKey : undefined
+    if (!cached && !previousKey && tailSamples.size > 1) {
+      // Interleaved writers can rotate before the next observation of this
+      // path. Bound the search even when the cache holds many tiny files.
+      let checked = 0
+      for (const key of tailSamples.keys()) {
+        if (key.startsWith(prefix)) { previousKey = key; break }
+        if (++checked === 8) break
+      }
+    }
+    const prior = cached || tailSamples.get(previousKey)
     const entry = { buffer, size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs }
     if (buffer.length <= ROLLOUT_TAIL_CACHE_BYTES) {
       if (cached) {
@@ -172,8 +196,12 @@ function createCodexNativeStatePaths(dependencies = {}) {
       }
       while (tailCacheBytes + buffer.length > ROLLOUT_TAIL_CACHE_BYTES && tailSamples.size) {
         const oldest = tailSamples.keys().next().value
-        tailCacheBytes -= tailSamples.get(oldest).buffer.length
-        tailSamples.delete(oldest)
+        // After a verified rotation, displace the superseded file before
+        // evicting an unrelated hot window. Preserve LRU among siblings.
+        const remove = !cached && previousKey && tailSamples.has(previousKey)
+          && !oldest.startsWith(prefix) ? previousKey : oldest
+        tailCacheBytes -= tailSamples.get(remove).buffer.length
+        tailSamples.delete(remove)
       }
       lastTailKey = sampleKey
       tailSamples.set(sampleKey, entry)

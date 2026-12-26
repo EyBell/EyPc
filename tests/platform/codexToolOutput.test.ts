@@ -75,6 +75,105 @@ describe('tool output byte validation', () => {
     expect(v.read() === raw + output('')).toBe(true)
   })
 
+  it('skips only complete short rows before large UTF-8 records at each 4096-byte boundary', () => {
+    const v = file()
+    const row = output(large)
+    for (const length of [1, 4095, 4096, 4097, 8191, 8192, 8193]) {
+      const prefix = ('{}\r\n'.repeat(2048)).slice(0, length - 1) + '\n'
+      const text = prefix + row + prefix + row.slice(0, -1)
+      v.write(text)
+      expect(v.read() === prefix + output('') + prefix + row.slice(0, -1)).toBe(true)
+      expect(v.read({}) === text).toBe(true)
+      v.write(text + '\n')
+      expect(v.read() === prefix + output('') + prefix + output('')).toBe(true)
+      expect(v.read({ decisionAppend: 1 }) === prefix + output('') + prefix + row).toBe(true)
+    }
+  })
+
+  it('keeps a hot window through verified rotations and retries every failed replacement', () => {
+    const size = 4 * 1024 ** 2
+    const stat = { dev: 1, ino: 1, size: size + 1, mtimeMs: 1, ctimeMs: 1 }
+    let failure = ''
+    let opened = 0, closed = 0
+    const reads: string[] = []
+    const paths = createCodexNativeStatePaths({ process, path: posix, os: {}, fs: {
+      openSync(name: string) {
+        if (failure === 'open') throw new Error('open')
+        opened++
+        return name
+      },
+      closeSync() { closed++ },
+      readSync(name: string, dst: Buffer, offset: number, count: number, pos: number) {
+        reads.push(name)
+        if (failure === 'read') throw new Error('read')
+        dst.write('\n' + name + stat.ino + '\n', offset + count - 4)
+        return pos === 1 && failure !== 'short' ? count : count - 1
+      },
+      fstatSync() {
+        if (failure === 'stat') throw new Error('stat')
+        return failure === 'race' ? { ...stat, ctimeMs: 2 } : stat
+      }
+    } })
+    function read(name: string, ino: number, sample: object = { decisionAppend: 0 }) {
+      stat.ino = ino
+      return paths.readRolloutTail(name, stat, size, sample)
+    }
+    expect(read('a', 1)).toBe('a1\n')
+    expect(read('b', 2)).toBe('b2\n')
+    const counts = vi.spyOn(require('../../preload/codex/resource-usage.cjs'), 'count')
+    const reasons: Record<string, string> = {
+      open: 'tailOpenError', read: 'tailReadError', short: 'tailShort', stat: 'tailStatError', race: 'tailChanged'
+    }
+    try {
+      for (failure of Object.keys(reasons)) {
+        counts.mockClear()
+        const sample = { decisionAppend: 0 }
+        expect(read('b', 3, sample)).toBe('')
+        expect(sample).not.toHaveProperty('start')
+        expect(sample).not.toHaveProperty('readStart')
+        expect(counts.mock.calls.filter(([key]) => key !== 'tailReads' && key !== 'tailBytes'))
+          .toEqual([['tailErrors'], [reasons[failure]]])
+      }
+    } finally {
+      counts.mockRestore()
+    }
+    failure = ''
+    expect(read('b', 3)).toBe('b3\n')
+    expect(read('a', 1)).toBe('a1\n')
+    expect(reads).toEqual(['a', 'b', 'b', 'b', 'b', 'b', 'b'])
+    expect(closed).toBe(opened)
+    paths.clearRolloutTailSamples()
+    expect(read('a', 1)).toBe('a1\n')
+    expect(reads).toHaveLength(8)
+  })
+
+  it('rejects unrelated large rows before conversion without skipping eligible fields or raw data', () => {
+    const v = file()
+    const row = (type: string, field: string) => JSON.stringify({
+      type: 'response_item', payload: { type, [field]: large, call_id: '后🌱' }
+    }) + '\r\n'
+    const prefix = row('message', 'content') + row('message', 'text').replace('response_item', 'event_msg')
+    const eligible = [row('function_call_output', 'output'), row('custom_tool_call_output', 'output'),
+      row('function_call', 'arguments'), row('custom_tool_call', 'input'), row('reasoning', 'encrypted_content')]
+    v.write(prefix + eligible.join(''))
+    const convert = vi.spyOn(Buffer.prototype, 'toString')
+    const parse = vi.spyOn(JSON, 'parse')
+    let text, parses, conversions
+    try {
+      text = v.read()
+      parses = parse.mock.calls.length
+      conversions = convert.mock.calls.filter(([encoding]) => encoding === 'latin1').length
+    } finally {
+      parse.mockRestore()
+      convert.mockRestore()
+    }
+    expect(text === prefix + eligible.map(line => line.replace(JSON.stringify(large), '""')).join('')).toBe(true)
+    expect([parses, conversions]).toEqual([5, 5])
+    expect(v.read({}) === prefix + eligible.join('')).toBe(true)
+    v.write(output(large) + eligible.join(''))
+    expect(v.read().startsWith(output(''))).toBe(true)
+  })
+
   it('clears displaced storage within 8 MiB and discards unverified reads', () => {
     const v = file()
     const size = 4 * 1024 ** 2
@@ -230,6 +329,62 @@ describe('one rollout reduction across tail windows', () => {
       }
     }
     reader.finish()
+  })
+
+  it('skips irrelevant large rows only for standalone runtime and fully checks escaped or ambiguous names', () => {
+    const pad = '中🌱'.repeat(256)
+    const noise = event('token_count', 1, { text: pad })
+    const escaped = event('task_started', 0, { text: pad }).replace('task_started', '\\u0074ask_started')
+    const duplicate = noise.replace('"type":"token_count"', '"type":"token_count","type":"task_complete"')
+    const bad = event('task_complete', 2, { text: pad }).slice(0, -1)
+    const text = [noise, escaped, noise, bad, duplicate, noise].join('\r\n')
+    const spy = vi.spyOn(JSON, 'parse')
+    let result, count
+    try {
+      result = runtime.codexRolloutRuntimeStateText(text, 1, undefined, 'a')
+      count = spy.mock.calls.length
+    } finally {
+      spy.mockRestore()
+    }
+    expect(count).toBe(3)
+    expect(result).toMatchObject({ phase: 'completed', turnId: 'a' })
+    expect(result.appended).toBeUndefined()
+    const cases = [text, escaped, bad, noise, duplicate,
+      ...['task_started', 'task_complete', 'turn_aborted', 'error', 'item_completed', 'agent_message',
+        'agent_reasoning', 'mcp_tool_call_begin', 'mcp_tool_call_end', 'patch_apply_begin', 'patch_apply_end']
+        .map(type => event(type, 2, { text: pad })),
+      ...['custom_tool_call', 'custom_tool_call_output', 'function_call', 'function_call_output', 'reasoning']
+        .map(type => JSON.stringify({ timestamp: stamp + 2, type: 'response_item', payload: { type, turn_id: 'a', text: pad } }))]
+    for (const row of cases) {
+      const body = start + '\n' + row + (row.includes('"error"') ? '\n' + end : '')
+      const reader = createLineReader()
+      try {
+        expect(runtime.codexRolloutRuntimeStateText(body, 1, undefined, 'a'))
+          .toEqual(runtime.codexRolloutRuntimeStateText(body, 1, undefined, 'a', reader))
+      } finally { reader.finish() }
+    }
+  })
+
+  it('rejects distant compaction edges without sizing old suffixes and checks exact UTF-8 boundaries', () => {
+    const edge = event('item_completed', 1, { item: { type: 'context_compaction', id: 'c' } })
+    // The runtime retains CR on the event line. The suffix begins at LF.
+    const tail = '\n' + item + '\n' + '叶🌱'.repeat(1000)
+    const text = start + '\n' + (edge + '\n').repeat(12) + edge + '\r' + tail
+    const byteLength = vi.spyOn(Buffer, 'byteLength')
+    let state, calls
+    try {
+      state = runtime.codexRolloutRuntimeStateText(text, 1)
+      calls = byteLength.mock.calls.length
+    } finally {
+      byteLength.mockRestore()
+    }
+    expect(calls).toBe(0)
+    expect(state.compactionEnd).toBeUndefined()
+    const bytes = Buffer.byteLength(tail)
+    for (const append of [tail.length + 1, bytes - 1, bytes]) {
+      expect(runtime.codexRolloutRuntimeStateText(text, append).compactionEnd).toBeUndefined()
+    }
+    expect(runtime.codexRolloutRuntimeStateText(text, bytes + 1).compactionEnd).toEqual({ turnId: 'a', itemId: 'c' })
   })
 
   it('keeps separate raw and CR-stripped size guards and the original parse cache limit', () => {

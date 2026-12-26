@@ -6,28 +6,42 @@ const END = '\n__eypc_index_end__\n'
 const MAX_AGE = 30_000
 const IDLE = 2_000
 
+const NATIVE_THREAD_ID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i
+
+function completionSql(ids) {
+  return `SELECT t.id, r.last_published_turn AS turnId, r.first_unread_turn IS NOT NULL AS unread
+      FROM threads AS t JOIN thread_read_receipts AS r ON r.thread_id = t.id
+      WHERE t.id IN (${ids.map(id => `'${id}'`).join(',')}) AND t.archived = 0 AND t.thread_source = 'user'
+        AND t.attached_thread_parent_id IS NULL
+        AND NOT EXISTS (SELECT 1 FROM thread_spawn_edges AS edge WHERE edge.child_thread_id = t.id)`
+}
+
 const ATTACHED_SIDES_SQL = `SELECT threads.id, attached_thread_parent_id AS parent, archived,
   receipt.last_published_turn AS turnId, receipt.first_unread_turn IS NOT NULL AS unread
   FROM threads LEFT JOIN thread_read_receipts AS receipt ON receipt.thread_id = threads.id
   WHERE threads.thread_source = 'user' AND attached_thread_parent_id IS NOT NULL ORDER BY threads.id`
 
-// A second overlapping projection needs its own SQLite snapshot immediately.
-// Keep at most one extra pipe per owner, subject to the same idle/age limits.
-// Route the next probe to its witness if idle. Never transfer a version, wait
-// for a busy reader or divert attachments/recent reads to the second pipe.
+// Keep the two inventory pipes available for independent probes. An earlier
+// receipt must never displace a probe and discard its next version witness.
+// One demand-opened receipt pipe has the same idle and age bounds.
+// Non-index SELECTs never produce a version token. Only the owning pipe
+// may use a witness, even if another pipe has the same data_version.
 function createInventoryReader(spawn, fs) {
   const primary = createChannel(spawn, fs)
   const secondary = createChannel(spawn, fs)
+  const receipts = createChannel(spawn, fs)
   return {
     read(options) {
-      if (!options.progress) return primary.read(options)
-      const reader = !secondary.busy && (primary.grouping || secondary.owns(options.witness))
-        ? secondary : primary
+      if (options.receiptIds) return receipts.read(options)
+      const reader = !secondary.busy && (primary.busy || secondary.owns(options.witness)
+        || (!options.progress && !primary.matches(options) && secondary.matches(options))) ? secondary : primary
       const alternate = options.alternate
       return reader.read(alternate && reader.owns(alternate) ? { ...options, witness: alternate } : options)
     },
-    readAttached: primary.readAttached,
-    close() { primary.close(); secondary.close() }
+    readAttached(...args) {
+      return primary.readAttached(...args) || secondary.readAttached(...args)
+    },
+    close() { primary.close(); secondary.close(); receipts.close() }
   }
 }
 
@@ -77,7 +91,9 @@ function createChannel(spawn, fs) {
       const job = c.pending
       if (!job) return fail()
       job.bytes += Buffer.byteLength(chunk)
-      if (job.bytes > job.max + END.length) return fail()
+      if (job.bytes > job.max + END.length) {
+        return stop(c, Object.assign(new Error('inventory-reader-output-limit'), { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' }))
+      }
       job.raw += chunk
       if (!job.raw.endsWith(END)) return
       const raw = job.raw.slice(0, -END.length)
@@ -119,13 +135,25 @@ function createChannel(spawn, fs) {
     })
   }
 
-  async function read({ bin, file, database, sql, groupedSql, deadline, max, progress, witness }) {
+  function read(options) {
+    const { bin, file, database, sql, groupedSql, progress, receiptIds } = options
     if (typeof spawn !== 'function' || process.platform !== 'darwin' || bin !== '/usr/bin/sqlite3'
       || !file.startsWith('/') || !database || process.env?.EYPC_RESOURCE_READER === '0'
       || process.env?.EYPC_RESOURCE_INDEX === '0' || Date.now() < retryAt || channel?.busy) return null
-    // Only internal grouped/recent statements, no dot commands, no multi-statement input.
+    // Receipt callers supply only bounded, validated UUIDs. Never pass a
+    // caller-provided statement through the receipt path.
+    if (receiptIds) {
+      if (!Array.isArray(receiptIds) || !receiptIds.length || receiptIds.length > 16
+        || !receiptIds.every(id => typeof id === 'string' && NATIVE_THREAD_ID.test(id))) return null
+      return execute({ bin, file, database, sql: completionSql(receiptIds),
+        deadline: options.deadline, max: 64 * 1024, receipts: true })
+    }
     if (progress ? typeof groupedSql !== 'function'
       : !/^WITH updated AS /.test(sql) || /;|\0|^\s*\./m.test(sql)) return null
+    return execute(options)
+  }
+
+  async function execute({ bin, file, database, sql, groupedSql, deadline, max, progress, witness, receipts }) {
     function projection() {
       const text = groupedSql()
       if (!/^WITH prior\(slot,digest\)/.test(text) || /;|\0|^\s*\./m.test(text)) throw new Error('inventory-query-invalid')
@@ -137,7 +165,6 @@ function createChannel(spawn, fs) {
     try {
       c = channel || connect(bin, file, database)
       c.busy = true
-      c.grouping = Boolean(progress)
       if (!progress) return { rows: await query(c, sql, deadline, max, progress) }
       // Compare only on the owning connection. The cheap probe also catches
       // commits hidden by unchanged filesystem metadata.
@@ -180,12 +207,14 @@ function createChannel(spawn, fs) {
       }
       return { rows, token }
     } catch (error) {
+      // stop() backs off a live failed pipe. A rejection from an explicitly
+      // closed pipe belongs to the old generation, not its replacement.
       stop(c || channel, error)
-      retryAt = Date.now() + 60_000
-      if (error.code === 'ETIMEDOUT') throw error
+      if (!c) retryAt = Date.now() + 60_000
+      if (error.code === 'ETIMEDOUT' || (receipts && error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')) throw error
       return null
     } finally {
-      if (c) c.busy = c.grouping = false
+      if (c) c.busy = false
     }
   }
   // Borrow only an idle, already-open discovery connection. Never share a
@@ -205,9 +234,12 @@ function createChannel(spawn, fs) {
   return {
     read, readAttached, close: () => stop(),
     get busy() { return channel?.busy },
-    get grouping() { return channel?.grouping },
+    matches({ bin, file, database }) {
+      return channel && channel.bin === bin && channel.file === file && channel.database === database
+        && Date.now() < channel.until
+    },
     owns(witness) { return channel && channel.identity === witness?.identity }
   }
 }
 
-module.exports = { createInventoryReader, ATTACHED_SIDES_SQL }
+module.exports = { createInventoryReader, ATTACHED_SIDES_SQL, completionSql, NATIVE_THREAD_ID }

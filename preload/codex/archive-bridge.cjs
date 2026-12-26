@@ -326,9 +326,13 @@ function createCodexArchiveBridge(dependencies = {}) {
         }
         return await archiveCodexhostThread(context, entry, evidence, hostLane, operationId)
       }
-      const [threadResult, turnPage] = await Promise.all([
+      // An app-server acknowledgement does not prove a running Desktop
+      // refreshed its sidebar. Check before writing, never after the fact only.
+      const pausedBridge = codexEnsureDesktopBridge().state === 'paused'
+      const [threadResult, turnPage, desktopAbsent] = await Promise.all([
         requestCodexRpc('thread/read', { threadId: entry.threadId, includeTurns: false }),
-        requestCodexRpc('thread/turns/list', { threadId: entry.threadId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded' }, threadTurnStatusTimeoutMs)
+        requestCodexRpc('thread/turns/list', { threadId: entry.threadId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded' }, threadTurnStatusTimeoutMs),
+        pausedBridge ? Promise.resolve().then(() => codexDesktopIsRunning(true)).then(running => running === false, () => false) : false
       ])
       const response = record(threadResult)
       const thread = record(response.thread)
@@ -377,10 +381,14 @@ function createCodexArchiveBridge(dependencies = {}) {
       } else {
         const stoppedBoundary = exactInterruptedTerminal
           || (turn.status === 'failed' || turn.status === 'interrupted')
-            && (desktopActivity?.status === 'idle' || desktopBridge.state === 'not-running')
+            && (desktopActivity?.status === 'idle' || desktopBridge.state === 'not-running' || desktopAbsent)
         if (!stoppedBoundary || turn.startedAt !== expectedRevisionAt) {
           return retainCodexArchiveTask(context, 'failed', 'state-changed', '任务已不再满足待继续归档边界，未执行归档')
         }
+      }
+      if (desktopBridge.state === 'paused' && !desktopAbsent) {
+        return retainCodexArchiveTask(context, 'failed', 'archive-desktop-state-indeterminate',
+          '桌面直连已暂停，无法确认侧栏刷新，未执行归档。请在 Codex 中归档')
       }
       context.archiveCapability = 'verified'
       recordCodexArchiveStage('archive-preflight', 'verified', context)

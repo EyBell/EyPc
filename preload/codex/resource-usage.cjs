@@ -12,6 +12,7 @@ const counters = new Set([
   'archive', 'membership', 'receipt', 'pin', 'activity', 'metadata', 'newRow',
   'sqlStarts', 'sqlQueries', 'sameVersion', 'sqlRows', 'sqlBytes', 'sqlErrors', 'sqlTimeouts', 'sqlDecodeMs',
   'tailReads', 'tailBytes', 'elidedBytes', 'tailHit', 'tailErrors', 'parseCalls', 'parseMs', 'sharedLines', 'preparedTrackers',
+  'tailShort', 'tailChanged', 'tailOpenError', 'tailReadError', 'tailStatError', 'tailBufferError',
   'probeStarts', 'probePaths', 'probeErrors', 'directoryShared', 'slices', 'slicePeak',
   'stateWrites', 'stateWriteMs', 'orcaReady', 'orcaMissing', 'orcaTimeout', 'orcaUnavailable'
 ])
@@ -51,7 +52,8 @@ function bucket() {
     timer.unref?.()
   }
   const key = mode?.()
-  const name = key === 'connected' ? 'connected' : ['failed', 'not-running', 'incompatible'].includes(key) ? 'degraded' : 'unknown'
+  const name = key === 'paused' ? 'incremental' : key === 'connected' ? 'connected'
+    : ['failed', 'not-running', 'incompatible'].includes(key) ? 'degraded' : 'unknown'
   return totals[name] ||= Object.create(null)
 }
 function count(key, value = 1) {

@@ -416,3 +416,74 @@ describe('Codex CLI startup uses the failed attempt evidence', () => {
     expect(context.spawn).not.toHaveBeenCalled()
   })
 })
+
+describe('inventory launch readiness', () => {
+  function inventory() {
+    let time = 1000, live: Promise<boolean> | null = Promise.resolve(true)
+    const start = vi.fn(async () => true)
+    const send = vi.fn(async (_method: string, params: { threadId: string }) => ({ id: params.threadId }))
+    const valid = vi.fn(() => true)
+    const scope = {}
+    const diag = createCodexRuntimeDiagnostics({ process, now: () => time, inventoryReady: () => live,
+      runtimeDiagnostics: { record: vi.fn() }, startCodexServer: start, sendCodexRpc: send })
+    const read = (id: string, method = 'thread/turns/list', coldScope: object | null = scope) =>
+      diag.request(method, { threadId: id }, 5000, valid, coldScope ? { coldScope, coldCurrent: valid } : {})
+    return { start, send, valid, read, setClock: (n: number) => { time = n }, rotate: () => { live = Promise.resolve(true) },
+      disconnect: () => { live = null } }
+  }
+
+  it('checks the launch once per slice, keeping every RPC, id and current check independent', async () => {
+    const { read, send, valid, start, setClock } = inventory()
+    expect(await read('first')).toEqual({ id: 'first' })
+    setClock(1015)
+    expect(await read('goal', 'thread/goal/get')).toEqual({ id: 'goal' })
+    expect(start).toHaveBeenCalledTimes(1)
+    setClock(1016)
+    await read('other')
+    setClock(1010)
+    await read('rewound')
+    expect(start).toHaveBeenCalledTimes(3)
+    expect(send).toHaveBeenCalledTimes(4)
+    expect(valid).toHaveBeenCalledTimes(4)
+  })
+
+  it('never reuses a check for an action, a targeted read, a different inventory or a disconnected server', async () => {
+    const { start, read, rotate, disconnect } = inventory()
+    await read('a')
+    await read('b', 'thread/read')
+    await read('c', 'thread/turns/list', null)
+    await read('d', 'turn/start')
+    await read('e', 'thread/goal/get', {})
+    rotate()
+    await read('f')
+    disconnect()
+    await read('g')
+    await read('h')
+    expect(start).toHaveBeenCalledTimes(8)
+  })
+
+  it('cancels before sending if the request or server changed while awaiting readiness', async () => {
+    const { start, read, rotate, valid, send } = inventory()
+    await read('a')
+    const interrupted = read('stale')
+    rotate()
+    expect(await interrupted).toBeNull()
+    await read('b')
+    valid.mockReturnValue(false)
+    expect(await read('cancelled')).toBeNull()
+    expect(start).toHaveBeenCalledTimes(2)
+    expect(send).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not reuse a failed check, even after time jumps into the old slice', async () => {
+    const { start, read, setClock, send } = inventory()
+    await read('a')
+    setClock(1020)
+    start.mockRejectedValueOnce(new Error('not ready'))
+    await expect(read('b')).rejects.toBeTruthy()
+    setClock(1001)
+    await read('c')
+    expect(start).toHaveBeenCalledTimes(3)
+    expect(send).toHaveBeenCalledTimes(2)
+  })
+})

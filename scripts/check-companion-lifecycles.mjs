@@ -1837,9 +1837,11 @@ async function checkVerifiedInventorySharing(require, source) {
     requestCodexPinReconciliation() {},
     codexPinBridgeModule: { CODEX_PINNED_SECTION_ID: 'pinned' },
     CODEX_THREAD_PAGE_SIZE: 100, noteCodexInventorySample() {},
+    codexRosterReadCounts: { activity: 0, archive: 0, index: 0 },
     codexError: (code, message) => Object.assign(new Error(message), { code }),
     async requestCodexRpc(_method, { archived, sectionId, sortKey, useStateDbOnly, modelProviders }, _timeout, _current, options) {
       listReads.push(sectionId || archived)
+      options.observation?.onSent?.()
       if (sectionId) {
         assert.equal(archived, false)
         assert.equal(sortKey, 'section_position')
@@ -1912,8 +1914,8 @@ async function checkVerifiedInventorySharing(require, source) {
   const coldArchiveStart = listReads.length
   await assert.rejects(scan(), error => error === endOfRoster)
   await assert.rejects(scan(), error => error === endOfRoster)
-  assert.deepEqual(listReads.slice(coldArchiveStart), [false, false, true],
-    'cold startup verifies archive coverage once and a follow-up projection reuses it')
+  assert.deepEqual(listReads.slice(coldArchiveStart), [false, true, false],
+    'cold startup overlaps the archive with the index, still reads the active fallback and shares both lists')
   pinPages = [{ data: [{ id: 'second' }], nextCursor: 'next' }, { data: [{ id: 'first' }], nextCursor: null }]
   assert.deepEqual(Array.from(await readPinned(), row => row.id), ['second', 'first'], 'the partition retains native page order')
   pinPages = [{ data: [] }]

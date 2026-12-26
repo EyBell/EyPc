@@ -65,6 +65,7 @@ const MANUAL_PATH_STATE_LABELS: Record<CodexManualLaunchPathState, string> = {
 
 const STATUS_FEED_LABELS: Record<CodexStatusFeedMode, string> = {
   'desktop-live': 'Codex Desktop 实时桥',
+  'local-incremental': '本地增量同步',
   'connector-fallback': '兼容连接器降级',
   unavailable: '不可用'
 }
@@ -92,6 +93,7 @@ export function codexConnectionStatusLabel(input: {
   const holdStable = input.refreshing && input.quotaStatus !== 'loading' && input.quotaStatus !== 'idle'
   if (input.refreshing && !holdStable) return '正在读取 Codex App Server'
   if (input.quotaStatus === 'ok' && input.desktopBridgeState === 'connected') return '数据连接器与桌面实时状态已连接'
+  if (input.quotaStatus === 'ok' && input.statusFeedMode === 'local-incremental') return '数据连接器已连接 · 本地增量同步'
   if (input.quotaStatus === 'ok' && input.statusFeedMode === 'connector-fallback') return '数据连接器已连接 · 实时状态待连接'
   if (input.quotaStatus === 'ok') return 'Codex 数据连接器已连接'
   if (input.quotaStatus === 'stale') return '连接异常，正在展示上次成功数据'
@@ -110,6 +112,9 @@ function diagnosticFor(environment: CodexEnvironmentSnapshotV1): Omit<CodexEnvir
   }
   if (environment.connectionState === 'connected' && environment.desktopBridgeState === 'connected') {
     return { tone: 'ready', title: 'Codex 数据与桌面实时状态已就绪', detail: 'App Server 提供额度、模型与任务清单；桌面实时桥提供 Input、正在进行中和完成未读状态。' }
+  }
+  if (environment.connectionState === 'connected' && environment.desktopBridgeState === 'paused') {
+    return { tone: 'ready', title: 'Codex 本地增量同步已就绪', detail: '通过本地文件和索引发现变化，由 App Server 核对任务。桌面直连已暂停。' }
   }
   if (environment.connectionState === 'connected' && ['connecting', 'not-checked'].includes(environment.desktopBridgeState)) {
     return { tone: 'checking', title: 'Codex 数据已就绪，正在连接桌面实时状态', detail: '额度、模型与任务清单可用；Input、正在进行中和完成未读状态将在桌面桥连接后发布。' }
@@ -180,7 +185,7 @@ function rowsFor(
           ? '协议不兼容 · 已安全停用'
           : environment.desktopBridgeState === 'failed'
             ? '连接失败 · 状态不推断'
-            : '未核查'
+            : environment.desktopBridgeState === 'paused' ? '已暂停 · 本地增量同步' : '未核查'
   const protectionCount = Math.min(Number.MAX_SAFE_INTEGER, decisions.staleTurnDiscarded
     + decisions.branchTerminalDeferred
     + decisions.snapshotConflictSuppressed

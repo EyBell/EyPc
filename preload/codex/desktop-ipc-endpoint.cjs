@@ -130,6 +130,18 @@ function createCodexDesktopIpcEndpoint(dependencies = {}) {
     }
   }
 
+  // The host deliberately runs from local changes and its own stdio server.
+  // Transport requires an explicit dependency. Never enable it from user
+  // settings, an environment variable, a stale socket, or a recovery timer.
+  if (dependencies.enableTransport !== true) {
+    return {
+      revision: CODEX_DESKTOP_IPC_ENDPOINT_REVISION,
+      paused: true,
+      codexDesktopIpcEndpoint: () => '',
+      createFrameReader: createCodexDesktopFrameReader
+    }
+  }
+
   const connection = require('./desktop-ipc-connection.cjs').createCodexDesktopIpcConnection({
     fs, path, process: host, timers: dependencies.timers, net: dependencies.net, record: dependencies.record,
     endpoint: codexDesktopIpcEndpoint, trustedDirectory, socketIdentity, verify: verifyCodexDesktopIpcEndpoint

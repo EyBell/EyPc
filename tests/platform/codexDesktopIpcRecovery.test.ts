@@ -31,7 +31,8 @@ function reply(requestId: string, clientId = 'local-test') {
 function fixture(home: string, options: Record<string, unknown>, running = async () => true) {
   const host = { platform: 'darwin', getuid: process.getuid, ...options.process as object }
   const endpoint = createCodexDesktopIpcEndpoint({
-    nativeStatePaths: () => ({ codexHome: home }), ...options, process: host
+    // The transport suite opts into the legacy protocol; production never does.
+    enableTransport: true, nativeStatePaths: () => ({ codexHome: home }), ...options, process: host
   })
   const Bridge = vm.runInNewContext('(' + source + ')', {
     process: host, Buffer, crypto, setTimeout, clearTimeout,
@@ -86,6 +87,32 @@ function simulated(running?: () => Promise<boolean>) {
 }
 
 describe('Desktop IPC recovery', () => {
+  it('keeps the default host local even with a valid endpoint, repeated ensures and a recovery request', async () => {
+    const nativeStatePaths = vi.fn(() => ({ codexHome: '/unused' }))
+    const connect = vi.fn()
+    const watch = vi.fn()
+    const running = vi.fn(async () => true)
+    const timers = { setTimeout: vi.fn(), clearTimeout: vi.fn() }
+    const ipc = createCodexDesktopIpcEndpoint({ nativeStatePaths, net: { connect }, fs: { watch } })
+    expect(ipc.paused).toBe(true)
+    expect(ipc.codexDesktopIpcEndpoint()).toBe('')
+    expect(ipc.ensureConnection).toBeUndefined()
+    expect(nativeStatePaths).not.toHaveBeenCalled()
+    const bridge = fixture('/unused', { enableTransport: false, fs: { watch }, net: { connect }, timers }, running)
+    expect(bridge.state).toBe('paused')
+    expect(bridge.connectionStateSince).toBeGreaterThan(0)
+    for (let attempt = 0; attempt < 12; attempt++) {
+      bridge.ensure()
+      bridge.scheduleReconnect()
+      await bridge.reconnectAfterUnavailable(true)
+      expect(bridge.scheduleWaitingEdgeRefresh('42345678-1234-4234-8234-123456789abc')).toBe(false)
+    }
+    expect(bridge.state).toBe('paused')
+    expect(bridge.waitingEdgeRefreshes.size).toBe(0)
+    expect(bridge.socket).toBeNull()
+    for (const probe of [connect, watch, running, timers.setTimeout]) expect(probe).not.toHaveBeenCalled()
+  })
+
   it.skipIf(process.platform === 'win32')('wakes from an actual refused Unix socket on secure replacement and requires initialize', async () => {
     const home = fs.mkdtempSync(path.join(tmpdir(), 'e'))
     const directory = path.join(home, 'ipc')

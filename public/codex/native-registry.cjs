@@ -57,6 +57,7 @@ function createCodexNativeRegistry(dependencies = {}) {
   const captureFailure = dependencies.captureFailure
   let projectState
   let projectRead
+  let fileProjection
   for (const [name, value] of Object.entries({ codexError, codexRecord, codexNativeString, validCodexThreadId, codexNormalizeNativeRoot })) {
     if (typeof value !== 'function') throw new TypeError(`codex native registry requires ${name}`)
   }
@@ -198,7 +199,7 @@ function createCodexNativeRegistry(dependencies = {}) {
     if (!main?.isFile?.()) return null
     const wal = stat(`${file}-wal`)
     const identity = `${file}:${main.dev}:${main.ino}:${main.birthtimeMs}`
-    const signature = `${identity}:${main.size}:${main.mtimeMs}:${wal?.ino}:${wal?.size}:${wal?.mtimeMs}`
+    const signature = `${identity}:${main.size}:${main.mtimeMs}:${main.ctimeMs}:${wal?.ino}:${wal?.size}:${wal?.mtimeMs}:${wal?.ctimeMs}`
     return { file, identity, signature }
   }
 
@@ -220,15 +221,27 @@ function createCodexNativeRegistry(dependencies = {}) {
       throw invalid('', 'Codex native project database is unavailable')
     }
     if (!rows.some(row => row.key === 'local-projects')) return null
+    // An unrelated write still requires a fresh SELECT. Only skip JSON
+    // decoding, validation and sorting if *all* selected fields match the
+    // last validated result for this database. Frame exact JS code units.
+    const proof = crypto.createHash('sha256')
     const value = Object.create(null)
     for (const row of rows) {
       if (!CODEX_NATIVE_DIAGNOSTIC_FIELDS.has(row.key) || typeof row.value !== 'string' || Object.hasOwn(value, row.key)) {
         throw invalid()
       }
-      try { value[row.key] = JSON.parse(row.value) } catch { throw invalid(row.key) }
+      value[row.key] = row.value
+      proof.update(row.key + ':' + row.value.length + ':').update(row.value, 'utf16le')
+    }
+    const digest = proof.digest('hex')
+    if (projectState?.identity === database.identity && projectState.registry && projectState.digest === digest) {
+      return { text: projectState.text, registry: projectState.registry, digest }
+    }
+    for (const key of Object.keys(value)) {
+      try { value[key] = JSON.parse(value[key]) } catch { throw invalid(key) }
     }
     const text = JSON.stringify(value)
-    return { text, registry: parseCodexNativeRegistryText(text, { includeThreadPins: false }) }
+    return { text, digest, registry: parseCodexNativeRegistryText(text, { includeThreadPins: false }) }
   }
 
   async function refreshSqliteProjectState(primary) {
@@ -249,7 +262,7 @@ function createCodexNativeRegistry(dependencies = {}) {
         if (projectRead === request) projectRead = undefined
       }
       if (projectDatabase(primary)?.signature !== database.signature) continue
-      projectState = { ...database, text: snapshot?.text ?? null, registry: snapshot?.registry }
+      projectState = { ...database, text: snapshot?.text ?? null, registry: snapshot?.registry, digest: snapshot?.digest }
       return projectState.text
     }
     throw invalid('', 'Codex native project database changed during the read')
@@ -264,6 +277,10 @@ function createCodexNativeRegistry(dependencies = {}) {
     // per-read ownership of collections, projects and their root arrays.
     const cached = projectState?.text === text && projectState?.registry
     if (!cached || includeThreadPins) return parseCodexNativeRegistryText(text, { includeThreadPins })
+    return cloneRegistry(cached)
+  }
+
+  function cloneRegistry(cached) {
     const projects = cached.projects.map(project => ({ ...project, roots: [...project.roots] }))
     return {
       ...cached,
@@ -296,7 +313,15 @@ function createCodexNativeRegistry(dependencies = {}) {
         if (!stat || typeof stat.size !== 'number' || stat.size <= 0 || stat.size > PROJECT_SETTINGS_MAX_BYTES) {
           throw codexError('protocol-error', 'Codex native project state is invalid')
         }
-        return parseCodexNativeRegistryText(fs.readFileSync(candidate, 'utf8'), options)
+        // Always re-read the primary (including after a backup hit). Keep
+        // only one projection, never the raw global settings or pin lists.
+        const text = fs.readFileSync(candidate, 'utf8')
+        if (options.includeThreadPins !== false) return parseCodexNativeRegistryText(text, options)
+        const digest = crypto.createHash('sha256').update(text, 'utf16le').digest('hex')
+        if (fileProjection?.candidate !== candidate || fileProjection.digest !== digest) {
+          fileProjection = { candidate, digest, registry: parseCodexNativeRegistryText(text, options) }
+        }
+        return cloneRegistry(fileProjection.registry)
       } catch (error) {
         lastError = captureFailure?.(error, {
           stage: 'local-state', source: candidate === primary ? 'primary' : 'backup',

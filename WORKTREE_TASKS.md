@@ -2,9 +2,11 @@
 
 2026-12-23，本机 EyPc 仅保留主目录和本地分支 `main`。附加工作树和 stash 均为 0。直连与离线同步已合入 `main`，原工作树及本地分支按授权移除。
 
-## 主目录待验
+## 主目录待发布
 
-用户从主目录 [L-发布清单](build/plugin.json) 所在的完整 `build/` 打包。加载后先核对 [L-主目录构建身份](vibe/specs/PROJECT_STATUS.md#events-release-261223)，再按 [L-直连与离线同步](docs/worktree-control/261223-eypc-sync.md#主目录实机验收)、[L-浮窗](docs/worktree-control/261120-eypc-float-card-compact.md#主目录实机验收) 和 [L-快捷键](docs/worktree-control/261120-eypc-shortcut-optimization.md#主目录实机验收) 验收。三项均可从主目录接续。
+2026-12-26 核对时，主仓库只有主检出和本地分支 `main`。增量同步候选来自以 `f1e80ee835ed` 为基点的独立副本。按已验清单归并 42 个文件，不存在需要另行合入的工作树分支。
+
+用户从 [L-发布清单](build/plugin.json) 所在的完整 build 目录自行打包。加载后按 [L-增量同步主目录构建身份](vibe/specs/PROJECT_STATUS.md#incremental-main-261226) 复核。待验范围包含实机资源与任务呈现。旧桌面直连继续暂停。
 
 ## 历史盘点
 

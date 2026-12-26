@@ -1,4 +1,4 @@
-import { it, expect } from 'vitest'
+import { it, expect, vi } from 'vitest'
 import { EventEmitter } from 'node:events'
 import { createRequire } from 'node:module'
 import * as fs from 'node:fs'
@@ -11,7 +11,7 @@ const id = (i: number) => '00000000-0000-4000-8000-' + String(i).padStart(12, '0
 const [child, a, b] = [1, 2, 3].map(id)
 
 // Count launches at the injected driver boundary. No OS child or real state.
-async function replay(mode: 'busy' | 'switch' | 'inode' | 'failure' | 'reset' | 'legacy' | 'serial' = 'serial') {
+async function replay(mode: 'busy' | 'switch' | 'inode' | 'failure' | 'expired' | 'reset' | 'legacy' | 'serial' = 'serial') {
   const dir = fs.mkdtempSync(path.join(tmpdir(), 'sql-attachment-'))
   const file = path.join(dir, 'state_5.sqlite')
   const writer = new DatabaseSync(file)
@@ -40,7 +40,8 @@ async function replay(mode: 'busy' | 'switch' | 'inode' | 'failure' | 'reset' | 
       const stdin = Object.assign(new EventEmitter(), {
         destroy() {},
         write(text: string) {
-          if (mode === 'failure' && joins === 1) {
+          if ((mode === 'failure' || mode === 'expired') && joins === 1) {
+            if (mode === 'expired') vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1501)
             queueMicrotask(() => stdin.emit('error'))
             return
           }
@@ -68,6 +69,10 @@ async function replay(mode: 'busy' | 'switch' | 'inode' | 'failure' | 'reset' | 
     writer.exec(`UPDATE threads SET attached_thread_parent_id='${b}';
       UPDATE thread_read_receipts SET first_unread_turn=NULL`)
     const pending = sample()
+    if (mode === 'expired') {
+      expect((await pending).verified).toBe(false)
+      return { starts, reads, joins }
+    }
     if (mode === 'switch' || mode === 'inode') {
       if (mode === 'inode') replaced = true
       else fs.writeFileSync(path.join(dir, 'state_6.sqlite'), '')
@@ -102,6 +107,7 @@ async function replay(mode: 'busy' | 'switch' | 'inode' | 'failure' | 'reset' | 
     expect((await sample()).verified).toBe(true)
     return { starts, reads, joins }
   } finally {
+    if (mode === 'expired') vi.restoreAllMocks()
     source.closeInventoryReader()
     writer.close()
     fs.rmSync(dir, { recursive: true, force: true })
@@ -122,4 +128,8 @@ it.skipIf(process.platform !== 'darwin')('rejects a newer state file or reset du
 it.skipIf(process.platform !== 'darwin')('retries the join after channel failure, retains legacy receipts only on fallback', async () => {
   expect(await replay('failure')).toEqual({ starts: 6, reads: 7, joins: 6 })
   expect(await replay('legacy')).toEqual({ starts: 3, reads: 6, joins: 4 })
+})
+
+it.skipIf(process.platform !== 'darwin')('does not restart an expired attachment read with a legacy SELECT', async () => {
+  expect(await replay('expired')).toEqual({ starts: 1, reads: 2, joins: 1 })
 })

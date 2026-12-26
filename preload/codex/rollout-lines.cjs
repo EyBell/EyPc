@@ -8,12 +8,28 @@ const usage = require('./resource-usage.cjs')
 const { isUtf8 } = require('node:buffer')
 const canValidateUtf8 = typeof isUtf8 === 'function'
 
-function createLineReader() {
+// All three decisions need both an envelope type and a payload type.
+// Count possible keys, not matches for interesting values. With only two
+// keys a token_count cannot also be a live item. Duplicate or escaped
+// names always take the normal parser. Keep the raw line for byte offsets.
+function inertDecisionLine(line) {
+  if (line.length < 256) return false
+  const first = line.indexOf('"type"')
+  if (first < 0 || line.startsWith('"type":"response_item"', first)) return false
+  const second = line.indexOf('"type"', first + 6)
+  if (second >= 0 && (!line.startsWith('"type":"token_count"', second)
+    || line.includes('"type"', second + 6))) return false
+  return !line.includes('\\u')
+}
+
+function createLineReader(decisions = false) {
   if (process.env?.EYPC_RESOURCE_PARSE === '0') return undefined
   const limit = 8192
   let cache = []
   let input, raw, rows
   let hits = 0
+  let checkMetadata = decisions
+  let filterTypes = false
   return {
     split(text, keepCR = false) {
       if (text === input && rows) return keepCR ? raw : rows
@@ -34,6 +50,15 @@ function createLineReader() {
       }
       input = text
       raw = rows = text.split('\n')
+      // Gate only the cost of the optional check. If this sample misses
+      // metadata later in the stream, those rows simply use JSON.parse.
+      if (decisions) {
+        const prefix = text.slice(0, 16384)
+        checkMetadata = prefix.includes('"token_count"') || prefix.includes('"turn_context"')
+        // Without metadata, an extra scan only pays off when at least a
+        // full cache of old rows would otherwise be decoded repeatedly.
+        filterTypes = checkMetadata || rows.length >= 2 * limit
+      }
       // The first index is the largest. Avoid a sparse array for long windows.
       if (!cache.length && rows.length > 1024) cache = new Array(Math.min(limit, rows.length) + 1)
       if (text.includes('\r')) {
@@ -44,30 +69,35 @@ function createLineReader() {
       }
       return keepCR ? raw : rows
     },
-    parse(line, fromEnd) {
-      if (fromEnd > limit) return JSON.parse(line)
-      // Runtime checks length and offsets on the raw row. A CR before LF
-      // is trailing JSON whitespace, so both views can use the same parse.
-      if (raw !== rows && raw[raw.length - fromEnd] === line) line = rows[rows.length - fromEnd]
-      const prior = cache[fromEnd]
-      if (prior && prior.line === line) {
-        hits++
-        return prior.value
+    parse(line, fromEnd, accepts) {
+      const shared = fromEnd <= limit
+      if (shared) {
+        // Runtime uses the raw byte offsets. A CR before LF is JSON whitespace.
+        if (raw !== rows && raw[raw.length - fromEnd] === line) line = rows[rows.length - fromEnd]
+        const prior = cache[fromEnd]
+        if (prior && prior.line === line) {
+          hits++
+          return prior.value
+        }
       }
-      const value = JSON.parse(line)
-      cache[fromEnd] = { line, value }
+      // A miss for one reducer must not hide a row from another reducer.
+      if (filterTypes && accepts && !accepts(line, shared) && !line.includes('\\u')) return undefined
+      const value = checkMetadata && (shared || !accepts) && inertDecisionLine(line) ? undefined : JSON.parse(line)
+      if (shared) cache[fromEnd] = { line, value }
       return value
     },
     finish() {
       if (hits) usage.count('sharedLines', hits)
       input = raw = rows = undefined
       cache = []
+      checkMetadata = decisions
+      filterTypes = false
       hits = 0
     }
   }
 }
 function createRolloutLines() {
-  return { reader: createLineReader }
+  return { reader: () => createLineReader(true) }
 }
 
 // A growing JSONL file repeatedly exposes the same large tool output to the
@@ -77,6 +107,7 @@ const opaqueFields = new Map([
   ['function_call_output', 'output'], ['custom_tool_call_output', 'output'],
   ['function_call', 'arguments'], ['custom_tool_call', 'input'], ['reasoning', 'encrypted_content']
 ])
+const opaqueHeads = [...new Set(opaqueFields.values())].map(field => '"' + field + '":"')
 const MIN_OPAQUE_BYTES = 4096
 
 function opaqueRange(bytes, start, end) {
@@ -86,9 +117,13 @@ function opaqueRange(bytes, start, end) {
   // A valid UTF-8 line has identical JSON punctuation, escapes and ASCII
   // names in a one-byte view. Only those tokens and byte offsets are used
   // here. Reducers always receive UTF-8, including ids after the omitted span.
-  if (canValidateUtf8 && !isUtf8(bytes.subarray(start, end))) return
+  const span = bytes.subarray(start, end)
+  // Only reject here. A candidate still needs the full UTF-8, JSON, field
+  // and quote checks below. Search within this line, never the next one.
+  if (!span.includes('"response_item"') || !opaqueHeads.some(head => span.includes(head))) return
+  if (canValidateUtf8 && !isUtf8(span)) return
   const line = bytes.toString(canValidateUtf8 ? 'latin1' : 'utf8', start, end)
-  if (!line.includes('"response_item"') || line.includes('<send_user_message_question_reply>')) return
+  if (line.includes('<send_user_message_question_reply>')) return
   let row
   try { row = JSON.parse(line) } catch { return }
   if (row?.type !== 'response_item') return
@@ -145,7 +180,13 @@ function indexOpaqueRanges(entry, prior) {
     }
     end = buffer.indexOf(10, start)
     if (end < 0) break
-    if (end - start < MIN_OPAQUE_BYTES) continue
+    if (end - start < MIN_OPAQUE_BYTES) {
+      // Every line through the last LF in this span is too small, even
+      // when the next line extends beyond it. Resume at that line's start.
+      // Limit the reverse scan to dense runs of short events.
+      if (end - start < 256) end = buffer.lastIndexOf(10, start + MIN_OPAQUE_BYTES - 1)
+      continue
+    }
     const range = opaqueRange(buffer, start, end)
     if (range) {
       ranges.push(range)

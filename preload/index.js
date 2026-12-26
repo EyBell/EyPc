@@ -2193,6 +2193,7 @@ const resourceUsage = codexCliModules.load('resource-usage.cjs', 'createResource
 }, true)
 const codexRuntimeDiagnostics = codexCliModules.load('runtime-diagnostics.cjs', 'createCodexRuntimeDiagnostics', {
   runtimeDiagnostics, startCodexServer, sendCodexRpc, process, modules: codexCliModules.summary,
+  inventoryReady: () => codexProcessAlive() ? codexReadyPromise : null,
   recordStreamAdmission: event => companionTaskStateBridge?.recordReceipt(event)
 }, true)
 const codexDesktopTaskTurn = codexCliModules.load('desktop-task-turn.cjs', 'createCodexDesktopTaskTurn', {
@@ -4136,16 +4137,12 @@ function refreshCodexThreadGoal(threadId, options = {}) {
   request.operation = Promise.resolve().then(async () => {
     if (!request.current()) return null
     try {
-      const response = codexRecord(await requestCodexRpc(
-        'thread/goal/get',
-        { threadId },
-        CODEX_THREAD_GOAL_TIMEOUT_MS,
-        () => {
+      const response = codexRecord(await requestCodexRpc('thread/goal/get', { threadId },
+        CODEX_THREAD_GOAL_TIMEOUT_MS, () => {
           if (!request.current()) return false
           options.onRead?.()
           return true
-        }
-      ))
+        }, options.bulk ? { observation: { coldCurrent: request.current, coldScope: options.inventoryScope } } : {}))
       if (!request.current()) return null
       if (!Object.hasOwn(response, 'goal')) throw codexError('protocol-error', 'Codex Goal field missing')
       const goal = sanitizeCodexThreadGoal(response.goal)
@@ -4188,47 +4185,40 @@ function refreshCodexThreadGoal(threadId, options = {}) {
   return request.operation
 }
 
-async function readCodexThreadGoals(rows, scope = null, relations = null) {
+async function readCodexThreadGoals(rows, scope = null, relations = null, pool = null) {
   const listedIds = new Set((Array.isArray(rows) ? rows : []).map((row) => codexRecord(row).id).filter(validCodexThreadId))
-  const queue = [...new Set([
-    ...listedIds,
-    ...(codexDesktopBridge?.sideShadows?.keys() || [])
-  ])].filter(validCodexThreadId)
+  const queue = [...new Set([...listedIds, ...(codexDesktopBridge?.sideShadows?.keys() || [])])].filter(validCodexThreadId)
   const stats = { goalReads: 0, goalReused: 0, goalStopped: false }
   let nextMember = 0
-  let slice = Date.now()
+  let lastYield = Date.now()
   const onRead = () => { stats.goalReads += 1 }
-  const workers = Array.from(
-    { length: Math.min(CODEX_THREAD_TURN_STATUS_CONCURRENCY, queue.length) },
-    async () => {
-      for (;;) {
-        if (scope && !codexSnapshotScopeCurrent(scope)) {
-          stats.goalStopped = true
-          return
-        }
-        if (queue.length > 64 && Date.now() - slice >= CODEX_INVENTORY_PROJECTION_SLICE_MS) {
-          slice = Date.now()
-          await new Promise(resolve => setImmediate(resolve))
-          if (scope && !codexSnapshotScopeCurrent(scope)) { stats.goalStopped = true; return }
-        }
-        const threadId = queue[nextMember++]
-        if (!threadId) return
-        const current = codexThreadGoalCache.get(threadId)
-        const liveParent = codexSideParentThreadId(threadId) || ''
-        const expectedParent = listedIds.has(threadId) ? relations?.get(threadId) || '' : liveParent
-        if (relations && liveParent && expectedParent !== liveParent) continue
-        const verifyResumeGoal = !expectedParent && ['paused', 'blocked'].includes(current?.goalStatus)
-        if (!verifyResumeGoal && current?.goalFreshness === 'fresh' && current.goalStatus !== 'unknown') {
-          stats.goalReused += 1
-          continue
-        }
-        await refreshCodexThreadGoal(threadId, scope
-          ? { inventoryScope: scope, parentThreadId: expectedParent, onRead, force: verifyResumeGoal }
-          : { onRead, force: verifyResumeGoal })
+  const worker = async stop => {
+    for (;;) {
+      if (scope && !codexSnapshotScopeCurrent(scope)) { stats.goalStopped = true; return }
+      if (queue.length > 64 && Date.now() - lastYield >= CODEX_INVENTORY_PROJECTION_SLICE_MS) {
+        lastYield = Date.now()
+        await (pool?.pause?.(setImmediate) || new Promise(resolve => setImmediate(resolve)))
+        if (scope && !codexSnapshotScopeCurrent(scope)) { stats.goalStopped = true; return }
       }
+      if (stop?.(nextMember)) return
+      const threadId = queue[nextMember++]
+      if (!threadId) return
+      const current = codexThreadGoalCache.get(threadId)
+      const liveParent = codexSideParentThreadId(threadId) || ''
+      const expectedParent = listedIds.has(threadId) ? relations?.get(threadId) || '' : liveParent
+      if (relations && liveParent && expectedParent !== liveParent) continue
+      const verifyResumeGoal = !expectedParent && ['paused', 'blocked'].includes(current?.goalStatus)
+      if (!verifyResumeGoal && current?.goalFreshness === 'fresh' && current.goalStatus !== 'unknown') {
+        stats.goalReused += 1
+        continue
+      }
+      await refreshCodexThreadGoal(threadId, { inventoryScope: scope, parentThreadId: scope ? expectedParent : undefined,
+        onRead, bulk: true, force: verifyResumeGoal })
     }
-  )
-  await Promise.all(workers)
+  }
+  const limit = CODEX_THREAD_TURN_STATUS_CONCURRENCY
+  if (pool) await pool(limit, queue.length, worker)
+  else await Promise.all(Array.from({ length: Math.min(limit, queue.length) }, () => worker()))
   return stats
 }
 
@@ -4351,7 +4341,7 @@ async function inspectCodexEnvironment() {
     launchCandidates: launch.launchCandidates,
     statusFeedMode: desktopBridgeState === 'connected'
       ? 'desktop-live'
-      : platform === 'unsupported' ? 'unavailable' : 'connector-fallback',
+      : platform === 'unsupported' ? 'unavailable' : desktopBridgeState === 'paused' ? 'local-incremental' : 'connector-fallback',
     ...(codexDesktopLaunch ? { codexhost: await codexDesktopLaunch.inspect(companionOpenReadinessSettings) } : {}),
     checkedAt: Date.now(),
     ...(launch.invalid ? { errorCode: 'runtime-unavailable' } : {})
@@ -4423,9 +4413,6 @@ function codexProcessEndError(reason) {
   return codexError('process-exited', 'Codex App Server exited')
 }
 
-// A failed load degrades to "no endpoint, not secure": the connection
-// attempt this feeds never fires, and callers already treat a missing
-// endpoint as "Desktop IPC unavailable."
 function codexDesktopIpcEndpoint() {
   return codexDesktopIpcEndpointModule ? codexDesktopIpcEndpointModule.codexDesktopIpcEndpoint() : ''
 }
@@ -5406,9 +5393,10 @@ function codexDesktopUnreadReadGuard(primary) {
 
 class CodexDesktopCompanionBridge {
   constructor() {
-    this.state = 'not-checked'
+    this.state = codexDesktopIpcEndpointModule?.paused ? 'paused' : 'not-checked'
+    this.connectionStateSince = this.state === 'paused' ? Date.now() : 0
     this.socket = null
-    this.frames = codexDesktopIpcEndpointModule?.createFrameReader(CODEX_DESKTOP_IPC_FRAME_MAX_BYTES)
+    this.frames = this.state === 'paused' ? null : codexDesktopIpcEndpointModule?.createFrameReader(CODEX_DESKTOP_IPC_FRAME_MAX_BYTES)
     this.clientId = 'initializing-client'
     this.initializeRequestId = ''
     this.initializeTimer = null
@@ -5819,7 +5807,7 @@ class CodexDesktopCompanionBridge {
   }
 
   scheduleWaitingEdgeRefresh(threadId, { preserveOwner = false } = {}) {
-    if (!validCodexThreadId(threadId) || this.closed) return false
+    if (this.state === 'paused' || !validCodexThreadId(threadId) || this.closed) return false
     const pending = this.waitingEdgeRefreshes.get(threadId)
     if (preserveOwner && pending?.preserveOwner && this.streamWriteCurrent(threadId, pending.context)) return true
     const shadow = this.shadows.get(threadId) || this.sideShadows.get(threadId)
@@ -6759,15 +6747,17 @@ class CodexDesktopCompanionBridge {
   }
 
   ensure() {
+    if (this.closed || this.state === 'paused') return
     if (!codexDesktopIpcEndpointModule?.ensureConnection) { this.setState('failed'); return }
     void codexDesktopIpcEndpointModule.ensureConnection(this)
   }
 
   scheduleReconnect() {
-    if (codexDesktopIpcEndpointModule?.scheduleReconnect(this)) resourceUsage?.count('reconnect')
+    if (codexDesktopIpcEndpointModule?.scheduleReconnect?.(this)) resourceUsage?.count('reconnect')
   }
 
   async reconnectAfterUnavailable(checkDesktopProcess) {
+    if (this.closed || this.state === 'paused') return
     let running
     if (checkDesktopProcess) {
       const check = this.endpointCheck = {}
@@ -8522,7 +8512,7 @@ class CodexDesktopCompanionBridge {
     this.clearLatestTurnRefreshes()
     this.clearWaitingEdgeRefreshes()
     this.closeUnreadStateWatcher()
-    codexDesktopIpcEndpointModule?.cancelReconnect(this)
+    codexDesktopIpcEndpointModule?.cancelReconnect?.(this)
     if (this.initializeTimer) clearTimeout(this.initializeTimer)
     this.initializeRequestId = ''
     this.initializeTimer = null
@@ -8969,12 +8959,8 @@ function codexPrimeNativeInventory(scope, sample) {
     || !codexInventoryMembershipEnabled()) return
   codexNativeInventoryPrimed = scope.session
   const cutoff = Date.now() - CODEX_MISSING_ACTIVITY_MAPPING_RETENTION_MS
-  const priority = [...sample.rows.values()].filter(row => row.archived === 0 && row.kind !== 'guardian_review'
-    && (row.unread === 1 && row.kind !== 'subagent' || row.pinned === 1
-      || Math.max(row.updatedMs || row.updatedSecond * 1_000, row.recency || 0) >= cutoff))
-  priority.sort((left, right) => (right.updatedMs || right.updatedSecond * 1_000)
-    - (left.updatedMs || left.updatedSecond * 1_000))
-  for (const row of priority.slice(0, CODEX_TARGETED_INVENTORY_BATCH_SIZE * CODEX_TARGETED_INVENTORY_BATCH_LIMIT)) {
+  const limit = CODEX_TARGETED_INVENTORY_BATCH_SIZE * CODEX_TARGETED_INVENTORY_BATCH_LIMIT
+  for (const row of codexInventoryThreadTopologyModule?.codexPrimeCandidates?.(sample, cutoff, limit) || []) {
     queueCodexTargetedInventoryRead(row.id, undefined, Date.now(), true)
   }
 }
@@ -8992,7 +8978,7 @@ function codexWakeNativeInventory(source = 'manual') {
   const scope = { ...currentCodexInventoryScope(), listVersion: null }
   const directory = codexStateSqliteDirectory()
   const current = () => codexSnapshotScopeCurrent(scope) && directory === codexStateSqliteDirectory()
-  if (codexSubagentDiscovery?.codexRecentRootWakes && ['failed', 'not-running', 'incompatible'].includes(codexDesktopBridge?.state)) {
+  if (codexSubagentDiscovery?.codexRecentRootWakes && ['paused', 'failed', 'not-running', 'incompatible'].includes(codexDesktopBridge?.state)) {
     const baseline = codexNativeInventorySample
     void codexSubagentDiscovery.codexRecentRootWakes(directory, baseline, current).then(ids => {
       if (!current() || !codexInventoryMembershipEnabled() || baseline !== codexNativeInventorySample) return
@@ -9075,6 +9061,7 @@ function codexWakeNativeInventory(source = 'manual') {
 function queueCodexTargetedInventoryRead(threadId, hint, queuedAt = Date.now(), background = false, registryRetry = false) {
   if (!validCodexThreadId(threadId) || !codexInventoryMembershipEnabled()
     || codexRetiredThreadIds.has(threadId) || codexSubagentDiscovery?.codexIsInternalReviewThread?.(threadId)) return false
+  const enqueue = codexFirstTurns?.scheduleDrain || queueMicrotask
   const pending = codexTargetedInventoryPending.get(threadId)
   const inFlight = [...codexTargetedInventoryReads.values()].find(targets => targets.has(threadId))?.get(threadId)
   // A foreground wake at or after submission can be newer, even before the write receipt.
@@ -9092,7 +9079,7 @@ function queueCodexTargetedInventoryRead(threadId, hint, queuedAt = Date.now(), 
   if (pending) {
     resourceUsage?.count('mergedTarget')
     pending.hint = hint || pending.hint
-    if (pending.background && !background) queueMicrotask(drainCodexTargetedInventoryReads)
+    if (pending.background && !background) enqueue(drainCodexTargetedInventoryReads, queueMicrotask)
     pending.background &&= background
     return true
   }
@@ -9107,13 +9094,13 @@ function queueCodexTargetedInventoryRead(threadId, hint, queuedAt = Date.now(), 
     if (target.requestedAt || target.settled || !codexSnapshotScopeCurrent(scope)) return
     recordCodexTargetedInventoryDispatch(threadId, target, 0, 'queue-deadline')
   }, Math.max(0, CODEX_INVENTORY_RECHECK_DEADLINE_MS - delayMs)).unref?.()
-  queueMicrotask(drainCodexTargetedInventoryReads)
+  enqueue(drainCodexTargetedInventoryReads, queueMicrotask)
   return true
 }
 
 function codexHotUpdateConnectionEvidence(bridge, threadId, shadow = bridge?.shadows?.get(threadId) || bridge?.sideShadows?.get(threadId)) {
   if (!bridge?.connectionStateSince) return undefined
-  if (['not-running', 'failed', 'incompatible'].includes(bridge.state)) {
+  if (['paused', 'not-running', 'failed', 'incompatible'].includes(bridge.state)) {
     return { connectionMode: 'disconnected', connectionSince: bridge.connectionStateSince }
   }
   const stream = bridge?.streamProtocolFor?.(threadId)
@@ -9157,23 +9144,23 @@ function recordCodexTargetedInventoryDispatch(threadId, target, requestedAt, rea
 function drainCodexTargetedInventoryReads() {
   if (!codexTargetedInventoryPending.size || !codexInventoryMembershipEnabled()) return
   for (const [operation, targets] of codexTargetedInventoryReads) {
-    const target = targets.values().next().value
-    if (!codexSnapshotScopeCurrent(target.scope)) codexTargetedInventoryReads.delete(operation)
+    if (!codexSnapshotScopeCurrent(targets.values().next().value.scope)) codexTargetedInventoryReads.delete(operation)
   }
-  if (codexTargetedInventoryReads.size >= CODEX_TARGETED_INVENTORY_BATCH_LIMIT) return
+  const reads = codexTargetedInventoryReads, lanes = CODEX_TARGETED_INVENTORY_BATCH_LIMIT
+  const drain = { input: typeof codexProcess === 'undefined' ? null : codexProcess?.stdin, now: Date.now(), waiting: codexTargetedInventoryPending.size }
+  if (reads.size >= lanes && !codexInventoryThreadTopologyModule?.codexHasRoom?.(reads, lanes, CODEX_TARGETED_INVENTORY_BATCH_SIZE, drain)) return
   codexEnsureDesktopBridge()
   const scope = { ...currentCodexInventoryScope(), listVersion: null }
-  const busy = new Set([...codexTargetedInventoryReads.values()].flatMap(targets => [...targets.keys()]))
+  const busy = new Set([...reads.values()].flatMap(targets => [...targets.keys()]))
   const pending = [...codexTargetedInventoryPending].filter(([id]) => !busy.has(id))
   if (codexFirstTurns) codexFirstTurns.prioritize(pending, codexNativeInventorySample, id =>
     !codexActivityInventory.has(id) && !codexSideParentThreadId(id) && !codexRolloutDecisionTrackers.has(id))
   else pending.sort((a, b) => Number(a[1].background) - Number(b[1].background) || a[1].queuedAt - b[1].queuedAt)
-  while (pending.length && codexTargetedInventoryReads.size < CODEX_TARGETED_INVENTORY_BATCH_LIMIT) {
-    const background = pending[0][1].background
-    if (background && codexTargetedInventoryReads.size >= CODEX_TARGETED_INVENTORY_BATCH_LIMIT - 2) break
-    const targets = codexInventoryThreadTopologyModule?.codexTakeRootBatch?.(
-      pending, CODEX_TARGETED_INVENTORY_BATCH_SIZE, codexSideParentThreadId, codexNativeInventorySample
-    ) || new Map([pending.shift()])
+  while (pending.length) {
+    const targets = codexInventoryThreadTopologyModule?.codexTakeRootBatch?.(pending, CODEX_TARGETED_INVENTORY_BATCH_SIZE, codexSideParentThreadId,
+      codexNativeInventorySample, reads, lanes, drain) ?? (!codexInventoryThreadTopologyModule?.codexTakeRootBatch
+        && reads.size < lanes - (pending[0][1].background ? 2 : 0) ? new Map([pending.shift()]) : null)
+    if (!targets) break
     for (const [id, target] of targets) {
       target.scope = scope
       codexTargetedInventoryPending.delete(id)
@@ -9404,7 +9391,7 @@ function ensureCodexInventoryMembershipWatchers(options = {}) {
           const pending = codexWatchedRolloutCandidates.get(rolloutId)
           if (pending && (pending.firstWrite || pending.path !== path.resolve(root, String(filename))
             || !codexRolloutProof(pending))) return
-          if (!['failed', 'not-running', 'incompatible'].includes(codexDesktopBridge?.state)
+          if (!['paused', 'failed', 'not-running', 'incompatible'].includes(codexDesktopBridge?.state)
             || codexActivityInventory.has(rolloutId) || codexRolloutDecisionTrackers.has(rolloutId)
             || codexRetiredThreadIds.has(rolloutId) || codexSideParentThreadId(rolloutId)) return
           if (pending) {
@@ -9505,18 +9492,18 @@ function codexActivityDelta(entries, inventoryChanged, receivedAt = Date.now(), 
   }
 }
 
-function sampleCodexActivityEvidence(value, interactionEvidence) {
+function sampleCodexActivityEvidence(value, interactionEvidence, includeInteractions = true) {
   const match = companionCodexInventoryMatchV7(value.key)
   return {
     match,
     privateEvidence: match ? codexPrivateBranchEvidence(match.threadId, match.known) : null,
     nativeInteraction: interactionEvidence?.taskKey === value.key ? interactionEvidence
-      : match && value.readStateOnly !== true
+      : includeInteractions && match && value.readStateOnly !== true
         ? codexDesktopBridge?.companionInteractionEvidenceForParent?.(match.threadId) : null
   }
 }
 
-function codexActivitySemanticFingerprint(value, sample = sampleCodexActivityEvidence(value)) {
+function codexActivitySemanticFingerprint(value, sample = sampleCodexActivityEvidence(value, null, false)) {
   const entry = codexActivityPublicEntry(value)
   if (!entry.key) return null
   const semanticEntry = { ...entry }
@@ -9535,17 +9522,17 @@ function codexActivitySemanticFingerprint(value, sample = sampleCodexActivityEvi
   }
 }
 
-function codexActivityInventorySemanticFingerprint() {
-  const entries = [...codexActivityInventory.values()]
-    .map((value) => codexActivitySemanticFingerprint(value))
-    .filter(Boolean)
-    .sort((left, right) => left.lane.localeCompare(right.lane))
-    .map((entry) => [entry.lane, entry.value])
-  return JSON.stringify({
-    sourceFingerprint: codexActivitySourceFingerprint,
-    bridgeState: codexDesktopBridge?.state || 'not-checked',
-    entries
-  })
+function codexActivityInventorySemanticFingerprint(previous) {
+  // Keep exact lane strings for this comparison only. Always sample every root:
+  // private branch evidence may also initiate child identity recovery.
+  const entries = Array.from(codexActivityInventory.values(), value => codexActivitySemanticFingerprint(value))
+    .filter(Boolean).sort((left, right) => left.lane.localeCompare(right.lane))
+  const source = codexActivitySourceFingerprint
+  const state = codexDesktopBridge?.state || 'not-checked'
+  if (previous && previous.source === source && previous.state === state && entries.length === previous.entries.length
+    && entries.every(({ lane, value }, at) => previous.entries[at].lane === lane && previous.entries[at].value === value))
+    return previous
+  return { source, state, entries }
 }
 
 function codexPrimeActivitySemanticFingerprints() {
@@ -10161,8 +10148,8 @@ function handleCodexStdout(chunk) {
   }
 }
 
-function sendCodexRpc(method, params, timeoutMs = CODEX_RPC_TIMEOUT_MS, observation) {
-  if (!codexProcess || !codexProcess.stdin || typeof codexProcess.stdin.write !== 'function') {
+function sendCodexRpc(method, params, timeoutMs = CODEX_RPC_TIMEOUT_MS, observation, isCurrent) {
+  if (typeof codexProcess?.stdin?.write !== 'function') {
     return Promise.reject(codexError('process-exited', 'Codex App Server is unavailable'))
   }
   const threadId = codexRecord(params).threadId
@@ -10171,29 +10158,33 @@ function sendCodexRpc(method, params, timeoutMs = CODEX_RPC_TIMEOUT_MS, observat
     && codexDesktopBridge?.streamStateReliable(threadId) === false) {
     return Promise.reject(codexError('state-changed', 'Codex 状态待核验，未发送'))
   }
-  const id = ++codexRpcId
-  return new Promise((resolve, reject) => {
+  const submit = remaining => new Promise((resolve, reject) => {
+    const id = ++codexRpcId
     const timeoutId = setTimeout(() => {
       codexRpcPending.delete(id)
       reject(codexError('timeout', 'Codex App Server request timed out'))
-    }, timeoutMs)
+    }, remaining)
     codexRpcPending.set(id, { resolve, reject, timeoutId, observation })
     try {
       if (observation) observation.statusRequestedAt = Date.now()
       const frame = `${JSON.stringify({ method, id, params: params || {} })}\n`
-      if (typeof observation?.onSent === 'function') {
-        codexProcess.stdin.write(frame, error => {
-          if (error) return
-          try { observation.onSent(Date.now()) } catch {}
-        })
-      } else codexProcess.stdin.write(frame)
+      const sent = typeof observation?.onSent === 'function' ? error => {
+        if (!error) try { observation.onSent(Date.now()) } catch {}
+      } : undefined
+      const accepted = sent ? codexProcess.stdin.write(frame, sent) : codexProcess.stdin.write(frame)
+      if (accepted === false && scheduled) codexFirstTurns.noteBlocked?.(codexProcess.stdin)
     } catch {
       clearTimeout(timeoutId)
       codexRpcPending.delete(id)
       reject(codexError('process-exited', 'Codex App Server write failed'))
-      return
     }
   })
+  // Defer reads only. A submitted frame keeps its own write receipt and deadline.
+  const cold = observation?.coldCurrent
+  const scheduled = (cold || method === 'thread/read' || method === 'thread/turns/list' || method === 'thread/goal/get')
+    && codexFirstTurns?.coldWrite
+  return scheduled ? scheduled(() => codexProcess?.stdin, cold || isCurrent, timeoutMs, submit, codexError, !cold)
+    : submit(timeoutMs)
 }
 
 function notifyCodexRpc(method, params) {
@@ -10283,7 +10274,7 @@ async function requestCodexRpc(method, params, timeoutMs = CODEX_RPC_TIMEOUT_MS,
   else {
     await startCodexServer()
     if (isCurrent?.() === false) return null
-    result = await sendCodexRpc(method, params, timeoutMs, options.observation)
+    result = await sendCodexRpc(method, params, timeoutMs, options.observation, isCurrent)
   }
   if (options.observeMembership !== false && (method === 'thread/list' || method === 'thread/read')
     && sourceDomain === codexCausalDomain && isCurrent?.() !== false) {
@@ -12484,8 +12475,8 @@ function codexProbeExactProcess(command, args, noMatchCode = 1) {
     : Promise.resolve(false)
 }
 
-async function codexDesktopIsRunning() {
-  return codexDesktopProcessProbe ? codexDesktopProcessProbe.codexDesktopIsRunning() : false
+async function codexDesktopIsRunning(requireProbe = false) {
+  return codexDesktopProcessProbe ? codexDesktopProcessProbe.codexDesktopIsRunning() : requireProbe ? null : false
 }
 
 function codexProjectActionAlias(project, sourceFingerprint, now) {
@@ -12823,7 +12814,13 @@ async function readCodexThreadListPages(archived, options, scope) {
       const timeout = options.deadlineAt === undefined ? undefined : options.deadlineAt - Date.now()
       if (timeout !== undefined && timeout <= 0) throw codexError('timeout', 'Codex thread list observation expired')
       const listRead = options.sectionId ? '' : archived ? 'archive' : options.stateDbOnly ? 'index' : 'activity'
-      const observation = listRead && { onSent: () => { codexRosterReadCounts[listRead] += 1 } }
+      const observation = listRead && { onSent: () => {
+        codexRosterReadCounts[listRead] += 1
+        // Overlap only after initialization. The scan joins this sample or retries a failed prefetch.
+        if (listRead === 'index' && pageIndex === 0 && options.warmArchive === codexInventoryArchiveRevision && current()) {
+          listAllCodexThreads(true, { scope, background: true }).catch(() => {})
+        }
+      } }
       const page = codexRecord(await requestCodexRpc('thread/list', {
         limit: CODEX_THREAD_PAGE_SIZE,
         archived: archived === true,
@@ -13017,7 +13014,7 @@ async function recoverCodexTargetedInventory(targets, scope) {
       if (!metadata || !guard() || metadata.ephemeral === true || metadata.threadSource === 'guardian_review') return null
       const machine = codexSubagentDiscovery?.isSubAgentThreadSource?.(metadata.threadSource)
       const thread = machine ? await codexSubagentDiscovery.codexTargetedSpawnMember?.(
-        metadata, directory, guard, spawnProofs) : metadata
+        metadata, directory, guard, spawnProofs, targets.size > 1) : metadata
       if (machine && !thread && current()) scheduleCodexNativeInventoryCoverage()
       const spawnParent = spawnProofs.get(threadId)?.parent
       if (!thread || !guards.get(threadId)()) return null
@@ -13098,7 +13095,7 @@ async function recoverCodexTargetedInventory(targets, scope) {
   const dirty = new Map(eligibleRows.map(row => [row.id, codexThreadTurnStatusDirty.get(row.id)]))
   const dirtyIds = new Set(eligibleRows.filter(row => targets.has(row.id)
     || !codexThreadTurnStatusCache.has(row.id)).map(row => row.id))
-  const turns = await readCodexThreadTurnStatuses(eligibleRows, dirtyIds, sideRelations, scope, pathCurrent, prefetchedTurns)
+  const turns = await readCodexThreadTurnStatuses(eligibleRows, dirtyIds, sideRelations, scope, pathCurrent, prefetchedTurns, null, true)
   const turnsAt = Date.now()
   timings.memberAndTurnMs = turnsAt - registryAt
   const reportCoverage = (admitted, members) => noteCodexInventorySample('targeted-inventory', 'sampled', {
@@ -13438,6 +13435,7 @@ async function recoverCodexTargetedInventory(targets, scope) {
   }
   if ([...targets.keys()].some(id => !roots.has(id) && !relations.has(id)
     && !codexWatchedRolloutCandidates.has(id))) scheduleCodexNativeInventoryCoverage()
+  if (admittedTargetCount === 1 && typeof codexProcess !== 'undefined') codexInventoryThreadTopologyModule?.codexObserveReply?.(codexProcess?.stdin, targets, Date.now())
   reportCoverage(admittedTargetCount, nativeSamples)
 }
 
@@ -13620,7 +13618,7 @@ function codexRecoverAttachedSideInterruption(thread, proof, observation, compre
 }
 
 async function readCodexThreadTurnStatuses(rows, dirtyThreadIds = new Set(), sideRelations = new Map(),
-  scope = currentCodexInventoryScope(), memberCurrent = () => true, prefetchedTurns = new Map()) {
+  scope = currentCodexInventoryScope(), memberCurrent = () => true, prefetchedTurns = new Map(), pool = null, targeted = false) {
   const candidates = rows.map(codexRecord)
   const latest = new Map()
   const nonConversationIds = new Set()
@@ -13681,7 +13679,7 @@ async function readCodexThreadTurnStatuses(rows, dirtyThreadIds = new Set(), sid
       && codexRetiredThreadIds.get(thread.id) === startedRetirement
       && codexSubagentDiscovery?.codexIsInternalReviewThread?.(thread.id) !== true
     let pageSource
-    let observation = {}
+    let observation = targeted ? {} : { coldCurrent: beforeWriteCurrent, coldScope: scope }
     let warmPage = null
     try {
       let prefetched = prefetchedTurns.get(thread.id)
@@ -13796,7 +13794,7 @@ async function readCodexThreadTurnStatuses(rows, dirtyThreadIds = new Set(), sid
       && (order === 'unknown' || order === 'newer' && pendingStart?.turnId === turn.id
         && pendingStart.predecessorId === previousTurn.id)) {
       let ordered = pageSource.data.length >= 2 ? pageSource : null
-      const pairObservation = ordered ? observation : {}
+      const pairObservation = ordered ? observation : targeted ? {} : { coldCurrent: beforeWriteCurrent, coldScope: scope }
       try {
         ordered ||= codexRecord(await requestCodexRpc('thread/turns/list', {
           threadId: thread.id, limit: 2, sortDirection: 'desc', itemsView: 'notLoaded'
@@ -13824,30 +13822,30 @@ async function readCodexThreadTurnStatuses(rows, dirtyThreadIds = new Set(), sid
 
   const readQueue = [...queue.filter(thread => thread.attachedToThreadId), ...queue.filter(thread => !thread.attachedToThreadId)]
   let nextRead = 0
-  let slice = Date.now()
-  const workers = Array.from(
-    { length: Math.min(CODEX_THREAD_TURN_STATUS_CONCURRENCY, queue.length) },
-    async () => {
-      for (;;) {
+  let lastYield = Date.now()
+  const worker = async stop => {
+    for (;;) {
+      if (unavailableError || !codexSnapshotScopeCurrent(scope)) return
+      if (queue.length > 64 && Date.now() - lastYield >= CODEX_INVENTORY_PROJECTION_SLICE_MS) {
+        lastYield = Date.now()
+        await (pool?.pause?.(setImmediate) || new Promise(resolve => setImmediate(resolve)))
         if (unavailableError || !codexSnapshotScopeCurrent(scope)) return
-        if (queue.length > 64 && Date.now() - slice >= CODEX_INVENTORY_PROJECTION_SLICE_MS) {
-          slice = Date.now()
-          await new Promise(resolve => setImmediate(resolve))
-          if (unavailableError || !codexSnapshotScopeCurrent(scope)) return
-        }
-        const thread = readQueue[nextRead++]
-        if (!thread) return
-        if (await readOne(thread)) continue
-        if (unavailableError || !codexSnapshotScopeCurrent(scope)) return
-        if (await readOne(thread)) continue
-        const retained = thread.attachedToThreadId && codexThreadTurnStatusCache.get(thread.id)
-        if (retained?.turn && retained.parentThreadId === sideRelations.get(thread.id)
-          && codexSnapshotScopeCurrent(retained.scope)) latest.set(thread.id, retained.turn)
-        unresolvedIds.add(thread.id)
       }
+      if (stop?.(nextRead)) return
+      const thread = readQueue[nextRead++]
+      if (!thread) return
+      if (await readOne(thread)) continue
+      if (unavailableError || !codexSnapshotScopeCurrent(scope)) return
+      if (await readOne(thread)) continue
+      const retained = thread.attachedToThreadId && codexThreadTurnStatusCache.get(thread.id)
+      if (retained?.turn && retained.parentThreadId === sideRelations.get(thread.id)
+        && codexSnapshotScopeCurrent(retained.scope)) latest.set(thread.id, retained.turn)
+      unresolvedIds.add(thread.id)
     }
-  )
-  await Promise.all(workers)
+  }
+  const limit = CODEX_THREAD_TURN_STATUS_CONCURRENCY
+  if (pool) await pool(limit, queue.length, worker)
+  else await Promise.all(Array.from({ length: Math.min(limit, queue.length) }, () => worker()))
   if (unavailableError) throw unavailableError
   return { latest, nonConversationIds, emptySideProofs, readSucceededIds, reusedIds, unresolvedIds }
 }
@@ -14040,7 +14038,8 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
       : (attempt === 0 && roster?.archiveRevision === archiveRevision && codexSnapshotScopeCurrent(roster.scope)
       && roster.scope.listVersion === scope.listVersion && roster)
     const previousList = codexThreadListSamples.get('active')
-    const listedRows = reusedRoster ? reusedRoster.unarchivedRows : await listAllCodexThreads(false, { scope, background: true })
+    const listedRows = reusedRoster ? reusedRoster.unarchivedRows : await listAllCodexThreads(false,
+      { scope, background: true, warmArchive: codexVerifiedOfficialThreadIds === null ? archiveRevision : null })
     checkScope()
     if (archiveChanged()) continue
     const listedThreadIds = new Set(listedRows.map((row) => codexRecord(row).id).filter(validCodexThreadId))
@@ -14107,8 +14106,7 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
         || reason === 'archive-inventory-confirmed' && listedThreadIds.has(threadId)))
     const archiveRequired = hasMissingRecoveryThread || hasArchiveToVerify
     const archiveSample = codexThreadListSamples.get('archived')
-    const archiveAlreadyRead = archiveSample?.archiveRevision === archiveRevision
-      && codexSnapshotScopeCurrent(archiveSample.scope)
+    const archiveAlreadyRead = archiveSample?.archiveRevision === archiveRevision && codexSnapshotScopeCurrent(archiveSample.scope)
     const archivedRows = reusedRoster?.archivedRows
       ?? (coldInventory || archiveRequired || archiveAlreadyRead
         ? await listAllCodexThreads(true, { scope, background: true }).catch(error => {
@@ -14203,8 +14201,8 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
         },
         readTurn: (threadId, observation, current) => requestCodexRpc('thread/turns/list',
           { threadId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded' },
-          CODEX_THREAD_TURN_STATUS_TIMEOUT_MS, current, { observation }),
-        readGoal: (id, onRead) => refreshCodexThreadGoal(id, { inventoryScope: warmScope, parentThreadId: '', onRead })
+          CODEX_THREAD_TURN_STATUS_TIMEOUT_MS, current, { observation: Object.assign(observation, { coldCurrent: current, coldScope: warmScope }) }),
+        readGoal: (id, onRead) => refreshCodexThreadGoal(id, { inventoryScope: warmScope, parentThreadId: '', onRead, bulk: true })
       }) : null
     const [subagentRows, codexhost] = await discover().finally(() => warm?.close())
     checkScope()
@@ -14264,8 +14262,10 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
       ? eligibleRows.filter((thread) => !codexhostDiscovery.isExternalThreadId(codexRecord(thread).id))
       : eligibleRows
     const stages = { turnMs: 0, goalMs: 0, coldMs: 0, turnCount: 0, goalReads: 0, goalReused: 0, coldCount: 0 }
+    const pool = coldInventory && nativeListComplete && archivedRows && codexFirstTurns?.coldPool?.(startedAt,
+      () => codexFirstTurns.coldBusy(codexTargetedInventoryPending, codexProcess?.stdin))
     const goalStarted = Date.now()
-    const goalWork = readCodexThreadGoals(officialEligibleRows, scope, sideRelations).then((stats) => {
+    const goalWork = readCodexThreadGoals(officialEligibleRows, scope, sideRelations, pool).then((stats) => {
       stages.goalMs = Date.now() - goalStarted
       stages.goalReads = stats.goalReads
       stages.goalReused = stats.goalReused
@@ -14273,7 +14273,7 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
     })
     const turnStarted = Date.now()
     const turnAndAdmission = readCodexThreadTurnStatuses(officialEligibleRows, new Set(dirtySnapshot.keys()),
-      sideRelations, scope, undefined, warm?.turns)
+      sideRelations, scope, undefined, warm?.turns, pool)
       .then(async (turns) => {
         stages.turnMs = Date.now() - turnStarted
         stages.turnCount = turns.readSucceededIds.size
@@ -14714,8 +14714,8 @@ async function scanVerifiedCodexInventory(scope = currentCodexInventoryScope()) 
       [...activityInventory.keys()].filter((threadId) => !codexhostDiscovery?.isExternalThreadId?.(threadId)),
       { heldEdges, unreadSample: { unreadIds, turnsRead: turns.readSucceededIds } }
     )
-    const inventoryChanged = previousInventoryFingerprint !== codexActivityInventorySemanticFingerprint()
-    if (inventoryChanged) codexActivityGeneration += 1
+    const firstPublicKey = !previousActivityInventory.size && codexActivityPublicEntry(activityInventory.values().next().value).key
+    if (firstPublicKey || previousInventoryFingerprint !== codexActivityInventorySemanticFingerprint(previousInventoryFingerprint)) codexActivityGeneration += 1
     if (!companionTaskKernel) codexPrimeActivitySemanticFingerprints()
     const activityByKey = new Map([...activityInventory.values()].map((entry) => [entry.key, entry]))
     for (const thread of threads) applyCodexActivityEvidenceToThreadV7(thread, activityByKey.get(thread.key))

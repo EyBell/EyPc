@@ -87,6 +87,26 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
     scope.started()
   }
 
+  const liveEventTypes = new Set([
+    'agent_message',
+    'agent_reasoning',
+    'mcp_tool_call_begin',
+    'mcp_tool_call_end',
+    'patch_apply_begin',
+    'patch_apply_end',
+  ])
+  const liveResponseTypes = new Set([
+    'custom_tool_call',
+    'custom_tool_call_output',
+    'function_call',
+    'function_call_output',
+    'reasoning'
+  ])
+  // Include every boundary handled below, in addition to the live types.
+  const runtimeTypes = new RegExp('"(?:' + [
+    ...liveEventTypes, ...liveResponseTypes, 'task_started', 'task_complete', 'turn_aborted', 'error', 'item_completed'
+  ].join('|') + ')"')
+
   function codexRolloutRuntimeStateText(text, appendedBytes = 0, orderedTurn, observedTurnId = '', reader) {
     const state = {
       known: false,
@@ -98,22 +118,10 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
     }
     if (typeof text !== 'string' || !text) return state
     if (observedTurnId) state.observedTurnId = observedTurnId
-    const liveEventTypes = new Set([
-      'agent_message',
-      'agent_reasoning',
-      'mcp_tool_call_begin',
-      'mcp_tool_call_end',
-      'patch_apply_begin',
-      'patch_apply_end',
-    ])
-    const liveResponseTypes = new Set([
-      'custom_tool_call',
-      'custom_tool_call_output',
-      'function_call',
-      'function_call_output',
-      'reasoning'
-    ])
     let interruptedAt = 0
+    // Every UTF-16 code unit needs at least one UTF-8 byte. Most old
+    // edges can be ruled out without encoding their entire suffix.
+    const appended = end => text.length - end < appendedBytes && Buffer.byteLength(text.slice(end)) < appendedBytes
     let lineEnd = -1
     let edgeEnd = 0
     let startEnd = -1
@@ -154,11 +162,16 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
       )
       return order === 'newer' || (order === 'older' && !usePreviousEnd) ? order : 'unknown'
     }
+    const standalone = !reader && process.env?.EYPC_RESOURCE_PARSE !== '0'
     const lines = reader?.split ? reader.split(text, true) : text.split('\n')
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]
       lineEnd += line.length + 1
       if (!line || line.length > MAX_ROLLOUT_RUNTIME_LINE_BYTES) continue
+      // Short rows are cheaper to parse directly. A runtime type consists
+      // of ASCII letters and underscores, so only Unicode escapes can hide
+      // its literal spelling. Never infer an event from a substring match.
+      if (standalone && line.length >= 512 && !runtimeTypes.test(line) && !line.includes('\\u')) continue
       let parsed
       try { parsed = reader ? reader.parse(line, lines.length - i) : JSON.parse(line) } catch { continue }
       const source = record(parsed)
@@ -177,7 +190,7 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
         && /^context_?compaction$/i.test(String(payload.item?.type || ''))) {
         const itemId = payload.item.id
         if (turnId && typeof itemId === 'string' && itemId.length > 0 && itemId.length <= 512
-          && appendedBytes > 0 && Buffer.byteLength(text.slice(lineEnd)) < appendedBytes) {
+          && appendedBytes > 0 && appended(lineEnd)) {
           state.compactionEnd = { turnId, itemId }
         }
         continue
@@ -334,16 +347,16 @@ function createCodexRolloutRuntimeState(dependencies = {}) {
     if (!sawTurnBoundary && identifiedItemAt > 0) state.turnActivityAt = identifiedItemAt
     if (state.phase === 'active' && itemAt > 0) state.latestTurnItemAt = itemAt
     if (state.edge === 'turn-aborted' && interruptedAt > 0) state.interruptedAt = interruptedAt
-    if (state.pendingStart && appendedBytes > 0 && Buffer.byteLength(text.slice(pendingStartEnd)) < appendedBytes) {
+    if (state.pendingStart && appendedBytes > 0 && appended(pendingStartEnd)) {
       state.pendingStart.appended = true
     }
     if (retainedTerminal?.at === state.edgeAt && retainedTerminal?.precision) {
       state.terminalAtPrecisionMs = retainedTerminal.precision
     }
-    if (state.known && appendedBytes > 0 && Buffer.byteLength(text.slice(edgeEnd)) < appendedBytes) {
+    if (state.known && appendedBytes > 0 && appended(edgeEnd)) {
       state.appended = true
-      if (startEnd >= 0 && Buffer.byteLength(text.slice(startEnd)) < appendedBytes) state.startAppended = true
-      if (state.phase === 'active' && itemEnd >= 0 && Buffer.byteLength(text.slice(itemEnd)) < appendedBytes) {
+      if (startEnd >= 0 && appended(startEnd)) state.startAppended = true
+      if (state.phase === 'active' && itemEnd >= 0 && appended(itemEnd)) {
         state.appendedTurnItemAt = itemAt
       }
     }

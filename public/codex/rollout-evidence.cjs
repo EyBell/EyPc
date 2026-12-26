@@ -48,6 +48,15 @@ const QUESTION_CARD_OPEN = /^ {0,3}:::question_for_user(?:\{(?:recommend=([1-9]\
 const QUESTION_CARD_CLOSE = /^ {0,3}:::[ \t]*$/
 const MARKDOWN_FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/
 
+// A match only permits parsing. Input accepts the user role for response
+// messages. Shared input rows also feed runtime, so limit that filter to the
+// uncached prefix. The reader falls back to JSON for any Unicode escape.
+const inputTypes = /"(?:task_started|task_complete|turn_aborted|error|item_completed|user_message|user|function_call|function_call_output)"/
+const planTypes = new RegExp('"(?:task_started|task_complete|turn_aborted|item_completed|' +
+  [...PLAN_EXECUTION_EVENT_TYPES].join('|') + ')"')
+const mayAffectInput = (line, shared) => shared || inputTypes.test(line)
+const mayAffectPlan = line => planTypes.test(line)
+
 function readCodexAsyncQuestionReplies(value) {
   if (typeof value !== 'string' || value.length > 262144) return []
   const match = value.trim().match(/^<send_user_message_question_reply>([\s\S]*)<\/send_user_message_question_reply>$/)
@@ -352,7 +361,8 @@ function createCodexRolloutEvidence(dependencies = {}) {
       const line = lines[i]
       if (!line || line.length > MAX_ROLLOUT_LINE_BYTES) continue
       let parsed
-      try { parsed = reader ? reader.parse(line, lines.length - i) : JSON.parse(line) } catch { continue }
+      try { parsed = reader ? reader.parse(line, lines.length - i, mayAffectInput) : JSON.parse(line) } catch { continue }
+      if (parsed === undefined) continue
       const source = record(parsed)
       const payload = record(source.payload)
       const eventTurnId = codexReliableTurnId(payload)
@@ -591,7 +601,8 @@ function createCodexRolloutEvidence(dependencies = {}) {
       const line = lines[i]
       if (!line || line.length > MAX_ROLLOUT_LINE_BYTES) continue
       let parsed
-      try { parsed = reader ? reader.parse(line, lines.length - i) : JSON.parse(line) } catch { continue }
+      try { parsed = reader ? reader.parse(line, lines.length - i, mayAffectPlan) : JSON.parse(line) } catch { continue }
+      if (parsed === undefined) continue
       const source = record(parsed)
       const payload = record(source.payload)
       if (source.type !== 'event_msg') continue

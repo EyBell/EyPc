@@ -179,6 +179,8 @@
         "preload/float.js",
         "public/float-preload.js",
         "src/help/guides/codex.md",
+        "src/domain/codexEnvironmentPresentation.ts",
+        "tests/domain/codexEnvironmentPresentation.test.ts",
         "preload/claude/*",
         "preload/codex/*",
         "preload/cursor/*",
@@ -213,6 +215,7 @@
         "tests/platform/codexSubagentDiscovery.test.ts",
         "tests/scripts/providerContractDrift.test.ts",
         "tests/platform/orcaWake.test.ts",
+        "tests/platform/codexInventoryQueue.test.ts",
         "tests/platform/codexDesktopIpcRecovery.test.ts",
         "tests/platform/orcaCli.test.ts"
       ],
@@ -562,6 +565,7 @@
       "id": "codex-launch-diagnostics",
       "kind": "vitest",
       "files": [
+        "tests/domain/codexEnvironmentPresentation.test.ts",
         "tests/platform/codexCliDiagnostics.test.ts",
         "tests/platform/codexRuntimeDiagnostics.test.ts"
       ]
@@ -719,6 +723,7 @@
         "tests/platform/orcaUnreadBridge.test.ts",
         "tests/platform/providerEvidenceAdapterV7.test.ts",
         "tests/platform/codexSubagentDiscovery.test.ts",
+        "tests/platform/codexInventoryQueue.test.ts",
         "tests/platform/codexDesktopIpcRecovery.test.ts"
       ]
     },

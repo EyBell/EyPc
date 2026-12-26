@@ -4,7 +4,7 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, posix } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 
 const { createCodexSubagentDiscovery } = createRequire(import.meta.url)('../../preload/codex/subagent-discovery.cjs')
 const id = (n: number) => '00000000-0000-4000-8000-' + n.toString(16).padStart(12, '0')
@@ -415,5 +415,225 @@ cli('keeps the next commit after a grouped snapshot and refreshes an emptied tab
     const restored = await f.read(empty)
     expect(restored.sample.rows.size).toBe(1)
     expect(restored.sample.rows.get(id(11)).project).toBe('restored')
+  } finally { f.close() }
+})
+
+cli('keeps a cancelled probe from disabling the next generation for sixty seconds', async () => {
+  const f = fixture(true)
+  try {
+    const warm = await f.read((await f.read()).sample)
+    const pending = f.reader.codexReadInventoryIndex(f.dir, () => true, { previous: warm.sample })
+    f.reader.codexResetSubagentDiscovery()
+    expect(await pending).toBeNull()
+    const fresh = await f.read()
+    const reopened = await f.read(fresh.sample)
+    expect(reopened.progress.sharedReader).toBe(true)
+    expect(reopened.progress.versionReused).toBeUndefined()
+    expect(f.counts()).toEqual({ pipes: 2, launches: 2 })
+  } finally { f.close() }
+})
+
+cli('uses both pipes across attachment, recent and index reads without advancing either witness', async () => {
+  const f = fixture(true, true)
+  try {
+    const warm = (await f.read((await f.read()).sample)).sample
+    const attach = () => f.reader.codexReadAttachedSides(f.dir, () => true)
+    const update = f.db.prepare('UPDATE threads SET attached_thread_parent_id=? WHERE id=?')
+    update.run(id(1), id(65))
+    const [sides, first] = await Promise.all([attach(), f.read(warm)])
+    expect(sides.parents.get(id(65))).toBe(id(1))
+    expect(first.sample.rows.get(id(65)).attachedParent).toBe(id(1))
+    expect(first.progress.sharedReader).toBe(true)
+    update.run(id(2), id(65))
+    const [second, latest] = await Promise.all([f.read(first.sample), attach()])
+    expect(latest.parents.get(id(65))).toBe(id(2))
+    expect(second.sample.rows.get(id(65)).attachedParent).toBe(id(2))
+    const changed = Date.now()
+    f.db.prepare('UPDATE threads SET updated_at_ms=? WHERE id=?').run(changed, id(4))
+    const [recent, active] = await Promise.all([f.reader.codexRecentRootWakes(f.dir, second.sample, () => true), attach()])
+    expect(recent).toEqual([id(4)])
+    expect(active.verified).toBe(true)
+    expect((await f.read(second.sample)).sample.rows.get(id(4)).updatedMs).toBe(changed)
+    expect(f.counts()).toEqual({ pipes: 2, launches: 1 })
+  } finally { f.close() }
+})
+
+cli('dispatches each receipt batch at the original microtask, sees WAL edges and isolates the third read', async () => {
+  const f = fixture(true, true)
+  try {
+    const add = f.db.prepare('INSERT OR REPLACE INTO thread_read_receipts VALUES (?,1,?,?)')
+    add.run(id(0), null, 'a')
+    add.run(id(1), null, 'b')
+    const read = (ids: unknown[], current = true) => f.reader.codexReadRootCompletionReceipts(f.dir, ids, () => current)
+    const warm = (await f.read((await f.read()).sample)).sample
+    const idle = f.reader.codexReadAttachedSides(f.dir, () => true)
+    const batched = Promise.all([read([id(0)]), read([id(1)]), read([id(1)], false)])
+    await Promise.resolve()
+    expect(f.queries()).toBe(4)
+    expect(f.counts()).toEqual({ pipes: 2, launches: 1 })
+    const third = read([id(0)])
+    await Promise.resolve()
+    expect(f.counts()).toEqual({ pipes: 2, launches: 2 })
+    const [a, b, retired] = await batched
+    expect([...a.keys()]).toEqual([id(0)])
+    expect([...b.keys()]).toEqual([id(1)])
+    expect(retired).toBeNull()
+    expect((await idle).verified).toBe(true)
+    expect((await third).get(id(0)).unread).toBe(false)
+    f.afterProbe(() => add.run(id(0), 'c', 'c'))
+    expect((await read([id(0)])).get(id(0)).turnId).toBe('a')
+    expect((await read([id(0)])).get(id(0))).toMatchObject({ unread: true, turnId: 'c' })
+    expect((await f.read(warm)).sample.rows.get(id(0)).unread).toBe(1)
+    const count = f.queries()
+    expect((await read([id(0) + "';\n.print invalid", [id(0)], null])).size).toBe(0)
+    expect(f.queries()).toBe(count)
+    const stale = read([id(0)])
+    await Promise.resolve()
+    f.reader.codexResetSubagentDiscovery()
+    expect(await stale).toBeNull()
+    expect(f.queries()).toBe(count + 1)
+  } finally { f.close() }
+})
+
+cli('retains independent retry and isolation when a shared receipt exceeds its byte limit', async () => {
+  const f = fixture(true)
+  try {
+    const add = f.db.prepare('INSERT INTO thread_read_receipts VALUES (?,1,NULL,?)')
+    add.run(id(0), 'x'.repeat(70000))
+    add.run(id(1), 'valid')
+    const read = (n: number) => f.reader.codexReadRootCompletionReceipts(f.dir, [id(n)], () => true)
+    const [huge, small] = await Promise.all([read(0), read(1)])
+    expect(huge).toBeNull()
+    expect(small.get(id(1)).turnId).toBe('valid')
+    expect(f.queries()).toBe(3)
+  } finally { f.close() }
+})
+
+cli('rechecks receipt file identity and preserves the one-shot path after a real launch failure', async () => {
+  const f = fixture(true)
+  try {
+    f.db.prepare('INSERT INTO thread_read_receipts VALUES (?,1,NULL,?)').run(id(0), 't')
+    const read = () => f.reader.codexReadRootCompletionReceipts(f.dir, [id(0)], () => true)
+    f.afterProbe(() => fs.writeFileSync(join(f.dir, 'state_6.sqlite'), ''))
+    expect(await read()).toBeNull()
+    fs.unlinkSync(join(f.dir, 'state_6.sqlite'))
+    f.reader.closeInventoryReader()
+    f.rejectPipe()
+    expect((await read()).get(id(0)).turnId).toBe('t')
+    expect((await read()).get(id(0)).turnId).toBe('t')
+    expect(f.counts()).toEqual({ pipes: 2, launches: 2 })
+  } finally { f.close() }
+})
+
+cli('skips disabled receipt pipes and never grants a failed batch a fresh deadline', async () => {
+  const f = fixture(true)
+  const clock = vi.spyOn(Date, 'now')
+  try {
+    const read = () => f.reader.codexReadRootCompletionReceipts(f.dir, [id(0)], () => true)
+    vi.stubEnv('EYPC_RESOURCE_READER', '0')
+    expect((await read()).size).toBe(0)
+    expect(f.counts()).toEqual({ pipes: 0, launches: 1 })
+    vi.unstubAllEnvs()
+    f.afterProbe(() => {
+      clock.mockReturnValue(Date.now() + 1600)
+      f.reader.closeInventoryReader()
+    })
+    expect(await read()).toBeNull()
+    expect(f.counts()).toEqual({ pipes: 1, launches: 1 })
+  } finally { clock.mockRestore(); vi.unstubAllEnvs(); f.close() }
+})
+
+cli('does not evict a version probe when a receipt dispatches before two independent index reads', async () => {
+  const f = fixture(true)
+  try {
+    const warm = (await f.read((await f.read()).sample)).sample
+    const receipt = f.reader.codexReadRootCompletionReceipts(f.dir, [id(0)], () => true)
+    await Promise.resolve()
+    const [a, b] = await Promise.all([f.read(warm), f.read(warm)])
+    expect((await receipt).size).toBe(0)
+    expect(a.progress.versionReused).toBe(true)
+    expect(b.progress.sharedReader).toBe(true)
+    expect((await f.read(b.sample)).progress.versionReused).toBe(true)
+    expect(f.counts()).toEqual({ pipes: 3, launches: 1 })
+  } finally { f.close() }
+})
+
+function extendFixture(f: ReturnType<typeof fixture>, size: number) {
+  f.db.exec('BEGIN IMMEDIATE')
+  for (let i = 131; i < size; i++) f.insert.run(id(i), null)
+  f.db.exec('COMMIT')
+}
+
+cli('seeks fresh boundaries after inserts, deletions, receipt changes and same-stat WAL writes', async () => {
+  const f = fixture(true, true)
+  try {
+    extendFixture(f, 1024)
+    f.db.exec('ALTER TABLE threads ADD COLUMN lo TEXT; ALTER TABLE threads ADD COLUMN hi TEXT')
+    const warm = await f.read((await f.read()).sample)
+    expect(warm.progress.indexGroups).toBe(16)
+    f.db.prepare('DELETE FROM threads WHERE id IN (?,?)').run(id(0), id(64))
+    f.db.prepare("INSERT INTO threads (id, archived, thread_source) VALUES (?,0,'user')").run(id(1999))
+    f.db.prepare('INSERT INTO thread_read_receipts VALUES (?,3,?,?)').run(id(65), 't', 't')
+    f.db.prepare('INSERT INTO thread_spawn_edges VALUES (?,?,?)').run(id(1023), id(2), 'open')
+    const moved = await f.read(warm.sample)
+    expect([...moved.sample.delta.removedIds]).toEqual([id(0), id(64)])
+    expect([...moved.sample.delta.changedIds]).toEqual([id(65), id(1023), id(1999)])
+    expect(moved.sample.rows.size).toBe(1023)
+    expect(moved.sample.rows.get(id(1023)).spawnParent).toBe(id(2))
+    expect(moved.sample.rows.get(id(65)).unread).toBe(1)
+    expect(warm.sample.rows.get(id(65)).unread).toBe(0)
+    f.afterProbe(() => f.db.exec('UPDATE thread_read_receipts SET first_unread_turn=NULL'))
+    const before = await f.read(moved.sample)
+    expect(before.progress.versionReused).toBe(true)
+    const latest = await f.read(before.sample)
+    expect(latest.progress.indexRowsReturned).toBe(64)
+    expect(latest.sample.rows.get(id(65)).unread).toBe(0)
+    expect([...(await f.read(latest.sample, true)).sample.rows]).toEqual([...latest.sample.rows])
+  } finally { f.close() }
+})
+
+cli('preserves the bounded fallback without an id index and rejects a repeated final join', async () => {
+  const f = fixture(true)
+  try {
+    extendFixture(f, 1024)
+    const first = await f.read()
+    f.db.exec('CREATE TABLE loose AS SELECT * FROM threads; DROP TABLE threads; ALTER TABLE loose RENAME TO threads')
+    const loose = await f.read(first.sample)
+    expect(loose.sample.rows).toBe(first.sample.rows)
+    f.db.exec('CREATE UNIQUE INDEX by_id ON threads(id); DROP TABLE thread_spawn_edges; CREATE TABLE thread_spawn_edges(child_thread_id TEXT, parent_thread_id TEXT, status TEXT)')
+    const indexed = await f.read(loose.sample)
+    expect(indexed.sample.rows.size).toBe(1024)
+    const edge = f.db.prepare("INSERT INTO thread_spawn_edges VALUES (?,?,'open')")
+    edge.run(id(1023), id(3))
+    edge.run(id(1023), id(4))
+    const next = await f.reader.codexReadInventoryIndex(f.dir, () => true, { previous: indexed.sample })
+    expect(next).toBeNull()
+  } finally { f.close() }
+})
+
+cli('rejects a NULL lower bound and never reuses the first slot for it', async () => {
+  const f = fixture(true)
+  try {
+    extendFixture(f, 1024)
+    const first = await f.read()
+    f.insert.run(null, null)
+    expect(await f.reader.codexReadInventoryIndex(f.dir, () => true, { previous: first.sample })).toBeNull()
+  } finally { f.close() }
+})
+
+cli('accepts exactly 8192 rows and requires full confirmation for an extra row', async () => {
+  const f = fixture(true)
+  try {
+    extendFixture(f, 8192)
+    const warm = await f.read((await f.read()).sample)
+    expect(warm.progress.indexGroups).toBe(128)
+    f.insert.run(id(8192), null)
+    const observation = { issue: '', progress: {} as Record<string, unknown> }
+    const over = await f.reader.codexReadInventoryIndex(f.dir, () => true, { previous: warm.sample, observation })
+    expect(observation.progress.indexFallback).toBe(true)
+    expect(observation.issue).toBe('row-limit')
+    expect(over.complete).toBe(false)
+    expect(over.rows.size).toBe(8192)
+    expect(over.rows.has(id(8192))).toBe(false)
   } finally { f.close() }
 })
