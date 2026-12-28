@@ -266,6 +266,129 @@ describe('one rollout reduction across tail windows', () => {
     }
   }
 
+  describe('blocking input through exec', () => {
+    const body = '{questions:[{header:"Pick",id:"q",question:"Which?",options:[' +
+      '{label:"A",description:"One"},{label:"B",description:"Two"}]}]}'
+    const ask = 'await tools.message_user__request_user_input(' + body + ')'
+    const wrapped = '// @exec: {"yield_time_ms": 1000}\ntext(' + ask + ')\n'
+    const row = (type: string, data: object = {}, offset = 1) => JSON.stringify({
+      timestamp: stamp + offset, type: 'response_item', payload: { type, call_id: 'call_q',
+        internal_chat_message_metadata_passthrough: { turn_id: 'a' }, ...data }
+    })
+    const call = (input = wrapped, extra: object = {}) => row('custom_tool_call', {
+      status: 'completed', name: 'exec', input, ...extra
+    })
+    const reply = (extra: object = {}) => row('custom_tool_call_output', { output: 'ok', ...extra }, 1444620)
+    const read = (...rows: string[]) => reduce([start, ...rows].join('\n'), 0, createLineReader(true)).input
+    const wrongTurn = { internal_chat_message_metadata_passthrough: { turn_id: 'different' } }
+
+    it('keeps the completed exec call pending until its own same-turn output', () => {
+      const state = read(call(), item, reply({ call_id: 'other' }), reply(wrongTurn), row('function_call_output'))
+      expect(state).toMatchObject({ pending: true, turnId: 'a', waitingSince: stamp + 1, edge: 'waiting' })
+      expect(state.blockingQuestionEdges).toMatchObject([{ callId: 'call_q', state: 'opened', turnId: 'a' }])
+      expect(JSON.stringify(state)).not.toContain('Which?')
+      expect(read(call(), reply(), call(), reply())).toMatchObject({ pending: false, waitingSince: 0,
+        blockingQuestionEdges: [{ callId: 'call_q', state: 'resolved' }] })
+      expect(read(call(), reply(), call(ask, { call_id: 'second' }), reply()).correlations).toEqual(new Set(['second']))
+      expect(read(call(), end)).toMatchObject({ pending: false, blockingQuestionEdges: [{ state: 'cancelled' }] })
+      expect(read(call(), event('turn_aborted', 2))).toMatchObject({ pending: false })
+      expect(read(call(), event('task_started', 2, { turn_id: 'b' }))).toMatchObject({ pending: false, turnId: 'b' })
+      expect(read(call(), reply(), call())).toMatchObject({ pending: false })
+      expect(read(call(), end, call()).pending).toBe(false)
+      expect(read(call(), event('user_message', 2)).pending).toBe(false)
+    })
+
+    it('keeps direct and exec request identities separate, including replays of the same id', () => {
+      const classic = row('function_call', { name: 'request_user_input' })
+      const answer = row('function_call_output')
+      expect(read(classic, answer, classic).pending).toBe(false)
+      expect(read(classic, row('function_call_output', wrongTurn)).pending).toBe(true)
+      expect(read(classic, event('user_message', 2))).toMatchObject({
+        pending: false, blockingQuestionEdges: [{ state: 'cancelled' }]
+      })
+      expect(read(classic, start, item).pending).toBe(true)
+      expect(read(classic, end, classic).pending).toBe(false)
+      expect(read(classic, call(), reply()).pending).toBe(true)
+      expect(read(call(), classic, answer).pending).toBe(true)
+      expect(read(call(), classic, reply(), answer)).toMatchObject({
+        pending: false, blockingQuestionEdges: [{ state: 'resolved' }, { state: 'resolved' }]
+      })
+    })
+
+    it('restores both synchronous request owners when only the appended tail remains', () => {
+      const state = read(row('function_call', { name: 'request_user_input' }), call(undefined, { call_id: 'second' }))
+      const append = (text: string) => evidence.codexRolloutPendingUserInputStateText(text, state.correlations,
+        'a', undefined, undefined, false, undefined, state.blockingQuestionEdges, createLineReader(true))
+      expect(append(reply({ call_id: 'second' }))).toMatchObject({
+        pending: true, waitingSince: stamp + 1, blockingQuestionEdges: [{ state: 'opened' }, { state: 'resolved' }]
+      })
+      expect(append(row('function_call_output', {}, -1)).correlations).toEqual(state.correlations)
+      expect(append(row('function_call_output', { turn_id: 'b' })).correlations).toEqual(state.correlations)
+    })
+
+    it('separates legacy function responses and ignores unrelated calls and non-executing examples', () => {
+      const classic = row('function_call', { name: 'request_user_input' })
+      expect(read(classic, reply()).pending).toBe(true)
+      expect(read(classic, row('function_call_output')).pending).toBe(false)
+      for (const input of [JSON.stringify(ask), '// ' + ask, '/* ' + ask + ' */', 'if (false) ' + ask, 'return; ' + ask,
+        'text(' + JSON.stringify(ask) + ')', ask.replace('input(', 'input_async('), ask.replace('await ', ''),
+        ask.slice(0, -1), ask.replace(body, '{questions:[]}'), ask.replace(body, 'other()'),
+        ask.replace(body, '{questions:[{question:run()}]}'), ask + ' + unreachable', 'text(' + ask + '); text(1)',
+        '// @exec: {} ' + ask, '// @exec: {}\n' + JSON.stringify(ask), ' '.repeat(128) + 'log(' + ask + ')']) {
+        expect(read(call(input)).pending).toBe(false)
+      }
+      for (const extra of [wrongTurn, { turn_id: 'other' }, { name: 'other' }, { status: 'failed' }, { call_id: '' },
+        { input: {} }, { input: null }, { call_id: 'a'.repeat(201) }]) expect(read(call(wrapped, extra)).pending).toBe(false)
+    })
+
+    it('accepts only current-turn literal calls in a clipped input window', () => {
+      const parse = (input: string) => evidence.codexRolloutPendingUserInputStateText(input, undefined, 'a')
+      const formatted = '  text( ' + ask.replace(/"/g, "'").replace(']}]}', ',],},],}') + ' );\r\n'
+      const inline = 'await tools.message_user__request_user_input(' + JSON.stringify({
+        questions: [{ id: 'q', header: 'Pick', question: 'a \\" ]}) // b', options: [{ label: '1' }, { label: '2' }] }]
+      }) + ')'
+      for (const req of [call(), call(formatted), call(inline)]) {
+        expect(parse(req)).toMatchObject({ pending: true, turnId: 'a', waitingSince: stamp + 1 })
+      }
+      expect(parse(call(wrapped, wrongTurn)).pending).toBe(false)
+      const unscoped = call(wrapped, { internal_chat_message_metadata_passthrough: undefined })
+      expect(parse(unscoped).pending).toBe(false)
+      expect(read(unscoped).pending).toBe(true)
+      expect(read(call(wrapped, { internal_chat_message_metadata_passthrough: { turn_id: 'bad key' } })).pending).toBe(false)
+      expect(read(call(wrapped, { turn_id: 'a', ...wrongTurn })).pending).toBe(false)
+      expect(read(call(), reply({ turn_id: 'a', ...wrongTurn })).pending).toBe(true)
+    })
+
+    it('keeps large literal questions in cached decision tails, without retaining ordinary scripts', () => {
+      const v = file()
+      const wide = call(wrapped.replace('Which?', '待选🌱'.repeat(1200)))
+      const other = call('x'.repeat(5000), { call_id: 'script' })
+      v.write([start, other, wide, ''].join('\r\n'))
+      for (const append of [0, 1, 2]) {
+        const text = v.read({ decisionAppend: append })
+        expect(text.includes('x'.repeat(5000))).toBe(false)
+        expect(reduce(text, 0, createLineReader(true)).input.pending).toBe(true)
+      }
+      v.write([start, other, wide, reply(), ''].join('\r\n'), 2)
+      expect(reduce(v.read(), 0).input).toMatchObject({ pending: false, blockingQuestionEdges: [{ state: 'resolved' }] })
+    })
+
+    it('reassembles a wrapped question across a verified tail boundary and resolves by call id', () => {
+      const previous = read(call())
+      const next = (text: string) => evidence.codexRolloutPendingUserInputStateText(text, previous.correlations, 'a',
+        undefined, undefined, false, undefined, previous.blockingQuestionEdges, createLineReader(true))
+      const replay = event('user_message', 0) + '\n' + call()
+      expect(next(replay)).toMatchObject({ pending: true, waitingSince: stamp + 1 })
+      expect(next(event('user_message', 2)).pending).toBe(false)
+      expect(next(reply(wrongTurn))).toMatchObject({ pending: true, waitingSince: stamp + 1 })
+      expect(next(row('function_call_output')).pending).toBe(true)
+      expect(next(reply())).toMatchObject({ pending: false, blockingQuestionEdges: [{ state: 'resolved' }] })
+      const rows = [...Array(8200)].map(() => item)
+      expect(read(call(), ...rows).pending).toBe(true)
+      expect(read(call(), reply(), ...rows).pending).toBe(false)
+    })
+  })
+
   it('splits once and parses each position once across CRLF, LF and narrower Plan windows', () => {
     const reader = createLineReader()
     const suffix = item + '\r\n' + end
@@ -314,17 +437,19 @@ describe('one rollout reduction across tail windows', () => {
   it('preserves ordered duplicates, invalid rows, unterminated records and UTF-8 append boundaries', () => {
     const call = JSON.stringify({ type: 'response_item', timestamp: stamp + 1,
       payload: { type: 'function_call', name: 'request_user_input', call_id: 'tool', turn_id: 'a' } })
+    const next = call.replace('"call_id":"tool"', '"call_id":"next"')
     const reply = output('一\n二🌱')
     const plan = event('item_completed', 2, { item: { type: 'Plan', id: 'p' } })
     const body = [start, '', 'null', '{"x":', item, item, call, plan, plan].join('\r\n') + '\n'
     const reader = createLineReader()
-    for (const tail of [reply + call, call + '\n' + reply, end, end.slice(0, -1), item + '\r', '中文🌱\n' + item]) {
+    for (const tail of [reply + next, reply + call, call + '\n' + reply, end, end.slice(0, -1), item + '\r', '中文🌱\n' + item]) {
       const text = body + tail
       const bytes = Buffer.byteLength(tail)
       for (const append of [0, 1, bytes - 1, bytes, bytes + 1, Buffer.byteLength(text)]) {
         const result = reduce(text, append, reader)
         expect(result).toEqual(reduce(text, append))
-        if (tail === reply + call) expect(result.input.pending).toBe(true)
+        if (tail === reply + next) expect(result.input.pending).toBe(true)
+        if (tail === reply + call) expect(result.input.pending).toBe(false)
         if (tail === call + '\n' + reply) expect(result.input.pending).toBe(false)
       }
     }

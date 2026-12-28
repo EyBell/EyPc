@@ -30,7 +30,7 @@ const { readCodexAsyncQuestionReplies } = require('./rollout-evidence.cjs')
 const { desktopReadEvidence, persistedConnectorUnread, parseCodexDesktopUnreadState, codexReadStateContextBinding,
   codexDesktopReadNotificationDecision, codexDesktopUnreadReadFailureReason, codexDesktopPersistedReadBinding,
   createCodexDesktopUnreadRecovery } = require('./desktop-unread-evidence.cjs')
-const { CODEX_DESKTOP_STREAM_MAX_ENTRIES, codexDesktopKnownWaitingFlag } = require('./desktop-protocol.cjs')
+const { CODEX_DESKTOP_STREAM_MAX_ENTRIES, codexDesktopKnownWaitingFlag, codexDesktopRequestStartedAtMs } = require('./desktop-protocol.cjs')
 let threadSourceKind = () => 'unknown'
 try {
   const classifier = require('./subagent-discovery.cjs').codexThreadSourceKind
@@ -983,15 +983,12 @@ function createCodexDesktopShadow(dependencies = {}) {
       requests[index].scopeObserved = true
       return true
     }
-    const timestampField = (patchPath.length === 3
-        && (patchPath[2] === 'startedAt' || patchPath[2] === 'createdAt' || patchPath[2] === 'timestamp'))
-      || (patchPath.length === 4
-        && patchPath[2] === 'params'
-        && (patchPath[3] === 'startedAt' || patchPath[3] === 'createdAt' || patchPath[3] === 'timestamp'))
-    if (!timestampField) return false
+    const field = patchPath.length === 3 ? patchPath[2]
+      : patchPath.length === 4 && patchPath[2] === 'params' ? patchPath[3] : ''
+    if (!['startedAtMs', 'startedAt', 'createdAt', 'timestamp'].includes(field)) return false
     if (operation === 'remove') delete requests[index].startedAt
     else {
-      const startedAt = timestampMs(source.value)
+      const startedAt = field === 'startedAtMs' ? codexDesktopRequestStartedAtMs(source.value) : timestampMs(source.value)
       if (!startedAt) return false
       requests[index].startedAt = startedAt
     }

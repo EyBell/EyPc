@@ -51,11 +51,50 @@ const MARKDOWN_FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/
 // A match only permits parsing. Input accepts the user role for response
 // messages. Shared input rows also feed runtime, so limit that filter to the
 // uncached prefix. The reader falls back to JSON for any Unicode escape.
-const inputTypes = /"(?:task_started|task_complete|turn_aborted|error|item_completed|user_message|user|function_call|function_call_output)"/
+const inputTypes = /"(?:task_started|task_complete|turn_aborted|error|item_completed|user_message|user|function_call|function_call_output|custom_tool_call|custom_tool_call_output)"/
 const planTypes = new RegExp('"(?:task_started|task_complete|turn_aborted|item_completed|' +
   [...PLAN_EXECUTION_EVENT_TYPES].join('|') + ')"')
 const mayAffectInput = (line, shared) => shared || inputTypes.test(line)
 const mayAffectPlan = line => planTypes.test(line)
+
+// Codex may wrap a synchronous question in an exec tool. The "completed"
+// field belongs to the call record, not its reply. Recognize only a sole
+// awaited invocation with literal arguments, never evaluate rollout code.
+function blockingExecQuestion(payload) {
+  const input = payload.input
+  if (payload.name !== 'exec' || (payload.status != null && payload.status !== 'completed')
+    || typeof input !== 'string' || input.length > 262144 || !input.includes('message_user__request_user_input')) return false
+  const code = input.trim().replace(/^\/\/[ \t]*@exec:[^\r\n]*\r?\n\s*/, '')
+  const head = /^(text\s*\(\s*)?await\s+tools\.message_user__request_user_input\s*\(\s*/.exec(code)
+  if (!head) return false
+  const end = head[1] ? /^\)\s*\)\s*;?$/ : /^\)\s*;?$/
+  // The exec argument uses JS object keys, single or double quotes and
+  // optional trailing commas. Reduce to the shape, discarding string values.
+  const token = /(?:[a-zA-Z_]\w*(?=\s*:)|"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|[{}\[\]:,])\s*/y
+  let at = head[0].length
+  let shape = ''
+  for (let count = 0; count < 512; count++) {
+    if (code[at] === ')') break
+    token.lastIndex = at
+    const match = token.exec(code)
+    if (!match) return false
+    at = token.lastIndex
+    const value = match[0].trimEnd()
+    if (value === ',' && (code[at] === '}' || code[at] === ']')) continue
+    if (value[0] === '"' || value[0] === "'") {
+      shape += code[at] === ':' ? JSON.stringify(value.slice(1, -1)) : value.length > 2 ? 'true' : 'false'
+    } else {
+      shape += /^[a-zA-Z_]/.test(value) ? JSON.stringify(value) : value
+    }
+  }
+  if (!end.test(code.slice(at))) return false
+  try {
+    const { questions } = JSON.parse(shape)
+    return Array.isArray(questions) && questions.length > 0 && questions.length <= 3
+      && questions.every(q => q?.question === true && Array.isArray(q.options)
+        && q.options.length >= 2 && q.options.length <= 3 && q.options.every(option => option?.label === true))
+  } catch { return false }
+}
 
 function readCodexAsyncQuestionReplies(value) {
   if (typeof value !== 'string' || value.length > 262144) return []
@@ -183,9 +222,12 @@ function createCodexRolloutEvidence(dependencies = {}) {
     // Synchronous request_user_input has a call id but no async question
     // slot. Preserve its own closure even when a later call is already open.
     const blockingEdges = new Map()
+    // The wire format is part of the key. A custom tool output cannot
+    // settle a function call, even when both have the same call_id.
+    const callKey = (id, exec) => (exec ? 'exec:' : 'function:') + id
     const noteBlocking = (callId, owner, state) => {
       if (!owner?.turnId || !owner.since) return
-      const key = JSON.stringify([owner.turnId, callId])
+      const key = JSON.stringify([owner.turnId, callKey(callId, owner.exec)])
       const previous = blockingEdges.get(key)
       if (previous && previous.state !== 'opened') return
       if (!previous && blockingEdges.size >= MAX_ASYNC_QUESTION_EDGES) {
@@ -193,18 +235,24 @@ function createCodexRolloutEvidence(dependencies = {}) {
         if (!closed) return
         blockingEdges.delete(closed[0])
       }
-      blockingEdges.set(key, { turnId: owner.turnId, callId, state, blocking: true, at: owner.since })
+      blockingEdges.set(key, { turnId: owner.turnId, callId, state, blocking: true, at: owner.since,
+        ...(owner.exec || previous?.exec ? { exec: true } : {}) })
     }
     if (knownTurnId && Array.isArray(previousBlocking)) for (const entry of previousBlocking) {
       if (entry?.turnId === knownTurnId && entry.blocking === true) {
-        noteBlocking(entry.callId, { turnId: knownTurnId, since: entry.at }, entry.state)
+        const owner = { turnId: knownTurnId, since: entry.at, exec: entry.exec === true }
+        noteBlocking(entry.callId, owner, entry.state)
+        if (entry.state === 'opened') calls.set(callKey(entry.callId, owner.exec), { ...owner, callId: entry.callId })
       }
     }
     const asyncQuestionEdges = new Map()
     const settledQuestions = new Map()
     if (initialCorrelations instanceof Set) {
       for (const callId of initialCorrelations) {
-        if (typeof callId === 'string' && callId.length <= MAX_CALL_ID_LENGTH) calls.set(callId, { turnId: knownTurnId, since: 0 })
+        if (typeof callId === 'string' && callId.length <= MAX_CALL_ID_LENGTH
+          && !calls.has(callKey(callId, true)) && !calls.has(callKey(callId, false))) {
+          calls.set(callKey(callId, false), { turnId: knownTurnId, since: 0, callId })
+        }
       }
     }
     let known = calls.size > 0
@@ -226,9 +274,13 @@ function createCodexRolloutEvidence(dependencies = {}) {
         if (owner.since && (!waitingSince || owner.since < waitingSince)) waitingSince = owner.since
       }
     }
-    const clearOwned = (turnId, includeUnscoped) => {
+    if (calls.size) recomputeSince()
+    const clearOwned = (turnId, includeUnscoped, continuationAt) => {
       for (const [callId, owner] of calls) {
         if (owner.turnId !== turnId && !(includeUnscoped && !owner.turnId)) continue
+        // Overlapping tails can include the earlier prompt that led to this question.
+        if (continuationAt && continuationAt < owner.since) continue
+        noteBlocking(owner.callId, owner, 'cancelled')
         calls.delete(callId)
       }
       recomputeSince()
@@ -376,6 +428,10 @@ function createCodexRolloutEvidence(dependencies = {}) {
           turnStartedAt: at, turnStartedAtPrecisionMs: precision }
         if (currentStart?.turnStartedAt && at && currentTurnId && eventTurnId && currentTurnId !== eventTurnId
           && compareCodexTurnOrder(currentStart, start) !== 'newer') continue
+        // A repeated start for the same live Turn is not a response. A
+        // real restart after a terminal still opens a new lifecycle.
+        const repeatStart = eventTurnId && eventTurnId === (currentTurnId || knownTurnId)
+          && questionTurnLive && blockingEdges.size > 0
         if (eventTurnId) {
           setQuestionTurn(eventTurnId)
           if (questionFinalAnswer && at && at !== questionFinalAnswer.at
@@ -407,6 +463,7 @@ function createCodexRolloutEvidence(dependencies = {}) {
           failedTurnId = ''
           asyncQuestionTurnStarted = at > 0 && precision === 1
         }
+        if (repeatStart) continue
         blockingEdges.clear()
         calls.clear()
         waitingSince = 0
@@ -489,11 +546,11 @@ function createCodexRolloutEvidence(dependencies = {}) {
         const target = eventTurnId || activeTurnId
         if (isTurnEnd && target) for (const request of blockingEdges.values()) {
           if (request.turnId === target && request.state === 'opened') {
-            noteBlocking(request.callId, { turnId: target, since: request.at }, 'cancelled')
+            noteBlocking(request.callId, { turnId: target, since: request.at, exec: request.exec }, 'cancelled')
           }
         }
         if (!target) calls.clear()
-        else clearOwned(target, target === activeTurnId)
+        else clearOwned(target, target === activeTurnId, isUserContinuation && codexRolloutTimestampMs(source.timestamp))
         if (!calls.size) waitingSince = 0
         known = true
         edge = isTurnEnd ? 'terminal' : 'resume'
@@ -504,23 +561,37 @@ function createCodexRolloutEvidence(dependencies = {}) {
         ? payload.call_id
         : ''
       if (!callId) continue
-      if (payload.type === 'function_call' && payload.name === 'request_user_input') {
-        const since = codexRolloutTimestampMs(source.timestamp)
-        const owner = { turnId: eventTurnId || activeTurnId, since }
-        calls.set(callId, owner)
+      const exec = payload.type === 'custom_tool_call' && blockingExecQuestion(payload)
+      const customReply = payload.type === 'custom_tool_call_output'
+      const direct = payload.type === 'function_call' && payload.name === 'request_user_input'
+      if (!(exec || direct || customReply || payload.type === 'function_call_output')) continue
+      const metadata = payload.internal_chat_message_metadata_passthrough
+      const nestedTurn = codexReliableTurnId(metadata)
+      if (payload.turn_id != null && !eventTurnId || metadata?.turn_id != null && !nestedTurn
+        || nestedTurn && nestedTurn !== (eventTurnId || activeTurnId)) continue
+      const key = callKey(callId, exec || customReply)
+      const since = codexRolloutTimestampMs(source.timestamp)
+      if (exec || direct) {
+        const owner = { turnId: eventTurnId || activeTurnId, since, exec, callId }
+        const prior = blockingEdges.get(JSON.stringify([owner.turnId, key]))
+        if (exec && (!since || !questionTurnLive || !(currentTurnId || nestedTurn || eventTurnId))
+          || currentTurnId && !questionTurnLive
+          || currentStart?.turnStartedAt && since && since < currentStart.turnStartedAt
+          || prior && prior.state !== 'opened' || calls.get(key)?.since) continue
+        calls.set(key, owner)
         // Never attribute an unscoped historical tail to a newer inventory turn.
-        if (eventTurnId || currentTurnId || previousBlocking && questionTurnLive) noteBlocking(callId, owner, 'opened')
+        if (exec || eventTurnId || currentTurnId || previousBlocking && questionTurnLive) noteBlocking(callId, owner, 'opened')
         if (!waitingSince) waitingSince = since
         known = true
         edge = 'waiting'
-      } else if (payload.type === 'function_call_output') {
-        const request = blockingEdges.get(JSON.stringify([activeTurnId, callId]))
-        if (request?.state === 'opened') noteBlocking(callId, { turnId: activeTurnId, since: request.at }, 'resolved')
-        const owner = calls.get(callId)
-        if (owner && (!eventTurnId || !owner.turnId || owner.turnId === eventTurnId)) {
-          calls.delete(callId)
+      } else {
+        const owner = calls.get(key)
+        if (owner) {
+          if (eventTurnId && owner.turnId && owner.turnId !== eventTurnId || since && since < owner.since) continue
+          noteBlocking(callId, owner, 'resolved')
+          calls.delete(key)
           edge = 'resume'
-        }
+        } else if (customReply || calls.has(callKey(callId, true))) continue
         if (!calls.size) waitingSince = 0
         else recomputeSince()
         known = true
@@ -538,7 +609,7 @@ function createCodexRolloutEvidence(dependencies = {}) {
       }
     }
     return {
-      known, pending: calls.size > 0, correlations: new Set(calls.keys()), edge, waitingSince,
+      known, pending: calls.size > 0, correlations: new Set([...calls.values()].map(owner => owner.callId)), edge, waitingSince,
       ...(blockingEdges.size ? { blockingQuestionEdges: [...blockingEdges.values()] } : {}),
       turnId: currentTurnId || knownTurnId,
       asyncQuestionOverflow, asyncQuestionTurnStarted, asyncQuestionUnordered,
@@ -551,6 +622,27 @@ function createCodexRolloutEvidence(dependencies = {}) {
 
   function codexRolloutHasPendingUserInputText(text) {
     return codexRolloutPendingUserInputStateText(text).pending
+  }
+
+  // A late thread/status notification can echo a wait without its call id.
+  // Only a real transition of the *same* previously open call can close it.
+  // A tail containing a historical response or a different Turn is not enough.
+  function blockingInputTransition(previous, input, known) {
+    if (!input?.turnId || input.turnId !== known.lastTurnId || known.lastTurnStatus !== 'inProgress'
+      || !known.activeFlags?.length || !input.blockingQuestionEdges?.length) return
+    // A question and a separate approval may be outstanding simultaneously.
+    // Replaying an unchanged start must not reset the live approval.
+    if (input.pending && known.activeFlags.includes('waitingOnApproval')
+      && input.blockingQuestionEdges.some(edge => edge.turnId === input.turnId && edge.state === 'opened')) {
+      return 'with-approval'
+    }
+    if (!previous?.length || input.edge !== 'resume' || input.pending
+      || !['app-server-live', 'persisted-decision'].includes(known.statusAuthority)) return
+    const open = previous.filter(edge => edge.turnId === input.turnId && edge.state === 'opened'
+      && edge.blocking && edge.at > 0 && edge.at === known.connectorWaitingSince)
+    if (open.length && input.blockingQuestionEdges.some(edge =>
+      edge.turnId === input.turnId && edge.blocking && edge.state === 'resolved'
+      && open.some(old => old.callId === edge.callId && old.at === edge.at && old.exec === edge.exec))) return 'answered'
   }
 
   function codexRolloutPendingPlanStateText(text, reader) {
@@ -754,6 +846,7 @@ function createCodexRolloutEvidence(dependencies = {}) {
   return {
     revision: CODEX_ROLLOUT_EVIDENCE_REVISION,
     codexRolloutTimestampMs,
+    blockingInputTransition,
     codexRolloutPendingUserInputStateText: measureParse(codexRolloutPendingUserInputStateText),
     codexRolloutHasPendingUserInputText,
     codexRolloutPendingPlanStateText: measureParse(codexRolloutPendingPlanStateText),

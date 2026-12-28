@@ -62,6 +62,12 @@ function protocolString(value, maximumLength) {
   return typeof value === 'string' && value.length > 0 && value.length <= maximumLength
 }
 
+// ServerRequest.params.startedAtMs has an explicit unit. Never apply the legacy
+// seconds heuristic or accept a rounded int64 as a request timestamp.
+function codexDesktopRequestStartedAtMs(value) {
+  return Number.isSafeInteger(value) && value > 0 ? value : 0
+}
+
 function requestShapeAccepted(value) {
   const request = plainRecord(value)
   if (!request || !request.method && !request.type) return false
@@ -189,6 +195,13 @@ function patchCriticalAccepted(patch) {
       return patch.op === 'remove' || requestArrayAccepted(patch.value)
     }
     if (path.length === 2) return patch.op === 'remove' || requestShapeAccepted(patch.value)
+    if (path.length === 3 && (path[2] === 'type' || path[2] === 'method')) {
+      return patch.op === 'remove' || patch.value === '' || protocolString(patch.value, path[2] === 'type' ? 80 : 120)
+    }
+    if (path.length === 3 && path[2] === 'startedAtMs'
+      || path.length === 4 && path[2] === 'params' && path[3] === 'startedAtMs') {
+      return patch.op === 'remove' || codexDesktopRequestStartedAtMs(patch.value) > 0
+    }
     return true
   }
   if (root === 'threadGoal') {
@@ -362,5 +375,6 @@ module.exports = {
   CODEX_DESKTOP_STREAM_MAX_ENTRIES,
   codexDesktopIpcVersionAccepted,
   codexDesktopKnownWaitingFlag,
+  codexDesktopRequestStartedAtMs,
   codexDesktopStreamMessageDecision
 }

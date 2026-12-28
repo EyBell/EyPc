@@ -187,6 +187,30 @@ function createCodexDesktopActivityResolution(dependencies = {}) {
         || known?.lastTurnStatus !== 'inProgress')
   }
 
+  // Check the stream before projecting requests: an older empty set would
+  // otherwise settle the current Turn's requests. History may trail a live
+  // overlay, so every supplied head must be provably older than one boundary.
+  function codexDesktopSnapshotPredatesTurn(state, previous, known, correlation) {
+    const history = state?.turnHistory?.history
+    const island = Array.isArray(history?.islands) ? history.islands.at(-1) : null
+    const key = Array.isArray(island?.entries) ? island.entries.at(-1)?.value : null
+    const canonical = typeof key === 'string' ? history.entitiesByKey?.[key] : null
+    const live = Array.isArray(state?.turns) ? state.turns.at(-1) : null
+    if (!live && (!canonical || island.newerBoundary?.status !== 'exhausted')) return false
+
+    const boundaries = [previous?.asyncTurns?.at(-1), previous?.canonicalLatestComplete && previous.currentCanonicalTurn]
+    if (known?.lastTurnEvidence === 'turn-started' && known.lastTurnId) {
+      boundaries.push({ turnRef: correlation({ id: known.lastTurnId }), startedAt: known.lastTurnStartedAt,
+        turnStartedAtPrecisionMs: known.turnStartedAtPrecisionMs })
+    }
+    const heads = [live, canonical].filter(Boolean).map(turn => ({
+      turnId: correlation({ id: turn.turnId }), startedAt: turn.turnStartedAtMs, turnStartedAtPrecisionMs: 1
+    }))
+    return boundaries.some(boundary => boundary?.turnRef && heads.every(head => head.turnId && codexCrossTurnOrder({
+      id: boundary.turnRef, startedAt: boundary.startedAt, turnStartedAtPrecisionMs: boundary.turnStartedAtPrecisionMs || 1
+    }, head) === 'older'))
+  }
+
   // A full owner snapshot is weaker than observed progress: require a dated,
   // latest canonical Turn and compare only this conversation's boundaries.
   function codexDesktopSnapshotRunningWitness(shadow, previous, input = {}) {
@@ -774,6 +798,7 @@ function createCodexDesktopActivityResolution(dependencies = {}) {
     codexDesktopShadowActivity,
     codexOwnerRunningEvidence,
     codexDesktopCanonicalRunningWitness,
+    codexDesktopSnapshotPredatesTurn,
     codexDesktopSnapshotRunningWitness,
     codexDesktopHasResolvedCanonicalRun,
     codexDesktopHasStickyPendingRequest,

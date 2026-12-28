@@ -5185,6 +5185,433 @@ draft: v7EvidenceDraft({
     bridge.close()
   })
 
+  describe('exec request_user_input', () => {
+    const id = FIXED_THREAD_IDS[3]
+    const key = crypto.createHash('sha256').update(id).digest('hex').slice(0, 32)
+    const turnId = 'turn-' + id
+    const startedAt = 1_900_000_000
+    const callId = 'call_qa_question'
+    const input = '// @exec: {"yield_time_ms": 1000}\n'
+      + 'text(await tools.message_user__request_user_input({questions:[{header:"test",id:"q",question:"choose",'
+      + 'options:[{label:"a",description:"one"},{label:"b",description:"two"}]}]}))\n'
+    const line = (seconds: number, type: string, payload: object) =>
+      JSON.stringify({ timestamp: new Date((startedAt + seconds) * 1000).toISOString(), type, payload }) + '\n'
+    const start = line(0, 'event_msg', { type: 'task_started', turn_id: turnId, started_at: startedAt })
+    // The completed exec record can still be waiting. Neither response has a top-level turn_id.
+    const scope = { internal_chat_message_metadata_passthrough: { turn_id: turnId } }
+    const otherTurn = { internal_chat_message_metadata_passthrough: { turn_id: 'turn-qa-other' } }
+    const request = (code = input, metadata: object = scope) => line(1, 'response_item', {
+      type: 'custom_tool_call', name: 'exec', status: 'completed', call_id: callId, input: code, ...metadata
+    })
+    const output = (seconds: number, call_id: string, metadata: object = scope) => line(seconds, 'response_item', {
+      type: 'custom_tool_call_output', call_id, output: 'qa-answer-marker', ...metadata
+    })
+    const answer = (metadata: object = scope) => output(1 + 24 * 60, callId, metadata)
+
+    function attach(tail = '') {
+      const child = new FakeCodexProcess()
+      child.statusOverrides.set(id, 'active')
+      child.inProgressTurnIds.add(id)
+      if (tail) child.externalOpenRolloutIds.add(id)
+      let text = start + tail
+      child.rolloutTexts.set(id, text)
+      const { bridge, native, platform, triggerRolloutRecoveryCheck } = loadCodexBridge(child)
+      const kernel = platform.companionKernel
+      const byKey = (rows: Record<string, any>[]) => rows.find(row => row.key === key)
+      const current = () => byKey(kernel.getPackage().tasks)
+      const changes: Record<string, any>[] = []
+      const stop = bridge.onActivityChanged(delta => {
+        const entry = byKey(delta.entries)
+        if (entry) changes.push(entry)
+      })
+      kernel.attach({ enabled: true, providers: { codex: true, claude: false } })
+      return {
+        child, native, current, changes,
+        openCount: () => kernel.diagnostics().openInteractionCount,
+        activity: async () => byKey((await bridge.readActivitySnapshot({ phaseOnly: true })).value.entries),
+        append(row: string) {
+          text += row
+          child.rolloutTexts.set(id, text)
+          triggerRolloutRecoveryCheck(id)
+        },
+        close() {
+          stop()
+          bridge.close()
+        }
+      }
+    }
+
+    it.each([
+      { scenario: 'an unanswered call', tail: request(), waiting: true },
+      { scenario: 'a long unanswered call', tail: request(input.replace('one', 'x'.repeat(5000))), waiting: true },
+      { scenario: 'a foreign Turn call', tail: request(input, otherTurn), waiting: false },
+      { scenario: 'an already answered call', tail: request() + answer(), waiting: false },
+      { scenario: 'a quoted example', tail: request('text(' + JSON.stringify(input) + ')'), waiting: false },
+      { scenario: 'a commented example', tail: request('/*\n' + input + '*/\ntext("example")'), waiting: false }
+    ])('projects $scenario on cold attach to a live rollout', async ({ tail, waiting }) => {
+      const view = attach(tail)
+      try {
+        await waitForColdInventory(() => expect(view.current()).toMatchObject({
+          phase: waiting ? 'waiting-input' : 'running', freshness: 'fresh'
+        }))
+        const entry = await view.activity()
+        expect(entry).toMatchObject({
+          status: 'active', lastTurnStatus: 'inProgress',
+          activeFlags: waiting ? ['waitingOnUserInput'] : []
+        })
+        if (waiting) {
+          expect(entry).toMatchObject({ statusAuthority: 'persisted-decision', waitingSince: (startedAt + 1) * 1000 })
+          view.append(answer())
+          expect(view.current()?.phase).toBe('running')
+          expect(await view.activity()).toMatchObject({ status: 'active', activeFlags: [] })
+        } else {
+          expect(entry).not.toHaveProperty('waitingSince')
+          for (const change of view.changes) expect(change.activeFlags).not.toContain('waitingOnUserInput')
+        }
+      } finally { view.close() }
+    })
+
+    it.each(['exec', 'direct', 'with approval', 'approval only', 'approval with unrelated output', 'approval first'])('matches the reply after a late native flag (%s)', async mode => {
+      const view = attach()
+      const notify = (method: string, params: object) => view.child.stdout.emit('data',
+        JSON.stringify({ method, params: { threadId: id, ...params } }) + '\n')
+      const direct = mode === 'direct'
+      const approval = mode.includes('approval')
+      try {
+        await waitForColdInventory(() => expect(view.current()).toBeDefined())
+        notify('turn/started', { turn: { id: turnId, status: 'inProgress', startedAt } })
+        await vi.waitFor(() => expect(view.current()?.phase).toBe('running'))
+        await vi.waitFor(() => expect(view.native.companionHostReconciliationPending()).toBe(false))
+        if (mode === 'approval first') {
+          notify('thread/status/changed', { status: { type: 'active', activeFlags: ['waitingOnApproval'] } })
+          expect(view.current()?.phase).toBe('waiting-approval')
+        }
+        view.append(direct ? line(1, 'response_item', {
+          type: 'function_call', name: 'request_user_input', call_id: callId, turn_id: turnId
+        }) : request())
+        if (mode !== 'approval first') {
+          expect(view.current()?.phase).toBe('waiting-input')
+          const flags = mode === 'approval only' ? [] : ['waitingOnUserInput']
+          if (approval) flags.push('waitingOnApproval')
+          notify('thread/status/changed', { status: { type: 'active', activeFlags: flags } })
+        } else {
+          expect((await view.activity())?.activeFlags).toEqual(expect.arrayContaining(['waitingOnApproval', 'waitingOnUserInput']))
+        }
+        expect(view.current()?.phase).toBe(approval ? 'waiting-approval' : 'waiting-input')
+        if (mode === 'approval with unrelated output') {
+          view.append(output(60, 'unrelated'))
+          expect(view.current()?.phase).toBe('waiting-approval')
+          expect((await view.activity())?.activeFlags).toContain('waitingOnApproval')
+        }
+        // Check the package before a poll or a later empty notification can rescue the edge.
+        view.append(direct ? line(1441, 'response_item', {
+          type: 'function_call_output', call_id: callId, turn_id: turnId, output: 'ok'
+        }) : answer())
+        expect({ phase: view.current()?.phase, remaining: (await view.activity())?.activeFlags })
+          .toEqual({ phase: approval ? 'waiting-approval' : 'running', remaining: approval ? ['waitingOnApproval'] : [] })
+        if (approval) {
+          notify('thread/status/changed', { status: { type: 'active', activeFlags: [] } })
+          await vi.waitFor(() => expect(view.current()?.phase).toBe('running'))
+        }
+      } finally { view.close() }
+    })
+
+    it('keeps a second open exec question when the first reply arrives', async () => {
+      const view = attach()
+      try {
+        await waitForColdInventory(() => expect(view.current()).toBeDefined())
+        view.child.stdout.emit('data', JSON.stringify({ method: 'turn/started', params: {
+          threadId: id, turn: { id: turnId, status: 'inProgress', startedAt }
+        } }) + '\n')
+        await vi.waitFor(() => expect(view.current()?.phase).toBe('running'))
+        await vi.waitFor(() => expect(view.native.companionHostReconciliationPending()).toBe(false))
+        view.append(request())
+        expect(view.current()?.phase).toBe('waiting-input')
+        const single = view.openCount()
+        const second = 'call_qa_next'
+        view.append(line(3, 'response_item', {
+          type: 'custom_tool_call', name: 'exec', status: 'completed', input, call_id: second, ...scope
+        }))
+        expect(view.openCount()).toBe(single + 1)
+        view.append(output(30, callId))
+        expect(view.openCount()).toBe(single)
+        expect(view.current()?.phase).toBe('waiting-input')
+        expect((await view.activity())?.activeFlags).toEqual(['waitingOnUserInput'])
+        view.append(output(31, callId))
+        expect(view.current()?.phase).toBe('waiting-input')
+        view.append(output(32, second))
+        expect(view.current()?.phase).toBe('running')
+        expect((await view.activity())?.activeFlags).toEqual([])
+      } finally { view.close() }
+    })
+
+    async function withCurrentTurn(check: (v: ReturnType<typeof attach>, emit: (method: string, data: object, rid?: string | number) => void) => Promise<void>) {
+      const view = attach()
+      const emit = (method: string, data: object, rid?: string | number) => view.child.stdout.emit('data',
+        JSON.stringify({ method, id: rid, params: { threadId: id, ...data } }) + '\n')
+      try {
+        await waitForColdInventory(() => expect(view.current()).toBeDefined())
+        emit('turn/started', { turn: { id: turnId, status: 'inProgress', startedAt } })
+        await vi.waitFor(() => expect(view.current()?.phase).toBe('running'))
+        await vi.waitFor(() => expect(view.native.companionHostReconciliationPending()).toBe(false))
+        await check(view, emit)
+      } finally { view.close() }
+    }
+
+    it.each(['exec', 'direct'])('keeps the exact pending %s across generic running signals', async mode => {
+      await withCurrentTurn(async (view, emit) => {
+        const direct = mode === 'direct'
+        view.append(direct ? line(1, 'response_item', { type: 'function_call', name: 'request_user_input',
+          call_id: callId, turn_id: turnId }) : request())
+        expect(view.current()?.phase).toBe('waiting-input')
+        emit('thread/status/changed', { status: { type: 'active', activeFlags: [] } })
+        expect(view.current()?.phase).toBe('waiting-input')
+        expect((await view.activity())?.activeFlags).toEqual(['waitingOnUserInput'])
+        emit('turn/started', { turn: { id: turnId, status: 'inProgress', startedAt } })
+        expect(view.current()?.phase).toBe('waiting-input')
+        expect((await view.activity())?.activeFlags).toEqual(['waitingOnUserInput'])
+        view.append(direct ? line(10, 'response_item', { type: 'function_call_output', call_id: callId,
+          turn_id: turnId, output: 'ok' }) : answer())
+        expect(view.current()?.phase).toBe('running')
+      })
+    })
+
+    it('keeps both coarse waits independently until each flag leaves', async () => {
+      await withCurrentTurn(async (view, emit) => {
+        const notify = (...activeFlags: string[]) => emit('thread/status/changed', { status: { type: 'active', activeFlags } })
+        const before = view.openCount()
+        notify('waitingOnUserInput', 'waitingOnApproval')
+        expect(view.current()?.phase).toBe('waiting-approval')
+        expect(view.openCount() - before).toBe(2)
+        notify('waitingOnApproval', 'waitingOnUserInput')
+        expect(view.openCount() - before).toBe(2)
+        notify('waitingOnUserInput')
+        expect(view.current()?.phase).toBe('waiting-input')
+        expect(view.openCount() - before).toBe(1)
+        notify()
+        expect(view.openCount()).toBe(before)
+        expect(view.current()?.phase).toBe('running')
+      })
+    })
+
+    it('distinguishes concurrent native requests without relying on a desktop socket', async () => {
+      await withCurrentTurn(async (view, emit) => {
+        const before = view.openCount()
+        const ask = 'item/tool/requestUserInput'
+        const approval = 'item/permissions/requestApproval'
+        const resolve = (requestId: string | number, tid = turnId) =>
+          emit('serverRequest/resolved', { requestId, turnId: tid })
+        emit(ask, { turnId }, 7)
+        emit(ask, { turnId }, 7)
+        expect(view.current()?.phase).toBe('waiting-input')
+        expect(view.openCount() - before).toBe(1)
+        emit(approval, { turnId }, '7')
+        emit(approval, { turnId }, 'another')
+        expect(view.current()?.phase).toBe('waiting-approval')
+        expect(view.openCount() - before).toBe(3)
+        resolve(7, 'wrong-turn')
+        resolve('unrelated')
+        expect(view.openCount() - before).toBe(3)
+        resolve('7')
+        expect(view.current()?.phase).toBe('waiting-approval')
+        expect(view.openCount() - before).toBe(2)
+        resolve('another')
+        expect(view.current()?.phase).toBe('waiting-input')
+        resolve(7)
+        expect(view.current()?.phase).toBe('running')
+        expect(view.openCount()).toBe(before)
+        emit(ask, { turnId }, 7)
+        emit('tool/example', { turnId }, 'unknown')
+        emit(ask, { turnId: 'earlier' }, 'unrelated')
+        expect(view.openCount()).toBe(before)
+        expect(JSON.stringify([view.changes, view.current()])).not.toContain('another')
+      })
+    })
+
+    it('matches the documented resolution without inventing a Turn or mixing reused ids', async () => {
+      await withCurrentTurn(async (view, emit) => {
+        const ask = 'item/tool/requestUserInput'
+        const before = view.openCount()
+        const close = (requestId: string) => emit('serverRequest/resolved', { requestId })
+        emit(ask, { turnId }, 'first')
+        close('first')
+        expect(view.openCount()).toBe(before)
+        emit(ask, { turnId }, 'reuse')
+        expect(view.openCount()).toBe(before + 1)
+        const next = 'next-life'
+        emit('turn/started', { turn: { id: next, status: 'inProgress', startedAt: startedAt + 50 } })
+        expect(view.current()?.phase).toBe('running')
+        emit(ask, { turnId: next }, 'reuse')
+        expect(view.current()?.phase).toBe('waiting-input')
+        close('reuse')
+        expect(view.current()?.phase).toBe('waiting-input')
+        emit('serverRequest/resolved', { requestId: 'reuse', turnId: next })
+        expect(view.openCount()).toBe(before)
+      })
+    })
+
+    it('does not let a coarse status duplicate or revive an answered native request', async () => {
+      await withCurrentTurn(async (view, emit) => {
+        const before = view.openCount()
+        emit('item/commandExecution/requestApproval', { turnId, itemId: 'cmd' }, 100)
+        emit('thread/status/changed', { status: { type: 'active', activeFlags: ['waitingOnApproval'] } })
+        expect(view.openCount()).toBe(before + 1)
+        emit('serverRequest/resolved', { requestId: 100 })
+        expect(view.current()?.phase).toBe('running')
+        expect((await view.activity())?.activeFlags).toEqual([])
+        emit('item/commandExecution/requestApproval', { turnId, itemId: 'cmd' }, 101)
+        expect(view.current()?.phase).toBe('waiting-approval')
+        emit('serverRequest/resolved', { requestId: 101 })
+        expect(view.openCount()).toBe(before)
+      })
+    })
+
+    it.each(['execCommandApproval', 'applyPatchApproval', 'mcpServer/elicitation/request'])(
+      'binds a live scoped %s without borrowing a caller id', async method => {
+        await withCurrentTurn(async (view, emit) => {
+          const params = method.startsWith('mcp') ? { turnId: null } : { threadId: undefined, conversationId: id }
+          emit(method, { ...params, callId: 'tool' }, 'wire')
+          expect(view.current()?.phase).toBe('waiting-approval')
+          emit('serverRequest/resolved', { requestId: 'tool' })
+          expect(view.current()?.phase).toBe('waiting-approval')
+          emit('serverRequest/resolved', { requestId: 'wire' })
+          expect(view.current()?.phase).toBe('running')
+        })
+      })
+
+    it('separates the server owner from a persisted call with the same identifier', async () => {
+      await withCurrentTurn(async (view, emit) => {
+        const before = view.openCount()
+        emit('item/permissions/requestApproval', { turnId }, callId)
+        view.append(request())
+        expect(view.openCount()).toBe(before + 2)
+        expect(view.current()?.phase).toBe('waiting-approval')
+        emit('serverRequest/resolved', { requestId: callId })
+        expect(view.current()?.phase).toBe('waiting-input')
+        view.append(answer())
+        expect(view.current()?.phase).toBe('running')
+        expect(view.openCount()).toBe(before)
+      })
+    })
+
+    it('keeps the remaining waiter after each of two kinds of partial answer', async () => {
+      await withCurrentTurn(async (view, emit) => {
+        const before = view.openCount()
+        const notify = (...activeFlags: string[]) => emit('thread/status/changed', { status: { type: 'active', activeFlags } })
+        const direct = line(2, 'response_item', { type: 'function_call', name: 'request_user_input', call_id: 'call-two', turn_id: turnId })
+        view.append(request() + direct)
+        notify('waitingOnApproval', 'waitingOnUserInput')
+        expect(view.openCount() - before).toBe(3)
+        view.append(output(4, callId))
+        expect(view.openCount() - before).toBe(2)
+        notify()
+        expect(view.current()?.phase).toBe('waiting-input')
+        expect(view.openCount() - before).toBe(1)
+        view.append(line(5, 'response_item', { type: 'function_call_output', call_id: 'call-two', output: 'ok' }))
+        expect(view.current()?.phase).toBe('running')
+        view.append(direct)
+        expect(view.openCount()).toBe(before)
+      })
+    })
+
+    it('closes blocking instances on a terminal and ignores a late reply from the old Turn', async () => {
+      await withCurrentTurn(async (view, emit) => {
+        const before = view.openCount()
+        view.append(request())
+        emit('item/fileChange/requestApproval', { turnId }, 'confirm')
+        expect(view.openCount() - before).toBe(2)
+        emit('turn/completed', { turn: { id: turnId, status: 'completed', startedAt, completedAt: startedAt + 2 } })
+        expect(view.openCount()).toBe(before)
+        const next = 'turn-after-close'
+        emit('turn/started', { turn: { id: next, status: 'inProgress', startedAt: startedAt + 4 } })
+        emit('item/tool/requestUserInput', { turnId: next }, 'keep')
+        view.append(answer())
+        expect(view.current()?.phase).toBe('waiting-input')
+        emit('serverRequest/resolved', { requestId: 'keep' })
+        expect(view.current()?.phase).toBe('running')
+      })
+    })
+
+    it('accepts only a matching async reply after completion and never reopens a blocking request', async () => {
+      await withCurrentTurn(async (view, emit) => {
+        const before = view.openCount()
+        const ask = 'item/tool/requestUserInput'
+        emit(ask, { turnId, isBlocking: false }, 'async-life')
+        emit('item/commandExecution/requestApproval', { turnId }, 'block-life')
+        expect(view.openCount()).toBe(before + 2)
+        emit('turn/completed', { turn: { id: turnId, status: 'completed', startedAt, completedAt: startedAt + 2 } })
+        expect(view.openCount()).toBe(before + 1)
+        emit(ask, { turnId }, 'too-late')
+        emit('serverRequest/resolved', { requestId: 'other' })
+        emit('serverRequest/resolved', { requestId: 'block-life' })
+        expect(view.openCount()).toBe(before + 1)
+        emit('serverRequest/resolved', { requestId: 'async-life' })
+        expect(view.openCount()).toBe(before)
+        emit('turn/started', { turn: { id: turnId, status: 'inProgress', startedAt } })
+        expect((await view.activity())?.activeFlags).not.toContain('waitingOnApproval')
+        expect(view.openCount()).toBe(before)
+      })
+    })
+
+    it('never derives approvals from unrelated RPCs or invalid scopes', async () => {
+      await withCurrentTurn(async (view, emit) => {
+        const method = 'item/fileChange/requestApproval'
+        emit(method, { turnId, threadId: 'wrong' }, 1)
+        emit(method, { turnId: 'other' }, 2)
+        emit(method, { turnId }, '')
+        emit(method, { turnId }, Number.MAX_SAFE_INTEGER + 1)
+        emit(method, { turnId })
+        emit('item/tool/call', { turnId }, 'dynamic')
+        emit('item/autoApprovalReview/started', { turnId }, 'auto')
+        emit('account/chatgptAuthTokens/refresh', { turnId }, 3)
+        emit('attestation/generate', { turnId }, 4)
+        expect(view.current()?.phase).toBe('running')
+      })
+    })
+
+    it.each(['rollout only', 'native flag first'])('keeps a live wait until the matching custom output (%s)', async source => {
+      const view = attach()
+      const notify = (method: string, params: object) => view.child.stdout.emit('data',
+        JSON.stringify({ method, params: { threadId: id, ...params } }) + '\n')
+      try {
+        await waitForColdInventory(() => expect(view.current()).toBeDefined())
+        notify('turn/started', { turn: { id: turnId, status: 'inProgress', startedAt } })
+        await vi.waitFor(() => expect(view.current()?.phase).toBe('running'))
+        await vi.waitFor(() => expect(view.native.companionHostReconciliationPending()).toBe(false))
+        if (source === 'native flag first') {
+          notify('thread/status/changed', { status: { type: 'active', activeFlags: ['waitingOnUserInput'] } })
+          await vi.waitFor(() => expect(view.current()?.phase).toBe('waiting-input'))
+          expect(view.changes.at(-1)?.activeFlags).toEqual(['waitingOnUserInput'])
+        }
+
+        const before = view.changes.length
+        const sample = async (row: string) => {
+          view.append(row)
+          // Sample publication before a read can recover a missed watcher callback.
+          const phase = view.current()?.phase
+          const entry = await view.activity()
+          return { phase, flags: entry?.activeFlags, waitingSince: entry?.waitingSince }
+        }
+        // Also cover the unscoped form where only task_started identifies the Turn.
+        const metadata = source === 'native flag first' ? scope : {}
+        const opened = await sample(request(input, metadata))
+        const unrelated = await sample(output(60, 'call_qa_other', metadata))
+        const foreign = await sample(output(120, callId, otherTurn))
+        const beforeAnswer = view.changes.length
+        const resumed = await sample(answer(metadata))
+        const waiting = { phase: 'waiting-input', flags: ['waitingOnUserInput'], waitingSince: (startedAt + 1) * 1000 }
+        expect({ opened, unrelated, foreign, resumed }).toEqual({
+          opened: waiting, unrelated: waiting, foreign: waiting, resumed: { phase: 'running', flags: [], waitingSince: undefined }
+        })
+        const pending = view.changes.slice(before, beforeAnswer)
+        if (source === 'rollout only') expect(pending.length).toBeGreaterThan(0)
+        for (const entry of pending) expect(entry.activeFlags).toEqual(['waitingOnUserInput'])
+        expect(view.changes.slice(beforeAnswer)).toContainEqual(expect.objectContaining({ status: 'active', activeFlags: [] }))
+        expect(JSON.stringify([view.changes, view.current()])).not.toMatch(/call_qa_|message_user__request_user_input|qa-answer-marker/)
+      } finally { view.close() }
+    })
+  })
+
   it.each(['file', 'stdio'])('keeps every incremental request edge after a %s start without repaging on duplicate stat notifications', async (source) => {
     const child = new FakeCodexProcess()
     const id = FIXED_THREAD_IDS[3]
@@ -15218,5 +15645,283 @@ describe('stopped window host admission and defaults', () => {
     } finally {
       context.triggerPluginOut(true)
     }
+  })
+})
+
+describe('Interaction projection replay', () => {
+  const root = FIXED_THREAD_IDS[1]
+  const side = 'a2345678-1234-4234-8234-123456789abc'
+  const start = 2_000_000_100_000
+  const question = { id: 'slot-pair', type: 'agentMessage', questions: [{}, {}] }
+  const work = { id: 'next-work', type: 'commandExecution' }
+  const approval = { requestId: 'approve', method: 'item/permissions/requestApproval', type: 'permissions' }
+  const input = { requestId: 'blocking', method: 'item/tool/requestUserInput', type: 'userInput' }
+  const answer = (slot: number) => ({
+    id: 'reply-' + slot, type: 'userMessage', content: [{ type: 'text', text:
+      '<send_user_message_question_reply>' + JSON.stringify({
+        questionItemId: JSON.stringify(['request_user_input_async', question.id, slot]), question: 'q', answer: 'a'
+      }) + '</send_user_message_question_reply>' }]
+  })
+
+  async function replay(completed = false) {
+    vi.useFakeTimers()
+    const { projectCompanionTaskSnapshot } = await import('../../src/domain/companionTaskPackage')
+    const child = new FakeCodexProcess()
+    const socket = new FakeCodexDesktopSocket()
+    socket.waitingInputSnapshotThreadIds.clear()
+    socket.unreadSnapshotThreadIds.clear()
+    child.threadSources.set(root, 'user')
+    child.statusOverrides.set(root, completed ? 'idle' : 'active')
+    child.turnOverrides.set(root, { id: 'turn-' + root, startedAt: start / 1000,
+      status: completed ? 'completed' : 'inProgress', ...(completed ? { completedAt: start / 1000 + 5 } : {}) })
+    const context = loadCodexBridge(child, () => nativeRegistryTextWithUnread([]), socket, true)
+    const baseline = await readInventoryWithFakeTimers(context)
+    const task = baseline.value.threads[1]
+    const kernel = context.platform.companionKernel
+    kernel.attach({ enabled: true, providers: { codex: true, claude: false, cursor: false } })
+    await vi.advanceTimersByTimeAsync(2)
+    const key = task.key
+    socket.streamOwnerConnected = false
+    let revision = 10
+    const send = async (items: unknown[], requests: unknown[] = [], member = root,
+      status = completed ? 'completed' : 'inProgress', turnId = 'turn-' + member, at = start,
+      options: { revision?: number, itemsView?: string, canonical?: Record<string, unknown> } = {}) => {
+      const turn = { turnId, turnStartedAtMs: at, status, itemsView: options.itemsView ?? 'full', items }
+      socket.push({ type: 'broadcast', method: 'thread-stream-state-changed', sourceClientId: 'codex-desktop-owner', version: 11,
+        params: { hostId: 'local', conversationId: member, change: { type: 'snapshot', revision: options.revision ?? ++revision, conversationState: {
+          ...(member === side ? { sideConversation: true, forkedFromId: root } : { threadSource: 'user' }),
+          threadRuntimeStatus: { type: status === 'inProgress' ? 'active' : 'idle', activeFlags: [] },
+          hasUnreadTurn: false, requests, turns: [turn],
+          turnHistory: { kind: 'canonical', history: {
+            islands: [{ newerBoundary: { status: 'exhausted' }, entries: [{ value: 'current' }] }],
+            entitiesByKey: { current: options.canonical ?? turn }
+          } }
+        } } } })
+      await vi.advanceTimersByTimeAsync(1)
+    }
+    const patchRequests = async (baseRevision: number, revision: number, requests: unknown[]) => {
+      socket.push({ type: 'broadcast', method: 'thread-stream-state-changed', sourceClientId: 'codex-desktop-owner', version: 11,
+        params: { hostId: 'local', conversationId: root, change: { type: 'patches', baseRevision, revision,
+          patches: [{ op: 'replace', path: ['requests'], value: requests }]
+        } } })
+      await vi.advanceTimersByTimeAsync(1)
+    }
+    const notify = async (method: string, params: Record<string, unknown>) => {
+      child.stdout.emit('data', JSON.stringify({ method, params: { threadId: root, ...params } }) + '\n')
+      await vi.advanceTimersByTimeAsync(1)
+    }
+    const startSecond = async () => {
+      const turn = { id: 'second', status: 'inProgress' as const, startedAt: start / 1000 + 20 }
+      child.statusOverrides.set(root, 'active')
+      child.turnOverrides.set(root, turn)
+      await notify('turn/started', { turn })
+    }
+    const view = () => {
+      const pkg = kernel.getPackage()
+      const row = pkg.tasks.find((entry: any) => entry.key === key)
+      const members = kernel.getCodexDiagnosticMembers(pkg).get(key)
+      const projected = projectCompanionTaskSnapshot(pkg)
+      const main = projected.conversations.all.find(entry => entry.key === key)
+      const floating = projected.dynamic.tasks.find(entry => entry.key === key)
+      return { row, members, main, floating, pkg, projected }
+    }
+    if (!completed) await notify('turn/started', { turn: { id: 'turn-' + root, startedAt: start / 1000, status: 'inProgress' } })
+    const flags = async () => (await context.bridge.readActivitySnapshot()).value.entries
+      .find((entry: { key: string }) => entry.key === key)?.activeFlags
+    const check = (phase: string, open: number, pending = false) => {
+      const { row, members, pkg, main, floating, projected } = view()
+      const needsReply = pending || phase.startsWith('waiting-')
+      expect(row.phase).toBe(phase)
+      expect(Boolean(row.pendingReply)).toBe(pending)
+      expect(members.reduce((total: number, member: { openRequestRefs: string[] }) =>
+        total + member.openRequestRefs.length, 0)).toBe(open)
+      expect(pkg.tasks.some((entry: { key: string }) => entry.key.startsWith('codex-child:'))).toBe(false)
+      expect(pkg.views.attentionKeys.input.filter((id: string) => id === key)).toHaveLength(Number(needsReply))
+      expect(pkg.views.counts).toMatchObject({ input: Number(needsReply), active: Number(phase === 'running') })
+      expect(projected.dynamic.compactCounts).toEqual(pkg.views.counts)
+      for (const card of [main, floating]) {
+        expect(card?.companionPhase).toBe(phase)
+        expect(Boolean(card?.pendingReply)).toBe(pending)
+      }
+    }
+    return { send, patchRequests, notify, startSecond, view, check, flags, close: () => context.triggerPluginOut(true) }
+  }
+
+  it('keeps both slots during execution and resolves approval, blocking input and each slot independently', async () => {
+    const f = await replay()
+    try {
+      await f.send([question, work])
+      f.check('running', 2, true)
+      await f.send([question, work], [approval, input])
+      expect(await f.flags()).toEqual(expect.arrayContaining(['waitingOnApproval', 'waitingOnUserInput']))
+      f.check('waiting-approval', 4)
+      await f.notify('serverRequest/resolved', { requestId: approval.requestId })
+      f.check('waiting-input', 3)
+      await f.notify('serverRequest/resolved', { requestId: input.requestId })
+      f.check('running', 2, true)
+      await f.notify('turn/completed', { turn: { id: 'turn-' + root, status: 'completed',
+        startedAt: start / 1000, completedAt: start / 1000 + 5 } })
+      f.check('waiting-input', 2)
+      await f.send([question, work, answer(1)], [], root, 'completed')
+      f.check('waiting-input', 1)
+      await f.send([question, work, answer(1), answer(0)], [], root, 'completed')
+      f.check('completed', 0)
+      await f.send([question, work], [], root, 'completed')
+      f.check('completed', 0)
+    } finally { f.close() }
+  })
+
+  it('keeps one root for Side questions and approval and prioritizes blocking main input', async () => {
+    const f = await replay()
+    try {
+      await f.send([])
+      await f.send([question], [], side)
+      f.check('running', 2, true)
+      await f.send([question], [approval], side)
+      f.check('waiting-approval', 3)
+      await f.send([], [input])
+      f.check('waiting-input', 4)
+      expect(f.view().row.codexStatus.sides[0].phase).toBe('waiting-approval')
+      await f.send([])
+      f.check('waiting-approval', 3)
+      await f.send([question, answer(0)], [], side)
+      f.check('running', 1, true)
+      await f.send([question, answer(0), answer(1)], [], side)
+      f.check('running', 0)
+    } finally { f.close() }
+  })
+
+  it('restores questions first observed after completion and ignores a late terminal for that Turn', async () => {
+    const f = await replay(true)
+    try {
+      await f.send([question])
+      f.check('waiting-input', 2)
+      await f.startSecond()
+      f.check('running', 0)
+      await f.send([question, work], [], root, 'inProgress', 'second', start + 20_000)
+      f.check('running', 2, true)
+      await f.notify('turn/completed', { turn: { id: 'turn-' + root, status: 'completed',
+        startedAt: start / 1000, completedAt: start / 1000 + 5 } })
+      f.check('running', 2, true)
+    } finally { f.close() }
+  })
+
+  it('isolates reused approval ids by member and Turn when a resolution arrives late', async () => {
+    const f = await replay(true)
+    const scoped = (threadId: string, turnId: string) => ({ ...approval, params: { threadId, turnId } })
+    const resolveApproval = (threadId: string, turnId: string) => f.notify('serverRequest/resolved',
+      { threadId, turnId, requestId: approval.requestId, requestMethod: approval.method })
+    try {
+      await f.send([], [scoped(root, 'turn-' + root)])
+      f.check('waiting-approval', 1)
+      await f.startSecond()
+      await f.send([], [scoped(root, 'second')], root, 'inProgress', 'second', start + 20_000)
+      await f.send([], [scoped(side, 'turn-' + side)], side, 'inProgress')
+      f.check('waiting-approval', 2)
+      await resolveApproval(root, 'turn-' + root)
+      f.check('waiting-approval', 2)
+      await resolveApproval(root, 'second')
+      f.check('waiting-approval', 1)
+      expect(f.view().row.codexStatus.sides[0].phase).toBe('waiting-approval')
+      await resolveApproval(side, 'turn-' + side)
+      f.check('running', 0)
+    } finally { f.close() }
+  })
+
+  it('keeps identical question slots on separate members independent through partial replies', async () => {
+    const f = await replay()
+    try {
+      await f.send([question, work])
+      await f.send([question], [], side)
+      f.check('running', 4, true)
+      await f.send([question, work, answer(1)])
+      f.check('running', 3, true)
+      await f.send([question, answer(0)], [], side)
+      f.check('running', 2, true)
+      await f.send([question, work, answer(1), answer(0)])
+      f.check('running', 1, true)
+      await f.send([question, answer(0), answer(1)], [], side)
+      f.check('running', 0)
+    } finally { f.close() }
+  })
+
+  // Stream revisions advance, but the last complete snapshot describes the older Turn.
+  it.each(['question', 'approval', 'empty'])('rejects a late prior-Turn %s snapshot without changing current requests', async kind => {
+    const f = await replay(true)
+    try {
+      await f.send([])
+      await f.startSecond()
+      const current = () => f.send(kind === 'empty' ? [question] : [], [], root, 'inProgress', 'second', start + 20_000)
+      await current()
+      const waiting = kind === 'empty'
+      f.check(waiting ? 'waiting-input' : 'running', waiting ? 2 : 0)
+      const state = () => {
+        const { row, members, main, floating, pkg } = f.view()
+        return [row.phase, members[0].openRequestRefs.length, main?.companionPhase, floating?.companionPhase, pkg.views.counts.input]
+      }
+      const before = state()
+      await f.send(kind === 'question' ? [question] : [], kind === 'approval'
+        ? [{ ...approval, turnId: 'turn-' + root, params: { threadId: root, turnId: 'turn-' + root } }] : [])
+      const after = state()
+      await current()
+      expect({ after, restored: state() }).toEqual({ after: before, restored: before })
+    } finally { f.close() }
+  })
+
+  it('retains stream order across a rejected Turn and accepts current partial, full and patch updates', async () => {
+    const f = await replay(true)
+    const current = (revision: number, items: unknown[], itemsView = 'full') =>
+      f.send(items, [], root, 'inProgress', 'second', start + 20_000, { revision, itemsView })
+    try {
+      await f.send([])
+      await f.startSecond()
+      await current(20, [question])
+      f.check('waiting-input', 2)
+      const before = f.view().pkg.packageRevision
+      await f.send([], [], root, 'completed', 'turn-' + root, start, { revision: 30 })
+      await current(25, [question, answer(0)])
+      await f.patchRequests(20, 26, [approval])
+      await f.patchRequests(25, 27, [input])
+      expect(f.view().pkg.packageRevision).toBe(before)
+      f.check('waiting-input', 2)
+
+      // Refollow may supply corrected content at the exact observed revision.
+      await current(30, [], 'partial')
+      expect(f.view().members[0].openRequestRefs).toBeUndefined()
+      expect(f.view().row.phase).toBe('waiting-input')
+      await current(31, [question, answer(0)])
+      f.check('waiting-input', 1)
+      await f.patchRequests(31, 32, [approval])
+      f.check('waiting-approval', 2)
+      await f.patchRequests(32, 33, [])
+      f.check('waiting-input', 1)
+    } finally { f.close() }
+  })
+
+  it('uses the new Turn start before its first Desktop snapshot and accepts a live overlay ahead of history', async () => {
+    const f = await replay(true)
+    try {
+      await f.send([])
+      await f.startSecond()
+      await f.send([question], [approval])
+      f.check('running', 0)
+      await f.send([question], [], root, 'inProgress', 'second', start + 20_000, {
+        canonical: { turnId: 'turn-' + root, turnStartedAtMs: start, status: 'completed', items: [] }
+      })
+      f.check('waiting-input', 2)
+    } finally { f.close() }
+  })
+
+  it('orders Side snapshots by the Side Turn even when the parent started later', async () => {
+    const f = await replay()
+    try {
+      await f.send([])
+      await f.send([question], [], side, 'inProgress', 'side-new', start - 10_000)
+      f.check('running', 2, true)
+      await f.send([], [approval], side, 'completed', 'side-old', start - 20_000)
+      f.check('running', 2, true)
+      await f.send([question, answer(1)], [], side, 'inProgress', 'side-new', start - 10_000)
+      f.check('running', 1, true)
+    } finally { f.close() }
   })
 })

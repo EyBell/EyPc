@@ -7042,12 +7042,16 @@ class CodexDesktopCompanionBridge {
     const decision = codexDesktopProtocol?.codexDesktopStreamMessageDecision(message, { clientId: this.clientId, validThreadId: validCodexThreadId, previousShadow: previousForDecision })
     if (!decision || decision.kind === 'ignore') return
     const currentProfile = this.streamProtocolFor(threadId)
-    const trustedRevision = currentProfile?.ownerClientId === ownerClientId && currentProfile.generation === this.streamGeneration ? currentProfile.trustedRevision : null
+    const stream = currentProfile?.ownerClientId === ownerClientId && currentProfile.generation === this.streamGeneration ? currentProfile : null
+    const trustedRevision = stream?.trustedRevision ?? null
     const observedRevision = Number.isSafeInteger(decision.revision) && decision.revision >= 0 ? decision.revision : null
-    const requiredRevision = [trustedRevision, observedRevision].filter((value) => Number.isSafeInteger(value)).reduce((highest, value) => Math.max(highest, value), null)
+    // A discarded snapshot orders the stream but cannot serve as a patch base.
+    const floor = stream?.snapshotRevisionFloor
+    if (observedRevision !== null && Number.isSafeInteger(floor) && (observedRevision < floor || observedRevision === floor && decision.kind !== 'snapshot')) return
+    const requiredRevision = [trustedRevision, floor, observedRevision].filter((value) => Number.isSafeInteger(value)).reduce((highest, value) => Math.max(highest, value), null)
     if (decision.kind === 'recover') { this.recoverStreamTarget(threadId, ownerClientId, decision.reason, requiredRevision); return }
     if (currentProfile?.available === false && !(decision.kind === 'snapshot' && (!Number.isSafeInteger(trustedRevision) || decision.revision >= trustedRevision))) {
-      this.recoverStreamTarget(threadId, ownerClientId, currentProfile.reason, trustedRevision); return
+      return this.recoverStreamTarget(threadId, ownerClientId, currentProfile.reason, floor ?? trustedRevision)
     }
     if (decision.kind === 'snapshot' && Number.isSafeInteger(trustedRevision) && decision.revision < trustedRevision) return
     const change = codexRecord(params.change)
@@ -7060,11 +7064,13 @@ class CodexDesktopCompanionBridge {
       if (this.unreadRecovery?.snapshotAllowed(this, params.conversationId, normalizedChange, previousShadow, ownerClientId, decision.legacyUnrevisioned) === false) return
       if (previousShadow?.ephemeral === true && previousShadow.sideConversation
         && previousShadow.ownerClientId === ownerClientId && normalizedChange.revision < previousShadow.revision) return
-      const shadow = codexDesktopShadowFromSnapshot(normalizedChange, previousShadow, isolatedWaitingState, threadId)
-      if (!shadow) {
-        this.recoverStreamTarget(threadId, ownerClientId, 'snapshot-unparsed', requiredRevision)
+      const canonicalOwner = codexActivityInventory.get(threadId)
+      if (codexDesktopActivityResolution?.codexDesktopSnapshotPredatesTurn(change.conversationState, previousShadow, canonicalOwner, codexDesktopRequestCorrelation)) {
+        if (stream && !decision.legacyUnrevisioned) stream.snapshotRevisionFloor = requiredRevision
         return
       }
+      const shadow = codexDesktopShadowFromSnapshot(normalizedChange, previousShadow, isolatedWaitingState, threadId)
+      if (!shadow) return this.recoverStreamTarget(threadId, ownerClientId, 'snapshot-unparsed', requiredRevision)
       if (codexRejectInternalReviewThread(threadId, shadow.threadSourceKind)) { this.forgetStreamProtocol(threadId); return }
       shadow.statusReceivedAt = receivedAt
       if (waitingState && isolatedWaitingState && isolatedWaitingState !== waitingState) {
@@ -7078,12 +7084,7 @@ class CodexDesktopCompanionBridge {
       this.publishStreamHealth(previousDegraded)
       const waitingUnconfirmed = codexDesktopRequestProjection?.codexDesktopBindRequestScope(this, threadId, shadow, previousShadow, ownerClientId)
       this.retainCausallyOpenWaitingRequests(params.conversationId, previousShadow, shadow)
-      const requestClearSequence = this.recordRemovedWaitingRequests(
-        params.conversationId,
-        previousShadow?.requests,
-        shadow.requests,
-        shadow
-      )
+      const requestClearSequence = this.recordRemovedWaitingRequests(threadId, previousShadow?.requests, shadow.requests, shadow)
       this.attachWaitingState(params.conversationId, shadow)
       this.recordRemovedRuntimeWaitingFlags(
         params.conversationId,
@@ -7132,7 +7133,6 @@ class CodexDesktopCompanionBridge {
           shadow.desktopActiveSince = previousShadow.desktopActiveSince
         }
       }
-      const canonicalOwner = codexActivityInventory.get(params.conversationId)
       if (codexDesktopActivityResolution?.codexDesktopSnapshotRunningWitness(shadow, previousShadow, {
         known: canonicalOwner, knownTurnRef: codexDesktopRequestCorrelation({ id: canonicalOwner?.lastTurnId }),
         threadId: params.conversationId, parentThreadId: shadow.parentThreadId || params.conversationId,
@@ -8657,7 +8657,9 @@ function sanitizeCodexActivityStatus(value) {
 }
 
 function codexActivityPublicEntry(value) {
-  if (codexActivityPublicProjection) return codexActivityPublicProjection.codexActivityPublicEntry(value)
+  const effective = codexDesktopRequestProjection?.activityWithRequests(
+    value, codexActivityThreadIds, codexRolloutDecisionTrackers, codexThreadPendingInputCache)
+  if (codexActivityPublicProjection) return codexActivityPublicProjection.codexActivityPublicEntry(effective || value)
   const source = codexRecord(value)
   return { key: typeof source.key === 'string' ? source.key : '', unreadAuthority: 'unavailable' }
 }
@@ -9771,22 +9773,11 @@ function handleCodexServerMessage(message) {
   }
   if (method === 'thread/started') codexObserveThreadMembership([params.thread])
   if (codexRejectInternalReviewThread(params.threadId || codexRecord(params.thread).id)) return true
-  if (method === 'serverRequest/resolved') {
-    const threadId = typeof params.threadId === 'string' ? params.threadId : ''
-    const requestId = params.requestId
-    const validRequestId = typeof requestId === 'string'
-      ? requestId.length > 0 && requestId.length <= 512
-      : Number.isSafeInteger(requestId)
-    if (validCodexThreadId(threadId) && validRequestId) {
-      const correlation = codexDesktopRequestCorrelation({ requestId })
-      const turnRef = typeof params.turnId === 'string' ? codexDesktopRequestCorrelation({ id: params.turnId }) : ''
-      const requestMethod = typeof params.requestMethod === 'string' ? params.requestMethod.slice(0, 120) : ''
-      codexEnsureDesktopBridge().resolveServerRequest(threadId, correlation, { turnRef, method: requestMethod })
-    } else if (validCodexThreadId(threadId)) {
-      codexEnsureDesktopBridge().scheduleWaitingEdgeRefresh(threadId)
-    }
-    return true
-  }
+  if ((message.id != null || method === 'serverRequest/resolved') && codexDesktopRequestProjection?.observeServerRequest(message, {
+    bridge: codexEnsureDesktopBridge, validThreadId: validCodexThreadId, inventory: codexActivityInventory,
+    sideActivity: codexAppServerSideActivity, privateBranchRef: codexPrivateBranchRef,
+    emit: emitCodexActivityDelta, external: codexhostDiscovery
+  })) return true
   if (method === 'thread/goal/updated' || method === 'thread/goal/cleared') {
     const threadId = typeof params.threadId === 'string' ? params.threadId : ''
     if (!validCodexThreadId(threadId)) return true
@@ -9905,7 +9896,12 @@ function handleCodexServerMessage(message) {
         known.activityRevision = codexActivityGeneration
         if (!waitingEdge.waiting) {
           delete known.pendingCompletedPlanItem
-          bridge.openParentLiveEpoch(threadId)
+          // A status with no flags is not a new Turn. Keep the correlation
+          // of any explicitly outstanding request until it is answered.
+          if (!codexDesktopRequestProjection?.activityWithRequests(
+            known, codexActivityThreadIds, codexRolloutDecisionTrackers, codexThreadPendingInputCache)) {
+            bridge.openParentLiveEpoch(threadId)
+          }
         }
         bridge.cancelLatestTurnRefresh(threadId)
         bridge.cancelCompletionUnreadRefresh(threadId)
@@ -10957,6 +10953,7 @@ function codexPrivateBranchEvidence(parentThreadId, known) {
       && !codexhostDiscovery?.isExternalThreadId?.(row.threadId)
       && turnFields.turnRef === codexDesktopRequestCorrelation({ id: question.turnId })
       ? codexDesktopRequestCorrelation({ id: question.itemId }) : ''
+    const nodeKey = row.threadId === parentThreadId ? known.key : `codex-child:${codexPrivateBranchRef(parentThreadId, row.threadId)}`
     const questionInput = tracker && codexThreadPendingInputCache.get(tracker.candidate)
     const independentQuestion = row.threadId === parentThreadId && tracker?.questionRootIdentity
       && !tracker.parentThreadId && !row.shadow?.ephemeral && !row.shadow?.parentThreadId && sourceIdentity === 'unknown'
@@ -10965,8 +10962,9 @@ function codexPrivateBranchEvidence(parentThreadId, known) {
       && !codexhostDiscovery?.isExternalThreadId?.(row.threadId)
     const questionEvidence = localQuestionTurn && codexDesktopRequestProjection?.codexDesktopQuestionEvidence(
       row.threadId, row.shadow, questionInput, turnFields.turnRef,
-      tracker?.parentThreadId === parentThreadId && tracker.sideDomain === codexCausalDomain
-        ? { side: row.inventoryEvidence, parentThreadId, turnFields } : undefined)
+      row.threadId === parentThreadId ? { root: true, turnFields, taskKey: nodeKey }
+        : tracker?.parentThreadId === parentThreadId && tracker.sideDomain === codexCausalDomain
+          ? { side: row.inventoryEvidence, parentThreadId, turnFields, taskKey: nodeKey } : undefined)
     const desktopUnread = codexDesktopUnreadObservation(bridge, row.threadId === parentThreadId ? known : null,
       row.threadId, row.shadow)
     const main = row.threadId === parentThreadId
@@ -11021,7 +11019,6 @@ function codexPrivateBranchEvidence(parentThreadId, known) {
           branchLiveExact: exactBranchLive,
           branchLiveSequence: activeSequence
         }) : null
-    const nodeKey = row.threadId === parentThreadId ? known.key : `codex-child:${codexPrivateBranchRef(parentThreadId, row.threadId)}`
     const causalKey = companionCausalKey('codex', nodeKey, turnFields.turnRef)
     const turnPredecessorKey = companionCausalKey('codex', nodeKey, turnFields.turnPredecessorRef)
     const relationOnly = row.threadId !== parentThreadId
@@ -11814,8 +11811,9 @@ function codexApplyRolloutDecisionState(tracker, state, emit = true, options = {
     cachedTurn: codexThreadTurnStatusCache.get(tracker.threadId)?.turn,
     turnRef: codexDesktopRequestCorrelation({ id: state.runtime?.turnId })
   }) : null
+  const transition = codexRolloutEvidence?.blockingInputTransition(options.previousBlocking, state.input, known)
   let completedRuntime = false
-  if (options.observeRuntime === true && runtime?.phase === 'active') {
+  if (!transition && options.observeRuntime === true && runtime?.phase === 'active') {
     codexApplyRolloutLiveActive(tracker, known, runtime)
   } else if (options.observeRuntime === true
     && ['completed', 'interrupted', 'failed'].includes(runtime?.phase)) {
@@ -11842,7 +11840,7 @@ function codexApplyRolloutDecisionState(tracker, state, emit = true, options = {
 
   if (pendingInput) {
     const waitingEdge = codexReduceWaitingEdge({
-      flags: ['waitingOnUserInput'],
+      flags: transition === 'with-approval' ? ['waitingOnApproval', 'waitingOnUserInput'] : ['waitingOnUserInput'],
       previousFlags: known.connectorActiveFlags,
       previousWaitingSince: known.connectorWaitingSince,
       evidenceAt: state.input.waitingSince
@@ -11853,7 +11851,7 @@ function codexApplyRolloutDecisionState(tracker, state, emit = true, options = {
     known.connectorStatusAuthority = 'persisted-decision'
     known.connectorPlanImplementationOnly = false
     known.connectorWaitingSince = waitingEdge.waitingSince
-    if (tracker.rolloutLiveSequence && known.appServerLiveSequence === tracker.rolloutLiveSequence) {
+    if (transition === 'with-approval' || tracker.rolloutLiveSequence && known.appServerLiveSequence === tracker.rolloutLiveSequence) {
       known.status = 'active'
       known.activeFlags = [...waitingEdge.flags]
       known.planImplementationOnly = false
@@ -11866,21 +11864,22 @@ function codexApplyRolloutDecisionState(tracker, state, emit = true, options = {
     } else if (!codexDesktopHasStickyPendingRequest(mainShadow)) {
       bridge.scheduleWaitingEdgeRefresh(tracker.threadId)
     }
-  } else if (inputCurrent && known.connectorStatusAuthority === 'persisted-decision') {
+  } else if (inputCurrent && (known.connectorStatusAuthority === 'persisted-decision' || transition === 'answered')) {
     const resumed = state.input.edge === 'resume'
+    const remainingWaitingFlags = (known.activeFlags || []).filter((flag) => flag === 'waitingOnApproval')
     known.connectorStatus = resumed
       ? 'active'
       : ['active', 'idle', 'notLoaded', 'systemError'].includes(known.rolloutFallbackStatus)
         ? known.rolloutFallbackStatus
         : 'notLoaded'
     known.connectorActiveFlags = resumed
-      ? []
+      ? remainingWaitingFlags
       : known.connectorStatus === 'active'
         ? [...(known.rolloutFallbackActiveFlags || [])]
         : []
     known.connectorStatusAuthority = 'connector'
     known.connectorPlanImplementationOnly = false
-    delete known.connectorWaitingSince
+    if (!resumed || !remainingWaitingFlags.length) delete known.connectorWaitingSince
     if (mainShadow?.ownerDisconnectedAt) bridge.clearOrphanedPending(tracker.threadId)
     if (resumed) {
       const nativeClearSequence = hasCurrentLiveOwner
@@ -11895,8 +11894,6 @@ function codexApplyRolloutDecisionState(tracker, state, emit = true, options = {
         ['waitingOnUserInput'],
         { sequence: nativeClearSequence || sequence }
       )
-      const remainingWaitingFlags = known.activeFlags
-        .filter((flag) => flag === 'waitingOnApproval')
       known.status = 'active'
       known.activeFlags = remainingWaitingFlags
       known.planImplementationOnly = false
@@ -12083,7 +12080,10 @@ function codexRefreshRolloutDecisionTracker(threadId, options = {}) {
   const newQuestionEdges = rollout.input.asyncQuestionEdges?.length
     ? codexDesktopRequestProjection?.codexDesktopRolloutQuestionEvidence(threadId, rollout.input.asyncQuestionEdges, '', previousQuestionEdges) || [] : []
   const parentThreadId = tracker.parentThreadId || threadId
-  if (matchingSide && side.verifiedAttachedParent && rollout.input.blockingQuestionEdges?.length) {
+  if (!tracker.parentThreadId && rollout.input.blockingQuestionEdges?.length) {
+    newQuestionEdges.push(...codexDesktopRequestProjection.codexDesktopRolloutQuestionEvidence(
+      threadId, rollout.input.blockingQuestionEdges, codexDesktopRequestCorrelation({ id: known.lastTurnId }), previousBlocking))
+  } else if (matchingSide && side.verifiedAttachedParent && rollout.input.blockingQuestionEdges?.length) {
     const turnRef = codexDesktopRequestCorrelation({ id: side.latestTurn?.id })
     const edges = codexDesktopRequestProjection?.codexDesktopSideQuestionEdges?.(
       { side, parentThreadId }, codexDesktopBridge?.sideShadows?.get(threadId), rollout.inputEvidence)
@@ -12099,7 +12099,7 @@ function codexRefreshRolloutDecisionTracker(threadId, options = {}) {
   const changed = codexApplyRolloutDecisionState(
     tracker, rollout, options.emit !== false,
     { observeRuntime: options.observeRuntime === true || writable || appendedBytes > 0 || replayedRootStart, writable,
-      appended: appendedBytes > 0 || replayAt > 0 || !!replayedRootStart }
+      previousBlocking: appendedBytes > 0 && previousBlocking, appended: appendedBytes > 0 || replayAt > 0 || !!replayedRootStart }
   )
   if (traceRoot) {
     const candidate = pendingRoot || runtime
@@ -16659,7 +16659,7 @@ function companionCodexEvidenceV7(threadValue, input = {}) {
       })
     }
     fallbackMembers.push({
-      taskKey: nodeKey, branchRef, kind: observation.interactionKind,
+      taskKey: nodeKey, branchRef, kind: observation.interactionKind, activeFlags: branch.activeFlags,
       turnEpoch: observation.turnStartedAt, waitingSince: branch.waitingSince,
       turnRef: branch.turnRef, turnPredecessorRef: branch.turnPredecessorRef,
       turnStartedAtPrecisionMs: branch.turnStartedAtPrecisionMs, questionCardRef: branch.questionCardRef,

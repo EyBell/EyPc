@@ -6,6 +6,7 @@ const {
   normalizeCompanionInteractionEvidenceV1,
   normalizeCompanionInteractionSetEvidenceV1
 } = require('../companion/contracts-v7.cjs')
+const { codexDesktopRequestStartedAtMs } = require('./desktop-protocol.cjs')
 const { compareCodexTurnOrder } = require('../companion/branch-causality.cjs')
 
 /**
@@ -496,6 +497,117 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
     return member
   }
 
+  // The independent stdio reader observes requests but never answers them.
+  // Bind to the admitted member and to its live Turn before accepting an id.
+  // Only anonymous edges survive this function. The existing member store
+  // is cleared with inventory removal and process/session replacement.
+  function observeServerRequest(message, context) {
+    const params = record(message.params)
+    const closing = message.method === 'serverRequest/resolved'
+    const kind = closing ? '' : codexDesktopRequestKind(message)
+    const name = message.method.toLowerCase()
+    const legacy = legacyApproval(name)
+    const memberScoped = legacy || name === 'mcpserver/elicitation/request' && params.turnId === null
+    if (!closing && !kind) return false
+    const threadId = legacy ? params.conversationId ?? params.threadId : params.threadId
+    if (!context.validThreadId(threadId) || params.conversationId != null && params.conversationId !== threadId) return true
+    const bridge = context.bridge()
+    const correlation = codexDesktopRequestCorrelation(closing ? { id: params.requestId } : message)
+    const turnRef = typeof params.turnId === 'string' ? codexDesktopRequestCorrelation({ id: params.turnId }) : ''
+    const method = typeof params.requestMethod === 'string' ? params.requestMethod.slice(0, 120) : ''
+    if (params.turnId != null && !turnRef) return true
+    if (closing) {
+      if (correlation) bridge.resolveServerRequest(threadId, correlation, { turnRef, method })
+      else bridge.scheduleWaitingEdgeRefresh(threadId)
+    }
+    if (!correlation) return true
+    const parent = bridge.parentThreadIdFor(threadId)
+    const known = context.inventory.get(parent)
+    if (!known?.key || context.external?.isExternalThreadId?.(threadId)) return true
+    const root = parent === threadId
+    const sideTurn = !root && context.sideActivity(parent, threadId)?.turn
+    const current = root ? known.lastTurnId : sideTurn?.id
+    const running = (root ? known.lastTurnStatus : sideTurn?.status) === 'inProgress'
+    if (!current || !running && !closing
+      || params.turnId != null && params.turnId !== current
+      || !closing && !turnRef && !(memberScoped && (root ? known.appServerLiveActive : sideTurn))) return true
+    const key = root ? known.key : 'codex-child:' + context.privateBranchRef(parent, threadId)
+    // A full Desktop owner (when supplied by an older host) already
+    // contributes its own instances. Do not count its echo on a second lane.
+    const shadow = root ? bridge.shadows.get(threadId) : bridge.sideShadows.get(threadId)
+    if (!closing && shadow && !shadow.ownerDisconnectedAt && shadow.requests?.some(request =>
+      request.identityExact && request.correlation === correlation && (!turnRef || request.requestTurnRef === turnRef))) return true
+    const member = fallbackMember(key, known.key)
+    if (member.parentTaskKey !== known.key) return true
+    const scope = codexDesktopRequestCorrelation({ id: current })
+    const requests = member.serverRequests ||= new Map()
+    const id = scope + ':' + correlation
+    const previous = requests.get(id)
+    // Completion closes synchronous work. An outstanding non-blocking
+    // question can still receive its own answer after this Turn has ended.
+    if (!running && (!previous || previous.blocking)) return true
+    // The native resolved notification normally has no Turn. Never
+    // spend an ambiguous terminal on the latest use of a recycled id.
+    if (closing && !turnRef && [...requests].some(([key, edge]) =>
+      edge.turnRef !== scope && key.endsWith(':' + correlation))) return true
+    if (closing && previous && method && method !== previous.method) return true
+    if (previous && (!closing || previous.requestEdge !== 'opened')) return true
+    if (!previous && closing && !turnRef) return true
+    if (requests.size >= 256 && !previous) {
+      const expired = [...requests].find(([, edge]) => edge.turnRef !== scope || edge.requestEdge !== 'opened')
+      if (!expired) return true
+      requests.delete(expired[0])
+    }
+    requests.set(id, previous ? { ...previous, requestEdge: 'resolved' } : {
+      turnRef: scope, requestRef: anonymousInteractionRef('stdio-request', key, scope, correlation),
+      method: closing ? method : message.method, requestEdge: closing ? 'resolved' : 'opened',
+      blocking: !(name === 'item/tool/requestuserinput' && params.isBlocking === false), kind, at: now()
+    })
+    if (closing && previous?.blocking && root && known.statusAuthority === 'app-server-live') {
+      // A summary flag echoes the concrete request. Clear only that class
+      // and only after the last matching waiter in this member has gone.
+      const flag = previous.kind === 'approval' ? 'waitingOnApproval' : 'waitingOnUserInput'
+      if (![...requests.values()].some(edge => edge.turnRef === scope && edge.blocking
+        && edge.requestEdge === 'opened' && (edge.kind === 'approval') === (previous.kind === 'approval'))) {
+        for (const field of ['activeFlags', 'connectorActiveFlags', 'rolloutFallbackActiveFlags']) {
+          if (known[field]?.includes(flag)) known[field] = known[field].filter(value => value !== flag)
+        }
+        if (!known.activeFlags?.length) delete known.waitingSince
+        if (!known.connectorActiveFlags?.length) delete known.connectorWaitingSince
+      }
+    }
+    if (previous || !closing) context.emit([known], false)
+    return true
+  }
+
+  function liveServerEdges(taskKey, turnRef) {
+    const requests = fallbackMembers.get(taskKey)?.serverRequests
+    if (!requests || !turnRef) return []
+    return [...requests.values()].filter(edge => edge.turnRef === turnRef && edge.kind)
+  }
+
+  function activityWithRequests(value, ids, trackers, cache) {
+    if (value?.lastTurnStatus !== 'inProgress' || !value.lastTurnId || value.readStateOnly
+      || value.status !== 'active' || value.statusAuthority === 'desktop-live') return null
+    const tracker = trackers.get(ids.get(value.key))
+    const input = tracker && !tracker.parentThreadId && cache.get(tracker.candidate)
+    const pending = input?.turnId === value.lastTurnId && input.pending && input.blockingQuestionEdges?.some(edge =>
+      edge.turnId === value.lastTurnId && edge.state === 'opened' && edge.at >= (value.lastTurnStartedAt || 0))
+    const requests = fallbackMembers.get(value.key)?.serverRequests
+    if (!pending && !requests?.size) return null
+    let open = pending
+    const flags = new Set(value.activeFlags)
+    let since = value.waitingSince || (pending && input.waitingSince) || 0
+    if (pending) flags.add('waitingOnUserInput')
+    if (requests) for (const edge of liveServerEdges(value.key, codexDesktopRequestCorrelation({ id: value.lastTurnId }))) {
+      if (edge.requestEdge !== 'opened') continue
+      open = true
+      flags.add(edge.kind === 'approval' ? 'waitingOnApproval' : 'waitingOnUserInput')
+      since ||= edge.at
+    }
+    return open ? { ...value, activeFlags: [...flags], waitingSince: since } : null
+  }
+
   function codexDesktopClearFallbackInteractions(taskKey) {
     return fallbackMembers.delete(taskKey)
   }
@@ -542,7 +654,7 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
 
   function codexDesktopRolloutQuestionEvidence(threadId, edges, currentTurnRef, previous = []) {
     if (!threadId || !Array.isArray(edges)) return []
-    const edgeKey = edge => JSON.stringify([edge.turnId, edge.callId, edge.blocking === true, edge.slot, edge.state])
+    const edgeKey = edge => JSON.stringify([edge.turnId, edge.callId, edge.blocking === true, edge.exec === true, edge.slot, edge.state])
     const prior = new Set(previous.map(edgeKey))
     const evidence = []
     for (const edge of edges) {
@@ -554,7 +666,7 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
       const itemRef = codexDesktopRequestCorrelation({ id: callId })
       if (!turnRef || !itemRef || currentTurnRef && currentTurnRef !== turnRef) continue
       if (blocking) {
-        evidence.push({ turnRef, requestRef: anonymousInteractionRef('codex-side-input', threadId, turnRef, itemRef),
+        evidence.push({ turnRef, requestRef: anonymousInteractionRef(edge.exec ? 'codex-exec-input' : 'codex-side-input', threadId, turnRef, itemRef),
           requestEdge: state, blocking: true })
         continue
       }
@@ -613,12 +725,24 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
       || desktopCoverage === 'partial' || desktopCoverage !== 'complete' && (
       rolloutCovered === false || desktopCoverage === 'unverified' && rolloutCovered !== true)
     const rolloutQuestionEdges = rolloutScoped ? codexDesktopRolloutQuestionEvidence(threadId, input?.asyncQuestionEdges, turnRef) : []
-    if (rolloutScoped && context) rolloutQuestionEdges.push(...codexDesktopRolloutQuestionEvidence(
-      threadId, codexDesktopSideQuestionEdges(context, shadow, input), turnRef))
     const fields = context?.turnFields
     const clearBlockingQuestions = fields && (['completed', 'failed'].includes(fields.lastTurnStatus)
       || fields.lastTurnStatus === 'interrupted' && fields.terminalAt > 0
       || desktopScoped && shadow.requestSetComplete === true && !!shadow.ownerClientId)
+    if (rolloutScoped && context) {
+      const blocking = context.root
+        ? input?.blockingQuestionEdges?.filter(edge => edge.turnId === input.turnId && edge.blocking
+          && (!fields.turnStartedAt || edge.at >= fields.turnStartedAt)
+          && (edge.state !== 'opened' || input.pending && !clearBlockingQuestions && !shadow?.ownerClientId))
+        : codexDesktopSideQuestionEdges(context, shadow, input)
+      if (blocking?.length) rolloutQuestionEdges.push(...codexDesktopRolloutQuestionEvidence(threadId, blocking, turnRef))
+    }
+    if (context?.taskKey) {
+      for (const edge of liveServerEdges(context.taskKey, turnRef)) {
+        const { requestRef, requestEdge, kind, blocking } = edge
+        rolloutQuestionEdges.push({ turnRef, requestRef, requestEdge, kind, blocking })
+      }
+    }
     const desktopQuestionAnswers = desktopScoped ? codexDesktopAsyncQuestionAnswers(threadId, shadow) : []
     return {
       ...(revision ? { requestCoverageIncomplete: incomplete, requestCoverageRevision: revision } : {}),
@@ -669,6 +793,11 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
       member.rolloutQuestionTurn = turn
     }
     if (order === 'newer' || order === 'same') {
+      if (value.clearBlockingQuestions && member.serverRequests) {
+        for (const edge of member.serverRequests.values()) {
+          if (edge.turnRef === value.turnRef && edge.blocking && edge.requestEdge === 'opened') edge.requestEdge = 'cancelled'
+        }
+      }
       for (const edge of edges) {
         const previous = entries.get(edge.requestRef)
         if (edge.turnRef !== value.turnRef || previous && previous.state !== 'opened') continue
@@ -689,7 +818,7 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
         entries.set(edge.requestRef, {
           revision: COMPANION_V7_REVISIONS.interaction, provider: 'codex',
           taskKey: value.taskKey, branchRef: value.branchRef, interactionRef: edge.requestRef,
-          kind: 'user-input', state: edge.requestEdge, sequence: nextLiveEvidenceSequence(), turnEpoch: value.turnEpoch,
+          kind: edge.kind || 'user-input', state: edge.requestEdge, sequence: nextLiveEvidenceSequence(), turnEpoch: value.turnEpoch,
           ...(!edge.blocking && edge.requestEdge === 'opened'
             ? asyncExecution(value.taskKey, edge.turnRef, edge.executionContinued) : {}),
           authority: 'provider-snapshot', exact: true
@@ -791,13 +920,15 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
         turnEpoch: timestampMs(member.turnEpoch) || 0,
         waitingSince: timestampMs(member.waitingSince) || 0
       }))
-    function retire(branch, clearSequence = 0) {
+    function retire(branch, clearSequence = 0, keepKinds) {
       for (const [key, interaction] of branch.instances) {
-        if (interaction.state !== 'opened' || clearSequence && clearSequence <= interaction.sequence) continue
+        if (interaction.state !== 'opened' || clearSequence && clearSequence <= interaction.sequence
+          || keepKinds?.includes(interaction.kind)) continue
         const sequence = clearSequence || nextLiveEvidenceSequence()
         const terminal = { ...interaction, state: 'resolved', sequence, requestSetRevision: sequence,
           authority: 'provider-live', exact: true }
         branch.instances.set(key, terminal)
+        if (keepKinds) continue
         const boundary = branch.closedBoundary
         if (!boundary || branch.turnEpoch > boundary.turnEpoch
           || branch.turnEpoch === boundary.turnEpoch && branch.waitingSince > boundary.waitingSince) {
@@ -810,6 +941,13 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
       if (member.parentTaskKey !== parentTaskKey) continue
       projectQuestionCard(member, value, completeSets.get(value.taskKey), interactions)
       projectRolloutQuestions(member, value, completeSets.get(value.taskKey), interactions)
+      // Priority selects a display phase, never the membership of the request
+      // set. A coarse flag fills a gap only when no exact instance owns it.
+      const kinds = COMPANION_INTERACTION_KINDS_V1.includes(value.kind) ? [value.kind] : []
+      if (value.kind === 'approval' && value.activeFlags?.includes('waitingOnUserInput')) kinds.push('user-input')
+      value.uncovered = kinds.filter(kind => !interactions.some(item => item.taskKey === value.taskKey
+        && item.branchRef === value.branchRef && item.state === 'opened' && item.kind === kind
+        && !item.asyncTurnKey && (!item.turnEpoch || !value.turnEpoch || item.turnEpoch === value.turnEpoch)))
       if (!value.kind && Number.isSafeInteger(value.clearSequence) && value.clearSequence > 0) {
         const branch = member.branches.get(value.branchRef)
         if (branch && value.turnEpoch >= branch.turnEpoch) retire(branch, value.clearSequence)
@@ -825,6 +963,7 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
       if (value.turnEpoch < branch.turnEpoch
         || value.turnEpoch === branch.turnEpoch && value.waitingSince < branch.waitingSince) continue
       if (value.turnEpoch > branch.turnEpoch || value.waitingSince > branch.waitingSince) retire(branch)
+      else if (value.kind) retire(branch, 0, value.uncovered)
       branch.turnEpoch = value.turnEpoch
       branch.waitingSince = value.waitingSince
     }
@@ -852,20 +991,19 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
       const boundary = branch.closedBoundary
       if (boundary && (value.turnEpoch < boundary.turnEpoch
         || value.turnEpoch === boundary.turnEpoch && value.waitingSince <= boundary.waitingSince)) continue
-      const instanceKey = JSON.stringify([value.turnEpoch, value.waitingSince, value.kind])
-      let interaction = branch.instances.get(instanceKey)
-      if (!interaction) {
+      for (const kind of value.uncovered) {
+        const instanceKey = JSON.stringify([value.turnEpoch, value.waitingSince, kind])
+        if (branch.instances.has(instanceKey)) continue
         const sequence = nextLiveEvidenceSequence()
-        interaction = {
+        branch.instances.set(instanceKey, {
           revision: COMPANION_V7_REVISIONS.interaction, provider: 'codex',
           taskKey: value.taskKey, branchRef: value.branchRef,
           interactionRef: anonymousInteractionRef('fallback-v1', value.taskKey, value.branchRef, instanceKey, sequence),
-          kind: value.kind, state: 'opened', sequence, turnEpoch: value.turnEpoch,
+          kind, state: 'opened', sequence, turnEpoch: value.turnEpoch,
           requestSetRevision: sequence,
           authority: value.authority === 'provider-live' ? 'provider-live' : 'provider-snapshot',
           exact: value.exact === true
-        }
-        branch.instances.set(instanceKey, interaction)
+        })
       }
     }
     for (const member of fallbackMembers.values()) {
@@ -889,7 +1027,9 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
   function codexDesktopRequestTimestamp(value) {
     const source = record(value)
     const params = record(source.params)
-    return timestampMs(source.startedAt)
+    return codexDesktopRequestStartedAtMs(params.startedAtMs)
+      || codexDesktopRequestStartedAtMs(source.startedAtMs)
+      || timestampMs(source.startedAt)
       || timestampMs(source.createdAt)
       || timestampMs(source.timestamp)
       || timestampMs(params.startedAt)
@@ -899,11 +1039,12 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
 
   function codexDesktopRequestCorrelation(value) {
     const source = record(value)
-    const params = record(source.params)
-    const identity = [source.requestId, source.id, source.callId, params.requestId, params.id, params.callId]
-      .find((candidate) => typeof candidate === 'string' && candidate.length > 0 && candidate.length <= 512
-        || Number.isSafeInteger(candidate))
-    if (identity === undefined) return ''
+    // serverRequest/resolved names the envelope id. Tool, callback, item
+    // and MCP elicitation ids belong to different namespaces.
+    if (source.requestId != null && source.id != null && source.requestId !== source.id) return ''
+    const identity = source.requestId ?? source.id
+    if (!(typeof identity === 'string' && identity.length > 0 && identity.length <= 512)
+      && !Number.isSafeInteger(identity)) return ''
     const hash = crypto.createHash('sha256')
     if (typeof identity === 'number') hash.update('codex-integer-request-id\0')
     return hash
@@ -914,24 +1055,50 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
       .slice(0, 32)
   }
 
-  function codexDesktopProjectedRequest(value, observedAt = Date.now(), previous = null) {
-    const source = record(value)
+  function legacyApproval(method) {
+    return method === 'execcommandapproval' || method === 'applypatchapproval'
+  }
+
+  function standaloneElicitation(request) {
+    return request.method?.toLowerCase() === 'mcpserver/elicitation/request' && !request.nativeTurnRef
+  }
+
+  function requestIdentity(source) {
+    const params = record(source.params)
     const type = typeof source.type === 'string' ? source.type.slice(0, 80) : ''
     const method = typeof source.method === 'string' ? source.method.slice(0, 120) : ''
-    const suppliedCorrelation = codexDesktopRequestCorrelation(source)
-    const suppliedStartedAt = codexDesktopRequestTimestamp(source)
-    const nativeTurnId = record(source.params).turnId || source.turnId
-    const nativeTurnRef = typeof nativeTurnId === 'string' ? codexDesktopRequestCorrelation({ id: nativeTurnId }) : ''
-    const nativeMemberId = record(source.params).threadId
-    const nativeMemberRef = typeof nativeMemberId === 'string' ? codexDesktopRequestCorrelation({ id: nativeMemberId }) : ''
-    const sameInstance = Boolean(previous)
-      && previous.type === type && previous.method === method
-      && (!nativeTurnRef || !previous.nativeTurnRef || previous.nativeTurnRef === nativeTurnRef)
-      && (!nativeMemberRef || !previous.nativeMemberRef || previous.nativeMemberRef === nativeMemberRef)
-      && (!suppliedStartedAt || !previous.startedAt || previous.startedAt === suppliedStartedAt)
-      && (suppliedCorrelation
-        ? previous.correlation === suppliedCorrelation
-        : !previous.identityExact)
+    const name = method.toLowerCase()
+    const member = legacyApproval(name) ? params.conversationId ?? params.threadId : params.threadId
+    const turn = name === 'mcpserver/elicitation/request' && params.turnId === null
+      ? null : params.turnId || source.turnId
+    const ref = id => typeof id === 'string' ? codexDesktopRequestCorrelation({ id }) : ''
+    const nativeMemberRef = ref(member)
+    // A retry can keep the item id but receive a new approval callback.
+    // This discriminator prevents replay of an old terminal. It cannot
+    // by itself establish the id of a server request.
+    const callbackRef = name === 'item/commandexecution/requestapproval' || name === 'execcommandapproval'
+      ? ref(params.approvalId) : ''
+    return {
+      type, method, suppliedCorrelation: codexDesktopRequestCorrelation(source),
+      suppliedStartedAt: codexDesktopRequestTimestamp(source), nativeTurnRef: ref(turn), nativeMemberRef, callbackRef,
+      invalidMember: member != null && (!nativeMemberRef || params.threadId != null && params.threadId !== member)
+    }
+  }
+
+  function sameRequest(previous, identity) {
+    return Boolean(previous) && previous.type === identity.type && previous.method === identity.method
+      && (previous.callbackRef || '') === identity.callbackRef
+      && Boolean(previous.invalidMember) === identity.invalidMember
+      && (!identity.nativeTurnRef || !previous.nativeTurnRef || previous.nativeTurnRef === identity.nativeTurnRef)
+      && (!identity.nativeMemberRef || !previous.nativeMemberRef || previous.nativeMemberRef === identity.nativeMemberRef)
+      && (!identity.suppliedStartedAt || !previous.startedAt || previous.startedAt === identity.suppliedStartedAt)
+      && (identity.suppliedCorrelation ? previous.correlation === identity.suppliedCorrelation : !previous.identityExact)
+  }
+
+  function codexDesktopProjectedRequest(value, observedAt = Date.now(), previous = null, identity = requestIdentity(record(value))) {
+    const source = record(value)
+    const { type, method, suppliedCorrelation, suppliedStartedAt, nativeTurnRef, nativeMemberRef, callbackRef } = identity
+    const sameInstance = sameRequest(previous, identity)
     const correlation = suppliedCorrelation
       || (sameInstance ? previous.correlation : '')
     const observedSequence = sameInstance && Number.isInteger(previous?.observedSequence)
@@ -958,6 +1125,9 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
     if (correlation) projection.correlation = correlation
     if (nativeTurnRef) projection.nativeTurnRef = nativeTurnRef
     if (nativeMemberRef) projection.nativeMemberRef = nativeMemberRef
+    if (identity.invalidMember) projection.invalidMember = true
+    if (callbackRef) projection.callbackRef = callbackRef
+    if (method === 'item/tool/requestUserInput' && source.params?.isBlocking === false) projection.nonBlockingInput = true
     if (method === PLAN_IMPLEMENTATION_METHOD && typeof source.params?.turnId === 'string'
       && source.params.turnId && source.id === `implement-plan:${source.params.turnId}`
       && suppliedCorrelation && (source.requestId == null || source.requestId === source.id)
@@ -988,19 +1158,11 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
     const observedAt = Date.now()
     return values.map((value) => {
       const source = record(value)
-      const type = typeof source.type === 'string' ? source.type.slice(0, 80) : ''
-      const method = typeof source.method === 'string' ? source.method.slice(0, 120) : ''
-      const startedAt = codexDesktopRequestTimestamp(source)
-      const correlation = codexDesktopRequestCorrelation(source)
-      const turnId = record(source.params).turnId || source.turnId
-      const turnRef = typeof turnId === 'string' ? codexDesktopRequestCorrelation({ id: turnId }) : ''
+      const identity = requestIdentity(source)
       const matchIndex = observations.findIndex((item, index) => !used.has(index)
-        && item.type === type && item.method === method
-        && (!turnRef || !item.nativeTurnRef || item.nativeTurnRef === turnRef)
-        && (!startedAt || !item.startedAt || item.startedAt === startedAt)
-        && (correlation ? item.correlation === correlation : !item.identityExact))
+        && !item.asyncQuestion && sameRequest(item, identity))
       if (matchIndex >= 0) used.add(matchIndex)
-      return codexDesktopProjectedRequest(source, observedAt, matchIndex >= 0 ? observations[matchIndex] : null)
+      return codexDesktopProjectedRequest(source, observedAt, matchIndex >= 0 ? observations[matchIndex] : null, identity)
     })
   }
 
@@ -1013,7 +1175,7 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
     const method = String(request?.method || '').toLowerCase()
     return method === 'item/plan/requestuserinput'
       || method === 'item/plan/requestchoice'
-      || type === 'planchoice'
+      || !method && type === 'planchoice'
   }
 
   function codexDesktopRequestKind(request) {
@@ -1032,15 +1194,14 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
       || method === 'item/tool/requestuserinput'
       || method === 'item/tool/requestoptionpicker'
       || method === 'requestuserinput'
-      || type === 'userinput'
-      || type === 'optionpicker'
-      || type === 'setupcodex') return 'waitingOnUserInput'
+      || !method && (type === 'userinput' || type === 'optionpicker' || type === 'setupcodex')) return 'waitingOnUserInput'
     if (method === 'item/commandexecution/requestapproval'
       || method === 'item/filechange/requestapproval'
       || method === 'item/permissions/requestapproval'
       || method === 'mcpserver/elicitation/request'
+      || legacyApproval(method)
       || method === 'requestapproval' && (type === 'approval' || type === 'commandexecution' || type === 'filechange' || type === 'permissions')
-      || type === 'elicitation') return 'waitingOnApproval'
+      || !method && type === 'elicitation') return 'waitingOnApproval'
     return ''
   }
 
@@ -1094,7 +1255,10 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
       delete request.scopeObserved
       delete request.resolutionUnconfirmed
       if (observed || !request.requestOwnerEpoch) {
-        const requestTurnRef = request.nativeTurnRef || scope.turnRef
+        // MCP can initiate elicitation outside a Turn. An empty binding
+        // must stay empty when the member moves to a new ambient Turn.
+        const standalone = standaloneElicitation(request)
+        const requestTurnRef = standalone ? '' : request.nativeTurnRef || scope.turnRef
         const kind = JSON.stringify([codexDesktopRequestKind(request), request.type, request.method])
         if (request.requestOwnerEpoch && (request.requestOwnerEpoch !== scope.ownerEpoch
           || request.requestTurnRef !== requestTurnRef || request.requestKind !== kind)) {
@@ -1106,11 +1270,12 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
         request.requestOwnerEpoch = scope.ownerEpoch
         request.requestTurnRef = requestTurnRef
         request.requestKind = kind
-        if (requestTurnRef === scope.turnRef && scope.turnEpoch) request.turnEpoch = scope.turnEpoch
+        if (standalone) request.turnEpoch = 0
+        else if (requestTurnRef === scope.turnRef && scope.turnEpoch) request.turnEpoch = scope.turnEpoch
       }
-      const resolution = resolutions?.get(request.correlation)
+      const resolution = request.asyncQuestion || !request.identityExact ? null : resolutions?.get(request.correlation)
       const flag = codexDesktopRequestFlag(request)
-      if (request.nativeMemberRef && request.nativeMemberRef !== memberRef) {
+      if (request.invalidMember || request.nativeMemberRef && request.nativeMemberRef !== memberRef) {
         request.resolutionUnconfirmed = true
         held.add(request.observedSequence)
         if (flag) heldFlags.add(flag)
@@ -1157,7 +1322,9 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
     const profile = bridge.streamProtocolFor(threadId)
     const current = scope && !shadow.ownerDisconnectedAt && profile?.available === true
       && scope.generation === bridge.streamGeneration && profile.ownerClientId === scope.owner
-    const matchesIdentity = request => request?.correlation === correlation
+    const memberRef = codexDesktopRequestCorrelation({ id: threadId })
+    const matchesIdentity = request => !request?.asyncQuestion && request?.identityExact === true
+      && request.correlation === correlation
       && (!turnRef || request.requestTurnRef === turnRef) && (!method || request.method === method)
     const matchesScope = request => matchesIdentity(request) && request.requestOwnerEpoch === scope?.ownerEpoch
     const liveMatches = (shadow?.requests || []).filter(matchesScope)
@@ -1165,9 +1332,10 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
       ? state.requestHistory.filter(request => matchesScope(request) && request.nativeTurnRef === turnRef)
       : liveMatches
     const match = matches.length === 1 && codexDesktopRequestFlag(matches[0]) ? matches[0] : null
-    if (current && match && (!match.resolutionUnconfirmed || turnRef && method && match.nativeTurnRef === turnRef)
+    if (current && match && !match.invalidMember && (!match.nativeMemberRef || match.nativeMemberRef === memberRef)
+      && (!match.resolutionUnconfirmed || turnRef && method && match.nativeTurnRef === turnRef)
       && !state.requestHistory.some(request => matchesIdentity(request)
-      && request.observedSequence !== match.observedSequence)) {
+        && request.observedSequence !== match.observedSequence)) {
       if (match.interactionState || state.resolvedRequestSequences.has(match.observedSequence)) return false
       return Boolean(bridge.resolveWaitingRequestObservations(threadId, [match], 0, shadow))
     }
@@ -1195,7 +1363,7 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
     }
     return anonymousInteractionRef('codex-desktop-request', threadId,
       request.requestOwnerEpoch || shadow.requestScope?.ownerEpoch,
-      request.requestTurnRef || request.planTurnRef || shadow.requestScope?.turnRef,
+      request.requestTurnRef ?? (request.planTurnRef || shadow.requestScope?.turnRef),
       kind, request.interactionRef, request.observedSequence)
   }
 
@@ -1214,7 +1382,7 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
       if (requestEdge === 'opened' && (terminalOnly || earlier.has(request.observedSequence)
         || dependencies.waitingEvidenceVisible?.(state, codexDesktopRequestFlag(request), request.observedSequence) === false)) continue
       const requestRef = codexDesktopRequestInstanceRef(threadId, shadow, request)
-      const turnRef = request.requestTurnRef || request.planTurnRef || shadow.requestScope?.turnRef
+      const turnRef = request.requestTurnRef ?? (request.planTurnRef || shadow.requestScope?.turnRef)
       const key = `${requestRef}:${requestEdge}`
       if (!requestRef || !turnRef || sampled.has(key)) continue
       sampled.set(key, true)
@@ -1515,7 +1683,7 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
     // instance still supports it. A newer explicit flag has its own sequence.
     const scope = shadow?.requestScope
     return [...new Set(observations
-      .filter(request => request.identityExact === true && (request.asyncQuestion === true
+      .filter(request => request.identityExact === true && !request.nonBlockingInput && (request.asyncQuestion === true
         || scope && shadow.requestSetComplete === true && request.requestOwnerEpoch === scope.ownerEpoch
           && request.requestTurnRef === scope.turnRef
           && shadow.runtime?.activeFlags?.includes(codexDesktopRequestFlag(request))))
@@ -1604,7 +1772,7 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
           if (!flag || !waitingEvidenceVisible(shadow.waitingState, flag, request.observedSequence)) continue
           // An asynchronous prompt cannot account for a separate blocking
           // waitingOnUserInput signal reported by the native runtime.
-          if (request.asyncQuestion !== true) visibleRequestFlags.add(flag)
+          if (!request.asyncQuestion && !request.nonBlockingInput) visibleRequestFlags.add(flag)
         }
         const sequence = terminal
           ? Number(request.resolutionSequence) || Number(request.observedSequence) || 0
@@ -1618,10 +1786,10 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
           interactionRef,
           kind,
           state: terminal ? request.interactionState : 'opened',
-          ...(!terminal && request.asyncQuestion === true && kind === 'user-input' && request.identityExact === true
+          ...(!terminal && (request.asyncQuestion || request.nonBlockingInput) && kind === 'user-input' && request.identityExact === true
             ? asyncExecution(taskKey, request.nativeTurnRef, request.executionContinued) : {}),
           sequence,
-          turnEpoch: Number(request.turnEpoch) || turnEpoch,
+          turnEpoch: standaloneElicitation(request) ? 0 : Number(request.turnEpoch) || turnEpoch,
           requestSetRevision,
           authority: terminal
             ? 'provider-live'
@@ -1691,6 +1859,8 @@ function createCodexDesktopRequestProjection(dependencies = {}) {
     codexDesktopSideQuestionEdges,
     codexDesktopAsyncQuestionAnswers,
     codexDesktopQuestionEvidence,
+    observeServerRequest,
+    activityWithRequests,
     codexDesktopClearFallbackInteractions,
     codexDesktopResetFallbackInteractions,
     codexDesktopCompanionInteractionsForParent,

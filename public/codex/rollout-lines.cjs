@@ -129,6 +129,8 @@ function opaqueRange(bytes, start, end) {
   if (row?.type !== 'response_item') return
   const field = opaqueFields.get(row.payload?.type)
   if (!field || typeof row.payload[field] !== 'string') return
+  // An awaited question is evidence, even when its literal options are long.
+  if (field === 'input' && row.payload.name === 'exec' && row.payload.input.includes('message_user__request_user_input')) return
   // A literal unescaped key in a valid JSON document cannot occur inside
   // another string. Leave other encodings and duplicate names untouched.
   const key = '"' + field + '"'
